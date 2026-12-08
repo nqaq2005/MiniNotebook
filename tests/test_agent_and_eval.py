@@ -255,3 +255,44 @@ def test_chunker_caption_and_references_skipping():
     assert not any("References" in t for t in section_titles)
     assert any("Introduction" in t for t in section_titles)
     assert any("Methodology" in t for t in section_titles)
+
+
+def test_cross_lingual_vietnamese_grounding_and_ssrf_guard():
+    import pytest
+    from unittest.mock import MagicMock
+    from src.agent.nodes import AgentNodes, LLMClient
+    from src.models.schemas import RetrievedPassage, SectionChunk
+
+    nodes = AgentNodes(retriever=MagicMock())
+    passage = RetrievedPassage(
+        chunk=SectionChunk(
+            chunk_id="2305.14314_sec1_0",
+            paper_id="2305.14314",
+            paper_title="QLoRA: Efficient Finetuning of Quantized LLMs",
+            section_title="3 Methodology",
+            page_numbers=[3],
+            content="QLoRA introduces 4-bit NormalFloat (NF4) quantization and Double Quantization with Paged Optimizers.",
+        ),
+        rerank_score=0.9,
+    )
+
+    # Vietnamese synthesized answer referencing technical terms from an English paper
+    vi_state = {
+        "question": "QLoRA giảm bộ nhớ như thế nào?",
+        "language": "vi",
+        "retrieved_passages": [passage],
+        "draft_answer": (
+            "Phương pháp QLoRA giúp giảm đáng kể dung lượng bộ nhớ khi tinh chỉnh mô hình ngôn ngữ lớn "
+            "nhờ kỹ thuật lượng tử hóa 4-bit NormalFloat (NF4) kết hợp với Double Quantization và "
+            "Paged Optimizers [2305.14314: 3 Methodology, p.3]."
+        ),
+    }
+    verified = nodes.verify_grounding(vi_state)
+    assert verified["is_grounded"] is True
+    assert verified["grounding_score"] >= 0.8
+
+    # SSRF / unsafe base_url guard
+    with pytest.raises(ValueError):
+        LLMClient(provider="custom", base_url="http://169.254.169.254/latest/meta-data")
+    with pytest.raises(ValueError):
+        LLMClient(provider="custom", base_url="file:///etc/passwd")

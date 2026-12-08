@@ -15,14 +15,10 @@ qdrant-client>=1.11.0
 rank-bm25>=0.2.2
 networkx>=3.3
 
-# Embeddings, Reranking & LLM Orchestration
+# Embeddings & Reranking
 fastembed>=0.3.6
-langgraph>=0.2.0
-langchain-core>=0.3.0
-langchain-google-genai>=2.0.0
 
-# UI, API Server & Evaluation
+# UI & API Server
 fastapi>=0.112.0
 uvicorn>=0.30.0
 python-multipart>=0.0.9
-pytest>=8.2.0

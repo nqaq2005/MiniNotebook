@@ -1,8 +1,10 @@
+import ipaddress
 import json
 import logging
 import re
 import time
 from typing import Dict, Iterator, List, Optional, Tuple
+from urllib.parse import urlparse
 import httpx
 
 from src.agent.state import ResearchAgentState
@@ -93,6 +95,8 @@ class LLMClient:
         self.provider = (provider or settings.llm_provider or "gemini").strip().lower()
         self.model_name = (model_name or settings.llm_model or "gemini-2.5-flash").strip()
         self.base_url = (base_url if base_url is not None else settings.llm_base_url).strip()
+        if self.base_url:
+            self._validate_base_url(self.base_url)
         self.timeout = timeout or settings.llm_timeout_seconds
         self.max_tokens = settings.llm_max_tokens if max_tokens is None else max_tokens
         raw_effort = (
@@ -174,8 +178,30 @@ class LLMClient:
             return bool(self._is_valid_key(self.api_key) or self.base_url)
         return self._is_valid_key(self.api_key)
 
+    @staticmethod
+    def _validate_base_url(raw_url: str) -> None:
+        """Validate custom base_url scheme and block cloud metadata / non-HTTP endpoints."""
+        if not raw_url:
+            return
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid LLM base_url '{raw_url}': only http:// and https:// URLs are allowed.")
+        host = parsed.hostname.lower()
+        # Block cloud metadata endpoints (169.254.169.254, metadata.google.internal)
+        if host in ("metadata.google.internal", "metadata"):
+            raise ValueError("Access to cloud metadata endpoints is forbidden.")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_link_local:
+                raise ValueError("Access to link-local / metadata IP addresses is forbidden.")
+        except ValueError as exc:
+            if "forbidden" in str(exc):
+                raise
+
     def resolve_endpoint_url(self, stream: bool = False) -> str:
         """Build the target request URL based on provider and custom base_url."""
+        if self.base_url:
+            self._validate_base_url(self.base_url)
         if self.is_openai_compatible:
             default_base = self.PROVIDER_DEFAULT_BASE_URLS.get(self.provider, "https://api.openai.com/v1")
             raw_base = (self.base_url or default_base).rstrip("/")
@@ -640,16 +666,41 @@ class AgentNodes:
         verified_citations = [cid for cid in cited_brackets if cid in valid_paper_ids]
         id_score = len(verified_citations) / len(cited_brackets)
 
-        # Lexical evidence support check: verify answer words overlap with retrieved passages (COR-10)
-        context_words = set(re.findall(r"\b\w{4,}\b", " ".join(p.chunk.content.lower() for p in passages)))
-        answer_words = set(re.findall(r"\b\w{4,}\b", answer.lower()))
+        # Lexical & technical-term evidence support check (cross-lingual safe for VI answers over EN sources)
+        context_text = " ".join(
+            f"{p.chunk.paper_title} {p.chunk.section_title} {p.chunk.content}".lower()
+            for p in passages
+        )
+        context_tokens = set(re.findall(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*", context_text))
+        context_words = set(re.findall(r"\b\w{4,}\b", context_text))
+
+        # Remove citation brackets before measuring lexical support so citation tags alone cannot fake overlap
+        answer_without_tags = re.sub(r"\[[^\]]+\]", " ", answer)
+        answer_words = set(re.findall(r"\b\w{4,}\b", answer_without_tags.lower()))
         lexical_overlap = len(answer_words & context_words) / max(1, len(answer_words)) if answer_words else 1.0
 
-        score = 0.7 * id_score + 0.3 * min(1.0, lexical_overlap * 2.0)
+        # For cross-lingual answers (e.g. Vietnamese prose citing English papers), compare preserved
+        # ASCII technical terms / acronyms / numbers in the answer against the English source tokens.
+        ascii_answer_terms = {
+            tok for tok in re.findall(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*", answer_without_tags.lower())
+            if len(tok) >= 3 or any(ch.isdigit() for ch in tok)
+        }
+        has_non_ascii = any(ord(ch) > 127 for ch in answer_without_tags)
+        lang = (state.get("language") or "vi").lower()
+        is_cross_lingual = has_non_ascii or not lang.startswith("en")
+
+        if is_cross_lingual and ascii_answer_terms:
+            tech_overlap = len(ascii_answer_terms & context_tokens) / len(ascii_answer_terms)
+            effective_overlap = max(lexical_overlap, tech_overlap)
+        else:
+            effective_overlap = lexical_overlap
+
+        min_overlap = 0.20 if is_cross_lingual else 0.25
+        score = 0.7 * id_score + 0.3 * min(1.0, effective_overlap * 2.0)
         state["grounding_score"] = round(score, 2)
-        state["is_grounded"] = id_score >= 0.8 and lexical_overlap >= 0.25
+        state["is_grounded"] = id_score >= 0.8 and effective_overlap >= min_overlap
         state["verification_notes"] = (
             f"Verified {len(verified_citations)}/{len(cited_brackets)} citations "
-            f"(lexical evidence overlap: {round(lexical_overlap * 100)}%)."
+            f"(evidence overlap: {round(effective_overlap * 100)}%)."
         )
         return state

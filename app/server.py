@@ -100,10 +100,18 @@ from collections import defaultdict
 def _build_papers_list() -> List[dict]:
     items = []
     chunks_by_paper = defaultdict(list)
-    for c in vector_store.chunks_by_id.values():
+    with vector_store._lock:
+        all_chunks = list(vector_store.chunks_by_id.values())
+    for c in all_chunks:
         chunks_by_paper[c.paper_id].append(c)
 
-    for node_id, attr in citation_graph.graph.nodes(data=True):
+    with citation_graph._lock:
+        nodes_snapshot = [
+            (node_id, dict(attr), citation_graph.graph.out_degree(node_id))
+            for node_id, attr in citation_graph.graph.nodes(data=True)
+        ]
+
+    for node_id, attr, out_deg in nodes_snapshot:
         if attr.get("ingested", False):
             chunks = chunks_by_paper.get(node_id, [])
             sections = list(dict.fromkeys(c.section_title for c in chunks))
@@ -115,7 +123,7 @@ def _build_papers_list() -> List[dict]:
                     "authors": attr.get("authors", []),
                     "published_date": attr.get("published_date") or "N/A",
                     "citation_count": attr.get("citation_count", 0),
-                    "out_refs": citation_graph.graph.out_degree(node_id),
+                    "out_refs": out_deg,
                     "chunk_count": len(chunks),
                     "sections": sections,
                     "abstract": abstract_chunk[:550] + ("…" if len(abstract_chunk) > 550 else ""),
@@ -274,7 +282,11 @@ def ask_question(req: AskRequest):
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
     lang = req.language or getattr(settings, "llm_language", "vi")
-    resp = _build_agent(req).run(
+    try:
+        agent = _build_agent(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    resp = agent.run(
         question,
         language=lang,
         paper_id_filter=req.paper_id_filter,
@@ -300,7 +312,10 @@ def ask_question_stream(req: AskRequest):
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    agent = _build_agent(req)
+    try:
+        agent = _build_agent(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     lang = req.language or getattr(settings, "llm_language", "vi")
 
     def event_lines():

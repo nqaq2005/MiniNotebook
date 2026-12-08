@@ -2,6 +2,7 @@ import hashlib
 import logging
 import math
 import re
+import threading
 import uuid
 from typing import Dict, List, Optional, Protocol
 from rank_bm25 import BM25Okapi
@@ -179,6 +180,7 @@ class HybridVectorStore:
                 ),
             )
 
+        self._lock = threading.RLock()
         self.chunks_by_id: Dict[str, SectionChunk] = {}
         self._bm25: Optional[BM25Okapi] = None
         self._bm25_chunk_ids: List[str] = []
@@ -250,38 +252,41 @@ class HybridVectorStore:
             )
             for chunk, vec in zip(chunks, vectors)
         ]
-        self.client.upsert(collection_name=self.collection_name, points=points)
+        with self._lock:
+            self.client.upsert(collection_name=self.collection_name, points=points)
 
-        for chunk in chunks:
-            self.chunks_by_id[chunk.chunk_id] = chunk
+            for chunk in chunks:
+                self.chunks_by_id[chunk.chunk_id] = chunk
 
-        self._bm25_dirty = True
+            self._bm25_dirty = True
         return len(chunks)
 
     def reindex_all(self) -> int:
         """Re-compute dense embeddings for all currently stored chunks using the active embedder."""
-        all_chunks = list(self.chunks_by_id.values())
+        with self._lock:
+            all_chunks = list(self.chunks_by_id.values())
         if not all_chunks:
             return 0
         return self.index_chunks(all_chunks)
 
     def delete_paper_chunks(self, paper_id: str) -> int:
         """Delete all chunks belonging to a specific paper_id from Qdrant and BM25."""
-        target_cids = [
-            cid for cid, chunk in self.chunks_by_id.items() if chunk.paper_id == paper_id
-        ]
-        if not target_cids:
-            return 0
+        with self._lock:
+            target_cids = [
+                cid for cid, chunk in self.chunks_by_id.items() if chunk.paper_id == paper_id
+            ]
+            if not target_cids:
+                return 0
 
-        point_uuids = [self._chunk_id_to_uuid(cid) for cid in target_cids]
-        self.client.delete(
-            collection_name=self.collection_name,
-            points_selector=point_uuids,
-        )
-        for cid in target_cids:
-            self.chunks_by_id.pop(cid, None)
-        self._bm25_dirty = True
-        return len(target_cids)
+            point_uuids = [self._chunk_id_to_uuid(cid) for cid in target_cids]
+            self.client.delete(
+                collection_name=self.collection_name,
+                points_selector=point_uuids,
+            )
+            for cid in target_cids:
+                self.chunks_by_id.pop(cid, None)
+            self._bm25_dirty = True
+            return len(target_cids)
 
     def hybrid_search(
         self,
@@ -297,10 +302,13 @@ class HybridVectorStore:
         - 'dense': Dense Vector Search (Qdrant) only
         - 'sparse': Sparse Lexical Search (BM25) only
         """
-        if not self.chunks_by_id:
-            return []
-
-        self._ensure_bm25()
+        with self._lock:
+            if not self.chunks_by_id:
+                return []
+            self._ensure_bm25()
+            chunks_snapshot = dict(self.chunks_by_id)
+            bm25_model = self._bm25
+            bm25_ids = list(self._bm25_chunk_ids)
 
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
@@ -337,13 +345,13 @@ class HybridVectorStore:
         # 2. Sparse Lexical Search via BM25
         sparse_ranks: Dict[str, int] = {}
         sparse_scores: Dict[str, float] = {}
-        if mode in ("hybrid", "sparse") and self._bm25 is not None:
+        if mode in ("hybrid", "sparse") and bm25_model is not None:
             query_tokens = tokenize_scientific_text(query)
-            raw_bm25_scores = self._bm25.get_scores(query_tokens)
+            raw_bm25_scores = bm25_model.get_scores(query_tokens)
             scored_pairs = [
                 (cid, float(score))
-                for cid, score in zip(self._bm25_chunk_ids, raw_bm25_scores)
-                if (paper_id_filter is None or self.chunks_by_id[cid].paper_id == paper_id_filter)
+                for cid, score in zip(bm25_ids, raw_bm25_scores)
+                if cid in chunks_snapshot and (paper_id_filter is None or chunks_snapshot[cid].paper_id == paper_id_filter)
             ]
             scored_pairs.sort(key=lambda x: x[1], reverse=True)
             for rank_idx, (cid, score) in enumerate(scored_pairs[:top_k]):
@@ -355,7 +363,7 @@ class HybridVectorStore:
         fused_results: List[tuple[float, RetrievedPassage]] = []
 
         for cid in candidate_ids:
-            chunk = self.chunks_by_id.get(cid)
+            chunk = chunks_snapshot.get(cid)
             if not chunk:
                 continue
             rrf_score = 0.0
