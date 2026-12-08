@@ -4,7 +4,7 @@ import math
 import re
 import threading
 import uuid
-from typing import Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol
 from rank_bm25 import BM25Okapi
 
 from src.config import settings
@@ -166,6 +166,7 @@ class HybridVectorStore:
         embedder: Optional[EmbedderProtocol] = None,
         collection_name: str = settings.qdrant_collection_name,
         in_memory: bool = False,
+        client: Optional[Any] = None,
     ):
         from qdrant_client import QdrantClient
         from qdrant_client.models import Distance, VectorParams
@@ -173,7 +174,9 @@ class HybridVectorStore:
         self.embedder: EmbedderProtocol = embedder or get_default_embedder(in_memory=in_memory)
         self.collection_name = collection_name
 
-        if in_memory:
+        if client is not None:
+            self.client = client
+        elif in_memory:
             self.client = QdrantClient(":memory:")
         else:
             self.client = None
@@ -199,11 +202,28 @@ class HybridVectorStore:
                     )
                     self.client = QdrantClient(":memory:")
 
+        legacy_collection: Optional[str] = None
+        target_dim = self.embedder.dimension
+        if self.client.collection_exists(self.collection_name):
+            existing_dim = self._existing_vector_size(self.collection_name)
+            if existing_dim is not None and existing_dim != target_dim:
+                legacy_collection = self.collection_name
+                self.collection_name = f"{collection_name}_d{target_dim}"
+                logger.warning(
+                    "Qdrant collection '%s' has vector dimension %d, but active embedder '%s' uses %d. "
+                    "Using '%s' instead.",
+                    legacy_collection,
+                    existing_dim,
+                    type(self.embedder).__name__,
+                    target_dim,
+                    self.collection_name,
+                )
+
         if not self.client.collection_exists(self.collection_name):
             self.client.create_collection(
                 collection_name=self.collection_name,
                 vectors_config=VectorParams(
-                    size=self.embedder.dimension,
+                    size=target_dim,
                     distance=Distance.COSINE,
                 ),
             )
@@ -214,6 +234,54 @@ class HybridVectorStore:
         self._bm25_chunk_ids: List[str] = []
         self._bm25_dirty: bool = False
         self._sync_bm25_from_qdrant()
+
+        if legacy_collection and not self.chunks_by_id:
+            self._migrate_from_collection(legacy_collection)
+
+    def _existing_vector_size(self, name: str) -> Optional[int]:
+        """Return the configured vector dimension of an existing Qdrant collection, or None on error."""
+        try:
+            info = self.client.get_collection(name)
+            vectors = info.config.params.vectors
+            if isinstance(vectors, dict):
+                first = next(iter(vectors.values()), None)
+                return getattr(first, "size", None)
+            return getattr(vectors, "size", None)
+        except Exception:
+            return None
+
+    def _migrate_from_collection(self, source_name: str, batch_size: int = 256) -> int:
+        """Migrate stored payloads from a legacy collection into the active dimension-matched collection."""
+        migrated_chunks: List[SectionChunk] = []
+        offset = None
+        while True:
+            points, next_offset = self.client.scroll(
+                collection_name=source_name,
+                limit=1000,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for pt in points:
+                payload = pt.payload or {}
+                if "chunk_id" in payload:
+                    migrated_chunks.append(SectionChunk(**payload))
+            if next_offset is None or not points:
+                break
+            offset = next_offset
+
+        total = 0
+        for i in range(0, len(migrated_chunks), batch_size):
+            total += self.index_chunks(migrated_chunks[i : i + batch_size])
+        if total:
+            logger.info(
+                "Migrated %d chunks from '%s' to '%s' (dim=%d).",
+                total,
+                source_name,
+                self.collection_name,
+                self.embedder.dimension,
+            )
+        return total
 
     def _sync_bm25_from_qdrant(self) -> None:
         """Rebuild the in-memory BM25 index from stored Qdrant payloads on startup with pagination."""

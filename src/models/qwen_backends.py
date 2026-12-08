@@ -93,9 +93,8 @@ def _last_token_pool(last_hidden_states: Any, attention_mask: Any) -> Any:
     ]
 
 
-def _unload_components(*objects: Any) -> None:
-    """Release model references and clear CUDA cache if available."""
-    del objects
+def _release_memory() -> None:
+    """Run garbage collection and clear CUDA cache if available."""
     gc.collect()
     try:
         import torch
@@ -350,11 +349,10 @@ class QwenEmbedder:
 
     def unload(self) -> None:
         """Unload model weights from GPU/RAM to free VRAM (e.g. on Colab T4)."""
-        model, tok, proc = self._model, self._tokenizer, self._processor
         self._model = None
         self._tokenizer = None
         self._processor = None
-        _unload_components(model, tok, proc)
+        _release_memory()
 
 
 class QwenReranker:
@@ -476,6 +474,8 @@ class QwenReranker:
         assert self._tokenizer is not None
         if getattr(self._tokenizer, "padding_side", None) != "left":
             self._tokenizer.padding_side = "left"
+        if getattr(self._tokenizer, "truncation_side", None) != "left":
+            self._tokenizer.truncation_side = "left"
 
         self._token_false_id = self._tokenizer.convert_tokens_to_ids("no")
         self._token_true_id = self._tokenizer.convert_tokens_to_ids("yes")
@@ -572,8 +572,7 @@ class QwenReranker:
 
     def unload(self) -> None:
         """Unload model weights from GPU/RAM to free VRAM (e.g. on Colab T4)."""
-        model, tok, proc = self._model, self._tokenizer, self._processor
         self._model = None
         self._tokenizer = None
         self._processor = None
-        _unload_components(model, tok, proc)
+        _release_memory()

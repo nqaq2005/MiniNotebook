@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
 from src.indexing.vector_store import HybridVectorStore
 from src.ingestion.arxiv_fetcher import ArxivFetcher
