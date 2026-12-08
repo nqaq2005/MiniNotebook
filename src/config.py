@@ -45,6 +45,29 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
+    # v2 Engine & Model Backends (backward-compatible with v1 defaults)
+    # rag_engine: "hybrid" (Qdrant + BM25 + CitationGraph) or "lightrag" (LightRAG + RAG-Anything Multimodal Graph-RAG)
+    rag_engine: str = "hybrid"
+    # embedding_backend / reranker_backend: "fastembed" (ONNX CPU), "qwen" (Qwen3 text), "qwen_vl" (Qwen3-VL multimodal)
+    embedding_backend: str = "fastembed"
+    reranker_backend: str = "fastembed"
+    model_device: str = "auto"  # "auto", "cuda", "cpu"
+    model_dtype: str = "auto"   # "auto", "bf16", "fp16", "fp32"
+
+    # LightRAG + RAG-Anything Settings
+    lightrag_working_dir: Path = BASE_DIR / "data" / "lightrag_storage"
+    lightrag_query_mode: str = "hybrid"  # "local", "global", "hybrid", "mix", "naive"
+    rag_anything_parser: str = "mineru"  # "mineru" or "docling"
+    rag_anything_enable_image: bool = True
+    rag_anything_enable_table: bool = True
+    rag_anything_enable_equation: bool = True
+    # Dedicated VLM overrides for image/chart understanding (empty => reuse llm_model / llm_base_url)
+    vlm_model: str = ""
+    vlm_base_url: str = ""
+
+    # Google Colab / Drive Persistence (empty => disabled)
+    drive_sync_dir: str = ""
+
     # Storage Paths
     raw_pdf_dir: Path = BASE_DIR / "data" / "raw_pdfs"
     parsed_md_dir: Path = BASE_DIR / "data" / "parsed_md"
@@ -73,6 +96,7 @@ class Settings(BaseSettings):
         self.vector_db_dir.mkdir(parents=True, exist_ok=True)
         self.models_cache_dir.mkdir(parents=True, exist_ok=True)
         self.citation_graph_path.parent.mkdir(parents=True, exist_ok=True)
+        self.lightrag_working_dir.mkdir(parents=True, exist_ok=True)
 
 
 settings = Settings()

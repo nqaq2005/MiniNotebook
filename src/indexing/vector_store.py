@@ -107,10 +107,38 @@ class FastEmbedder:
         return vec.tolist()
 
 
-def get_default_embedder(in_memory: bool = False) -> EmbedderProtocol:
-    """Return FastEmbedder for production storage, falling back to HashingEmbedder if in-memory/offline."""
+def get_default_embedder(
+    in_memory: bool = False,
+    backend: Optional[str] = None,
+) -> EmbedderProtocol:
+    """
+    Return the configured production embedder (`fastembed`, `qwen`, or `qwen_vl`),
+    falling back gracefully to FastEmbedder -> HashingEmbedder when offline or missing optional GPU deps.
+    """
     if in_memory:
         return HashingEmbedder()
+
+    active_backend = (backend or settings.embedding_backend or "fastembed").strip().lower()
+    if active_backend in ("qwen", "qwen_vl"):
+        try:
+            from src.models.qwen_backends import QwenEmbedder
+
+            embedder = QwenEmbedder(
+                model_name=settings.embedding_model,
+                multimodal=(active_backend == "qwen_vl"),
+            )
+            # Trigger lazy load check so missing torch/transformers falls back cleanly
+            _ = embedder.dimension
+            return embedder
+        except Exception as exc:
+            import warnings
+            warnings.warn(
+                f"[MiniNotebook Warning] Failed to initialize QwenEmbedder ({exc}). "
+                "Falling back to FastEmbedder.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
     try:
         return FastEmbedder(model_name=settings.embedding_model)
     except Exception as exc:

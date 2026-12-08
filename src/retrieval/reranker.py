@@ -1,5 +1,5 @@
 import math
-from typing import List
+from typing import List, Optional
 
 from src.config import settings
 from src.indexing.vector_store import tokenize_scientific_text
@@ -15,41 +15,70 @@ class CrossEncoderReranker:
 
     def __init__(
         self,
-        model_name: str = settings.reranker_model,
+        model_name: Optional[str] = None,
         use_cross_encoder: bool = True,
+        backend: Optional[str] = None,
     ):
-        self.model_name = model_name
+        self.model_name = model_name or settings.reranker_model
         self.use_cross_encoder = use_cross_encoder
+        self.backend = (backend or settings.reranker_backend or "fastembed").strip().lower()
         self._cross_encoder = None
+        self._qwen_reranker = None
 
         if self.use_cross_encoder:
-            try:
-                from fastembed.rerank.cross_encoder import TextCrossEncoder
+            if self.backend in ("qwen", "qwen_vl"):
+                try:
+                    from src.models.qwen_backends import QwenReranker
 
-                cache_dir = settings.models_cache_dir
-                # Default to fast 85MB ONNX CrossEncoder if legacy uncached bge-reranker-base is set in .env
-                target_model = self.model_name
-                if (
-                    target_model == "BAAI/bge-reranker-base"
-                    and not any((cache_dir / "models--BAAI--bge-reranker-base" / "snapshots").glob("*/*.onnx"))
-                ):
-                    target_model = "Xenova/ms-marco-MiniLM-L-6-v2"
-                    self.model_name = target_model
+                    qr = QwenReranker(
+                        model_name=self.model_name,
+                        multimodal=(self.backend == "qwen_vl"),
+                    )
+                    qr._ensure_loaded()
+                    self._qwen_reranker = qr
+                    self.model_name = qr.model_name
+                except Exception as exc:
+                    import warnings
+                    warnings.warn(
+                        f"[MiniNotebook Warning] Failed to initialize QwenReranker ({exc}). "
+                        "Falling back to FastEmbed ONNX CrossEncoder.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
-                slug = f"models--{target_model.replace('/', '--')}"
-                is_cached = any((cache_dir / slug / "snapshots").glob("*/*.onnx"))
-                self._cross_encoder = TextCrossEncoder(
-                    model_name=target_model,
-                    cache_dir=str(cache_dir),
-                    local_files_only=is_cached,
-                )
-            except Exception:
-                self._cross_encoder = None
+            if self._qwen_reranker is None:
+                try:
+                    from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+                    cache_dir = settings.models_cache_dir
+                    # Default to fast 85MB ONNX CrossEncoder if legacy uncached bge-reranker-base is set in .env
+                    target_model = self.model_name
+                    if (
+                        target_model == "BAAI/bge-reranker-base"
+                        and not any((cache_dir / "models--BAAI--bge-reranker-base" / "snapshots").glob("*/*.onnx"))
+                    ):
+                        target_model = "Xenova/ms-marco-MiniLM-L-6-v2"
+                        self.model_name = target_model
+
+                    slug = f"models--{target_model.replace('/', '--')}"
+                    is_cached = any((cache_dir / slug / "snapshots").glob("*/*.onnx"))
+                    self._cross_encoder = TextCrossEncoder(
+                        model_name=target_model,
+                        cache_dir=str(cache_dir),
+                        local_files_only=is_cached,
+                    )
+                except Exception:
+                    self._cross_encoder = None
 
     @property
     def is_active(self) -> bool:
-        """True if the neural ONNX CrossEncoder is loaded and available."""
-        return self._cross_encoder is not None
+        """True if any neural reranker (Qwen or FastEmbed ONNX) is loaded and available."""
+        return self._qwen_reranker is not None or self._cross_encoder is not None
+
+    def unload(self) -> None:
+        """Release GPU/RAM weights when using QwenReranker."""
+        if self._qwen_reranker is not None:
+            self._qwen_reranker.unload()
 
     @staticmethod
     def _sigmoid(x: float) -> float:
@@ -65,7 +94,18 @@ class CrossEncoderReranker:
         if not passages:
             return []
 
-        if self._cross_encoder is not None:
+        if self._qwen_reranker is not None:
+            docs = [
+                f"{p.chunk.paper_title} | {p.chunk.section_title}\n{p.chunk.content}"
+                for p in passages
+            ]
+            probs = self._qwen_reranker.score_pairs(query=query, documents=docs)
+            max_sparse = max((p.sparse_score for p in passages), default=0.0) or 1.0
+
+            for passage, ce_prob in zip(passages, probs):
+                norm_sparse = passage.sparse_score / max_sparse if passage.sparse_score > 0 else 0.0
+                passage.rerank_score = 0.70 * float(ce_prob) + 0.20 * norm_sparse + 0.10 * float(passage.rerank_score)
+        elif self._cross_encoder is not None:
             docs = [
                 f"{p.chunk.paper_title} | {p.chunk.section_title}\n{p.chunk.content}"
                 for p in passages
