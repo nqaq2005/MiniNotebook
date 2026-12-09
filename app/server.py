@@ -121,6 +121,14 @@ def _get_embedder_name() -> str:
     return "None"
 
 
+def _get_active_embedding_model() -> str:
+    if active_engine == "lightrag" and lightrag_engine is not None:
+        return getattr(lightrag_engine.embedder, "model_name", settings.embedding_model)
+    if vector_store is not None:
+        return getattr(vector_store.embedder, "model_name", settings.embedding_model)
+    return settings.embedding_model
+
+
 def _trigger_drive_sync() -> None:
     if drive_sync is not None:
         drive_sync.schedule_push()
@@ -273,8 +281,8 @@ def get_stats():
             "llm_language": getattr(settings, "llm_language", "vi"),
             "llm_configured": llm_check.is_configured,
             "embedder": _get_embedder_name(),
-            "embedding_model": settings.embedding_model,
-            "reranker_model": settings.reranker_model,
+            "embedding_model": _get_active_embedding_model(),
+            "reranker_model": shared_reranker.model_name,
         },
         "papers": papers,
         "suggestions": _build_suggestions(papers),

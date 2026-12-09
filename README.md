@@ -7,6 +7,9 @@
   <img src="https://img.shields.io/badge/FastAPI-0.112+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/Qdrant-Vector%20Database-DC2626?style=for-the-badge&logo=qdrant&logoColor=white" alt="Qdrant" />
   <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker" />
+  <a href="https://colab.research.google.com/github/nqaq2005/MiniNotebook/blob/dev/notebooks/MiniNotebook_Colab.ipynb">
+    <img src="https://img.shields.io/badge/Colab-Open%20in%20Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open In Colab" />
+  </a>
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License" />
 </p>
 
@@ -19,6 +22,7 @@ MiniNotebook là hệ thống hỗ trợ đọc hiểu, đối chiếu và tổn
 - [Cài đặt và khởi chạy](#cài-đặt-và-khởi-chạy)
   - [Phương án 1: Docker Compose (khuyến nghị)](#phương-án-1-docker-compose-khuyến-nghị)
   - [Phương án 2: Môi trường Python cục bộ](#phương-án-2-môi-trường-python-cục-bộ)
+  - [Phương án 3: Google Colab (1-Click GPU + Google Drive)](#phương-án-3-google-colab-1-click-gpu--google-drive)
 - [Giao diện dòng lệnh (CLI)](#giao-diện-dòng-lệnh-cli)
 - [Tính năng chính](#tính-năng-chính)
 - [Kiến trúc hệ thống](#kiến-trúc-hệ-thống)
@@ -85,6 +89,17 @@ uvicorn app.server:app --reload --port 8000
 
 Truy cập ứng dụng tại <http://localhost:8000>.
 
+### Phương án 3: Google Colab (1-Click GPU + Google Drive)
+
+Mở trực tiếp notebook [notebooks/MiniNotebook_Colab.ipynb](./notebooks/MiniNotebook_Colab.ipynb) trên Google Colab để chạy không cần cài đặt cục bộ:
+
+- **3 cấu hình phần cứng (Profiles)**:
+  - `t4_15gb_fast`: Hybrid RAG + `Qwen3-Embedding-0.6B` & `Qwen3-Reranker-0.6B` (~3–4 GB VRAM).
+  - `t4_15gb_lightrag`: LightRAG + RAG-Anything Multimodal Graph-RAG + Qwen3-0.6B (~3–4 GB VRAM).
+  - `gpu_24gb_multimodal_vl`: LightRAG + RAG-Anything + `Qwen3-VL-Embedding-2B` & `Qwen3-VL-Reranker-2B` (cho L4 / A100).
+- **LLM API**: Chạy trực tiếp model **Unsloth GGUF** qua Ollama ngay trên Colab, hoặc dùng Gemini / OpenAI-compatible API.
+- **Đồng bộ Google Drive an toàn**: Dữ liệu chạy trên ổ đĩa cục bộ `/content/mininotebook_data` và tự động sao lưu sang `/content/drive/MyDrive/MiniNotebook` qua `DriveSync`.
+
 ---
 
 ## Giao diện dòng lệnh (CLI)
@@ -100,6 +115,14 @@ python cli.py sync-local
 
 # Đặt câu hỏi nghiên cứu hoặc đối chiếu (chế độ: hybrid, dense, sparse)
 python cli.py ask -q "Làm thế nào 3D Gaussian Splatting đạt tốc độ render thời gian thực?" --mode hybrid
+
+# Chạy với LightRAG + RAG-Anything Graph-RAG (local, global, hybrid, mix, naive)
+python cli.py --engine lightrag ask -q "So sánh các phương pháp tối ưu" --mode hybrid
+
+# Đồng bộ dữ liệu thủ công với Google Drive (khi bật DRIVE_SYNC_DIR)
+python cli.py sync pull
+python cli.py sync push
+python cli.py sync status
 
 # Xem thống kê thư viện, số phân đoạn và đồ thị trích dẫn
 python cli.py stats
