@@ -104,13 +104,15 @@ class CitationGraphStore:
             return results
 
     def save(self) -> None:
-        """Persist the citation graph to JSON."""
+        """Persist the citation graph to JSON atomically."""
         if not self.graph_path:
             return
         with self._lock:
             self.graph_path.parent.mkdir(parents=True, exist_ok=True)
             data = nx.node_link_data(self.graph)
-            self.graph_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp_path = self.graph_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp_path.replace(self.graph_path)
 
     def load(self) -> None:
         """Load the citation graph from JSON if available."""

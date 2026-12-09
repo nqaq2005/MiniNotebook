@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -67,6 +68,11 @@ class Settings(BaseSettings):
 
     # Google Colab / Drive Persistence (empty => disabled)
     drive_sync_dir: str = ""
+    drive_sync_debounce_seconds: float = 5.0
+    drive_sync_include_models: bool = False
+
+    # Root data directory; unset storage paths below are derived from it (e.g. DATA_DIR=/content/mininotebook_data on Colab)
+    data_dir: Path = BASE_DIR / "data"
 
     # Storage Paths
     raw_pdf_dir: Path = BASE_DIR / "data" / "raw_pdfs"
@@ -88,6 +94,21 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def _derive_paths_from_data_dir(self) -> "Settings":
+        derived = [
+            ("raw_pdf_dir", "raw_pdfs"),
+            ("parsed_md_dir", "parsed_md"),
+            ("vector_db_dir", "vector_db"),
+            ("models_cache_dir", "models_cache"),
+            ("citation_graph_path", "citation_graph/graph.json"),
+            ("lightrag_working_dir", "lightrag_storage"),
+        ]
+        for field_name, relative in derived:
+            if field_name not in self.model_fields_set:
+                setattr(self, field_name, Path(self.data_dir) / relative)
+        return self
 
     def ensure_dirs(self) -> None:
         """Ensure all local data directories exist."""
