@@ -100,11 +100,30 @@ async function ingestFromArxiv() {
 
   try {
     const data = await Api.ingestArxiv(query, maxPapers);
+    if (!data.papers_ingested || data.papers_ingested === 0) {
+      msg.className = 'mt-4 text-xs font-mono rounded-xl px-4 py-3 surface';
+      msg.style.color = 'var(--danger)';
+      const firstErr = Array.isArray(data.failed) && data.failed.length > 0
+        ? `${data.failed[0].paper_id}: ${data.failed[0].error}`
+        : '';
+      msg.textContent = window.currentLanguage === 'en'
+        ? (firstErr
+            ? `Failed to ingest papers (${firstErr})`
+            : 'No papers found or ArXiv/OpenAlex rate-limited this IP. Try an ArXiv ID (e.g. 2305.14314) or upload a PDF.')
+        : (firstErr
+            ? `Không thể nạp bài báo (${firstErr})`
+            : 'Không tìm thấy bài báo hoặc IP đang bị ArXiv/OpenAlex giới hạn. Thử nhập ArXiv ID (vd: 2305.14314) hoặc tải PDF lên.');
+      return;
+    }
+
     msg.className = 'mt-4 text-xs font-mono rounded-xl px-4 py-3 surface';
     msg.style.color = 'var(--ok)';
+    const warnSuffix = Array.isArray(data.failed) && data.failed.length > 0
+      ? (window.currentLanguage === 'en' ? ` (${data.failed.length} failed)` : ` (${data.failed.length} bài lỗi)`)
+      : '';
     msg.textContent = window.currentLanguage === 'en'
-      ? `✓ Added ${data.papers_ingested} papers (${data.chunks_indexed} chunks)`
-      : `✓ Đã thêm ${data.papers_ingested} bài (${data.chunks_indexed} phân đoạn)`;
+      ? `✓ Added ${data.papers_ingested} papers (${data.chunks_indexed} chunks)${warnSuffix}`
+      : `✓ Đã thêm ${data.papers_ingested} bài (${data.chunks_indexed} phân đoạn)${warnSuffix}`;
     await loadStats();
     setTimeout(() => closeAddSourceModal(), 900);
   } catch (err) {

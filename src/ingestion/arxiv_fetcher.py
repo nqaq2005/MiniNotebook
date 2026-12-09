@@ -1,4 +1,5 @@
 from datetime import date
+import logging
 import re
 import time
 from pathlib import Path
@@ -8,20 +9,24 @@ import httpx
 from src.config import settings
 from src.models.schemas import PaperMetadata
 
+logger = logging.getLogger(__name__)
+
 
 class ArxivFetcher:
     """
-    Fetches research paper metadata and PDFs from ArXiv and OpenAlex.
+    Fetches research paper metadata and PDFs from ArXiv, OpenAlex, and Semantic Scholar.
     Includes automatic multi-source fallback: if export.arxiv.org rate-limits (HTTP 429/503),
-    transparently falls back to OpenAlex API to resolve ArXiv papers, abstracts, and PDFs.
+    transparently falls back to OpenAlex API and then Semantic Scholar API.
     """
 
     OPENALEX_API_URL = "https://api.openalex.org/works"
+    OPENALEX_MAILTO = "research-assistant@example.org"
+    SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper"
     ARXIV_ID_REGEX = re.compile(
         r"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/)?((?:\d{4}\.\d{4,5})|(?:[a-zA-Z\-]+/\d{7}))(?:v\d+)?(?:\.pdf)?$",
         re.IGNORECASE,
     )
-    USER_AGENT = "MiniNotebook/0.1 (mailto:research-assistant@example.org)"
+    USER_AGENT = "MiniNotebook/0.3 (mailto:research-assistant@example.org)"
 
     def __init__(self, download_dir: Optional[Path] = None):
         self.download_dir = download_dir or settings.raw_pdf_dir
@@ -82,11 +87,11 @@ class ArxivFetcher:
         cleaned_query = query.strip()
         id_match = self.ARXIV_ID_REGEX.match(cleaned_query)
 
-        # Keep page_size small (= max_results) so ArXiv API does not fetch 100 entries per call
+        # Keep page_size small and retries low so rate-limited IPs (e.g. Colab) fall back fast
         client = arxiv.Client(
             page_size=max(min(max_results, 10), 1),
-            delay_seconds=3.5,
-            num_retries=2,
+            delay_seconds=1.5,
+            num_retries=1,
         )
 
         if id_match:
@@ -115,43 +120,158 @@ class ArxivFetcher:
                 )
             if papers:
                 return papers
-        except Exception:
-            # ArXiv API rate-limited (HTTP 429 / 503) or temporarily unavailable -> fallback to OpenAlex
-            pass
+        except Exception as exc:
+            logger.warning("ArXiv API search failed for '%s': %s. Trying OpenAlex fallback.", cleaned_query, exc)
 
-        return self.search_papers_openalex_fallback(query=cleaned_query, max_results=max_results)
+        papers = self.search_papers_openalex_fallback(query=cleaned_query, max_results=max_results)
+        if papers:
+            return papers
+
+        return self.search_papers_semantic_scholar_fallback(query=cleaned_query, max_results=max_results)
+
+    @classmethod
+    def _work_to_paper(cls, work: Dict, fallback_arxiv_id: Optional[str] = None) -> Optional[PaperMetadata]:
+        arxiv_id = cls.extract_arxiv_id_from_work(work) or fallback_arxiv_id
+        if not arxiv_id:
+            return None
+
+        pub_date_str = work.get("publication_date")
+        pub_date = None
+        if pub_date_str:
+            try:
+                pub_date = date.fromisoformat(pub_date_str)
+            except ValueError:
+                pub_date = None
+
+        authors = [
+            (auth.get("author") or {}).get("display_name", "")
+            for auth in (work.get("authorships") or [])
+            if (auth.get("author") or {}).get("display_name")
+        ]
+        abstract = cls.reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
+        referenced_works = work.get("referenced_works") or []
+
+        return PaperMetadata(
+            paper_id=arxiv_id,
+            title=(work.get("title") or f"Paper {arxiv_id}").strip(),
+            authors=authors,
+            published_date=pub_date,
+            abstract=abstract,
+            categories=["arXiv"],
+            pdf_url=f"https://arxiv.org/pdf/{arxiv_id}.pdf",
+            citation_count=work.get("cited_by_count", 0),
+            references=[w.split("/")[-1] for w in referenced_works[:50]],
+        )
 
     def search_papers_openalex_fallback(self, query: str, max_results: int = 5) -> List[PaperMetadata]:
         """
         Fallback search via OpenAlex API when export.arxiv.org returns HTTP 429 / 503.
-        Fetches works indexed from ArXiv (`locations.source.id:S4306400194`) or matching ArXiv DOIs.
+        Supports both direct ArXiv ID lookup and keyword search with `indexed_in:arxiv`.
         """
-        params = {
-            "search": query,
-            "filter": "Indexed_in:arxiv|locations.source.id:S4306400194",
-            "per-page": max(max_results * 3, 10),
-        }
+        cleaned_query = query.strip()
         headers = {"User-Agent": self.USER_AGENT}
         papers: List[PaperMetadata] = []
+        id_match = self.ARXIV_ID_REGEX.match(cleaned_query)
 
         try:
             with httpx.Client(timeout=20.0, headers=headers) as client:
-                resp = client.get(self.OPENALEX_API_URL, params=params)
-                if resp.status_code != 200:
-                    # Retry without strict filter in case filter syntax varies
+                if id_match:
+                    aid = id_match.group(1)
+                    resp = client.get(
+                        f"{self.OPENALEX_API_URL}/https://doi.org/10.48550/arXiv.{aid}",
+                        params={"mailto": self.OPENALEX_MAILTO},
+                    )
+                    if resp.status_code == 200:
+                        paper = self._work_to_paper(resp.json(), fallback_arxiv_id=aid)
+                        if paper is not None:
+                            return [paper]
+
+                results: List[Dict] = []
+                for flt in ("indexed_in:arxiv", "locations.source.id:S4306400194"):
                     resp = client.get(
                         self.OPENALEX_API_URL,
-                        params={"search": f"{query} arxiv", "per-page": max(max_results * 4, 15)},
+                        params={
+                            "search": cleaned_query,
+                            "filter": flt,
+                            "per-page": max(max_results * 3, 10),
+                            "mailto": self.OPENALEX_MAILTO,
+                        },
                     )
-                resp.raise_for_status()
-                results = resp.json().get("results", [])
+                    if resp.status_code == 200:
+                        candidate_results = resp.json().get("results", [])
+                        if candidate_results:
+                            results = candidate_results
+                            break
 
                 for work in results:
-                    arxiv_id = self.extract_arxiv_id_from_work(work)
-                    if not arxiv_id:
+                    paper = self._work_to_paper(work)
+                    if paper is None:
+                        continue
+                    papers.append(paper)
+                    if len(papers) >= max_results:
+                        break
+        except httpx.HTTPError as exc:
+            logger.warning("OpenAlex fallback search failed for '%s': %s", cleaned_query, exc)
+
+        return papers
+
+    def search_papers_semantic_scholar_fallback(self, query: str, max_results: int = 5) -> List[PaperMetadata]:
+        """
+        Secondary fallback search via Semantic Scholar Academic Graph API.
+        """
+        cleaned_query = query.strip()
+        fields = "title,authors,abstract,publicationDate,citationCount,externalIds,openAccessPdf"
+        headers = {"User-Agent": self.USER_AGENT}
+        papers: List[PaperMetadata] = []
+        id_match = self.ARXIV_ID_REGEX.match(cleaned_query)
+
+        try:
+            with httpx.Client(timeout=20.0, headers=headers) as client:
+                if id_match:
+                    aid = id_match.group(1)
+                    resp = client.get(
+                        f"{self.SEMANTIC_SCHOLAR_API_URL}/ARXIV:{aid}",
+                        params={"fields": fields},
+                    )
+                    resp.raise_for_status()
+                    items = [resp.json()]
+                else:
+                    resp = client.get(
+                        f"{self.SEMANTIC_SCHOLAR_API_URL}/search",
+                        params={
+                            "query": cleaned_query,
+                            "limit": max(max_results * 3, 10),
+                            "fields": fields,
+                        },
+                    )
+                    resp.raise_for_status()
+                    items = resp.json().get("data", [])
+
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    ext_ids = item.get("externalIds") or {}
+                    raw_arxiv = ext_ids.get("ArXiv")
+                    oa_pdf = (item.get("openAccessPdf") or {}).get("url")
+                    if not raw_arxiv and not oa_pdf:
                         continue
 
-                    pub_date_str = work.get("publication_date")
+                    paper_id = (
+                        self.normalize_arxiv_id(str(raw_arxiv))
+                        if raw_arxiv
+                        else re.sub(
+                            r"[^A-Za-z0-9_.\-]+",
+                            "_",
+                            str(item.get("paperId") or item.get("title") or "paper"),
+                        )
+                    )
+                    pdf_url = (
+                        f"https://arxiv.org/pdf/{paper_id}.pdf"
+                        if raw_arxiv
+                        else str(oa_pdf)
+                    )
+
+                    pub_date_str = item.get("publicationDate")
                     pub_date = None
                     if pub_date_str:
                         try:
@@ -160,57 +280,60 @@ class ArxivFetcher:
                             pub_date = None
 
                     authors = [
-                        (auth.get("author") or {}).get("display_name", "")
-                        for auth in (work.get("authorships") or [])
-                        if (auth.get("author") or {}).get("display_name")
+                        str(a.get("name")).strip()
+                        for a in (item.get("authors") or [])
+                        if isinstance(a, dict) and a.get("name")
                     ]
-                    abstract = self.reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
-                    referenced_works = work.get("referenced_works") or []
-
                     papers.append(
                         PaperMetadata(
-                            paper_id=arxiv_id,
-                            title=(work.get("title") or f"Paper {arxiv_id}").strip(),
+                            paper_id=paper_id,
+                            title=str(item.get("title") or f"Paper {paper_id}").strip(),
                             authors=authors,
                             published_date=pub_date,
-                            abstract=abstract,
-                            categories=["arXiv"],
-                            pdf_url=f"https://arxiv.org/pdf/{arxiv_id}.pdf",
-                            citation_count=work.get("cited_by_count", 0),
-                            references=[w.split("/")[-1] for w in referenced_works[:50]],
+                            abstract=str(item.get("abstract") or "").strip(),
+                            categories=["arXiv"] if raw_arxiv else ["SemanticScholar"],
+                            pdf_url=pdf_url,
+                            citation_count=int(item.get("citationCount") or 0),
                         )
                     )
                     if len(papers) >= max_results:
                         break
-        except httpx.HTTPError:
-            pass
+        except httpx.HTTPError as exc:
+            logger.warning("Semantic Scholar fallback search failed for '%s': %s", cleaned_query, exc)
 
         return papers
 
     def download_pdf(self, paper: PaperMetadata) -> Path:
-        """Download the PDF for a paper with retry and User-Agent header if not already cached locally."""
+        """Download the PDF for a paper with retry, `%PDF-` verification, and User-Agent header."""
         safe_filename = paper.paper_id.replace("/", "_")
         target_path = self.download_dir / f"{safe_filename}.pdf"
         if target_path.exists() and target_path.stat().st_size > 0:
             paper.local_pdf_path = str(target_path)
             return target_path
 
-        candidate_urls = [
-            paper.pdf_url or f"https://arxiv.org/pdf/{paper.paper_id}.pdf",
+        raw_candidates = [
+            paper.pdf_url,
+            f"https://arxiv.org/pdf/{paper.paper_id}.pdf",
+            f"https://arxiv.org/pdf/{paper.paper_id}",
             f"https://export.arxiv.org/pdf/{paper.paper_id}.pdf",
         ]
+        candidate_urls = list(dict.fromkeys(u for u in raw_candidates if u))
         headers = {"User-Agent": self.USER_AGENT}
 
-        last_err = None
+        last_err: Optional[Exception] = None
         for url in candidate_urls:
             for attempt in range(2):
                 try:
                     with httpx.Client(follow_redirects=True, timeout=60.0, headers=headers) as client:
                         response = client.get(url)
                         if response.status_code == 429:
-                            time.sleep(3.0 * (attempt + 1))
+                            time.sleep(2.5 * (attempt + 1))
                             continue
                         response.raise_for_status()
+                        if not response.content.startswith(b"%PDF-"):
+                            logger.warning("Non-PDF payload returned from %s (likely rate-limit/HTML page).", url)
+                            last_err = ValueError(f"Non-PDF response from {url}")
+                            break
                         target_path.write_bytes(response.content)
                         paper.local_pdf_path = str(target_path)
                         return target_path
