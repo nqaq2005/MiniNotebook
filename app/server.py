@@ -21,7 +21,7 @@ from src.agent.workflow import LiteratureReviewAgent, passage_to_dict
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
 from src.indexing.vector_store import HybridVectorStore
-from src.ingestion.pipeline import IngestionPipeline
+from src.ingestion.pipeline import IngestionPipeline, sanitize_local_paper_id
 from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.hybrid_retriever import HybridGraphRetriever
 from src.retrieval.reranker import CrossEncoderReranker
@@ -65,10 +65,11 @@ if drive_sync is not None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     yield
-    if drive_sync is not None:
-        drive_sync.flush()
+    # Close LightRAG first so storages flush to disk before DriveSync pushes them (Bug 25)
     if lightrag_engine is not None:
         lightrag_engine.close()
+    if drive_sync is not None:
+        drive_sync.flush()
 
 
 app = FastAPI(
@@ -330,22 +331,28 @@ def upload_pdf(
     if not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Invalid PDF file format (missing %PDF- header).")
 
-    safe_name = Path(file.filename).name
-    save_path = settings.raw_pdf_dir / safe_name
+    raw_stem = Path(file.filename).stem
+    safe_stem = sanitize_local_paper_id(raw_stem)
+    save_path = settings.raw_pdf_dir / f"{safe_stem}.pdf"
     save_path.write_bytes(content)
 
     clean_title = title.strip() if title and title.strip() else None
-    if active_engine == "lightrag" and lightrag_engine is not None:
-        info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
-    elif pipeline is not None:
-        info = pipeline.ingest_local_pdf(pdf_path=save_path, title=clean_title)
-    else:
-        raise HTTPException(status_code=500, detail="No ingestion engine is initialized.")
+    try:
+        if active_engine == "lightrag" and lightrag_engine is not None:
+            info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
+        elif pipeline is not None:
+            info = pipeline.ingest_local_pdf(pdf_path=save_path, title=clean_title)
+        else:
+            raise HTTPException(status_code=500, detail="No ingestion engine is initialized.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}")
     _trigger_drive_sync()
     return info
 
 
-@app.delete("/api/papers/{paper_id}")
+@app.delete("/api/papers/{paper_id:path}")
 def delete_paper(paper_id: str):
     if active_engine == "lightrag" and lightrag_engine is not None:
         removed_chunks = lightrag_engine.delete_paper(paper_id)
@@ -370,6 +377,22 @@ def sync_pull():
     if drive_sync is None:
         raise HTTPException(status_code=400, detail="DriveSync is not enabled (set DRIVE_SYNC_DIR).")
     rep = drive_sync.pull()
+    if rep.ok:
+        # Reload in-memory indices after pulling updated files from Drive (Bug 25)
+        try:
+            citation_graph._load()
+        except Exception:
+            pass
+        if vector_store is not None:
+            try:
+                vector_store._load_existing_chunks()
+            except Exception:
+                pass
+        if lightrag_engine is not None:
+            try:
+                lightrag_engine._load_sidecar()
+            except Exception:
+                pass
     return {"ok": rep.ok, **asdict(rep)}
 
 

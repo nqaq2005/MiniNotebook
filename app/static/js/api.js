@@ -31,7 +31,8 @@ const Api = {
   },
 
   async deletePaper(paperId) {
-    const res = await fetch(`/api/papers/${encodeURIComponent(paperId)}`, {
+    const encodedPath = String(paperId).split('/').map(encodeURIComponent).join('/');
+    const res = await fetch(`/api/papers/${encodedPath}`, {
       method: 'DELETE'
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

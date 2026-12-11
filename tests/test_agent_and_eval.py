@@ -136,9 +136,9 @@ def test_llm_client_custom_url_and_gemini_resolution():
 
 
 def test_llm_client_reasoning_effort_propagation():
-    # 1. Default should be 'medium'
+    # 1. Default should be 'off' (safe for OpenAI-compatible servers that reject reasoning_effort)
     client_default = LLMClient(provider="custom", base_url="http://localhost:11434/v1")
-    assert client_default.reasoning_effort == "medium"
+    assert client_default.reasoning_effort == "off"
 
     # 2. Explicit custom effort
     client_low = LLMClient(

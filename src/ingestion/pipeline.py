@@ -1,5 +1,14 @@
+import glob
+import re
 from pathlib import Path
 from typing import Dict, List, Optional
+
+
+def sanitize_local_paper_id(stem: str) -> str:
+    """Normalize local PDF stems into safe paper IDs (no spaces, brackets, slashes, or glob wildcards)."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (stem or "").strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    return cleaned or "local_paper"
 
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
@@ -65,23 +74,21 @@ class IngestionPipeline:
                 if existing > 0:
                     return 0
 
-        # Clear old chunks if re-indexing to avoid duplicates (COR-05)
-        self.vector_store.delete_paper_chunks(paper.paper_id)
-
         paper = self.fetcher.enrich_citations_openalex(paper)
         pdf_path = self.fetcher.download_pdf(paper)
         pages_data = self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
         chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
 
+        # Delete old chunks only AFTER download/parse/chunk succeeded (prevents data loss on failure)
+        self.vector_store.delete_paper_chunks(paper.paper_id)
         indexed_count = self.vector_store.index_chunks(chunks)
         self.citation_graph.add_paper(paper)
+        self.citation_graph.save()
         return indexed_count
 
     def ingest_local_pdf(self, pdf_path: Path, title: Optional[str] = None) -> Dict[str, object]:
         """Parse, chunk, and index a user-uploaded local PDF file."""
-        paper_id = pdf_path.stem.replace(" ", "_")
-        # Clear old chunks if this paper was previously uploaded (COR-05)
-        self.vector_store.delete_paper_chunks(paper_id)
+        paper_id = sanitize_local_paper_id(pdf_path.stem)
 
         pages_data = self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper_id)
 
@@ -103,6 +110,8 @@ class IngestionPipeline:
             categories=["local-pdf"],
         )
         chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
+        # Clear old chunks only after parse & chunk succeed
+        self.vector_store.delete_paper_chunks(paper_id)
         indexed_count = self.vector_store.index_chunks(chunks)
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
@@ -117,14 +126,15 @@ class IngestionPipeline:
         removed_chunks = self.vector_store.delete_paper_chunks(paper_id)
         self.citation_graph.remove_paper(paper_id)
 
-        # Clean up cached files from disk (COR-09)
+        # Clean up cached files from disk (COR-09), escaping glob metacharacters
         safe_id = paper_id.replace("/", "_")
-        for pdf_file in settings.raw_pdf_dir.glob(f"{safe_id}.pdf"):
+        escaped_id = glob.escape(safe_id)
+        for pdf_file in settings.raw_pdf_dir.glob(f"{escaped_id}.pdf"):
             try:
                 pdf_file.unlink(missing_ok=True)
             except Exception:
                 pass
-        for md_file in settings.parsed_md_dir.glob(f"{safe_id}*.md"):
+        for md_file in settings.parsed_md_dir.glob(f"{escaped_id}*.md"):
             try:
                 md_file.unlink(missing_ok=True)
             except Exception:

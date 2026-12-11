@@ -32,19 +32,29 @@ async function loadStats() {
   if (overviewSub) overviewSub.textContent = `${n} ${sourceLabel} • ${data.metrics.indexed_chunks} ${chunkLabel}`;
   if (statChunks) statChunks.textContent = data.metrics.indexed_chunks;
 
-  const cfgProvider = document.getElementById('cfg-provider');
-  const cfgModel = document.getElementById('cfg-model');
-  const cfgBaseUrl = document.getElementById('cfg-base-url');
-  const cfgReasoning = document.getElementById('cfg-reasoning');
+  window.globalState.ragEngine = (data.config && data.config.rag_engine) || 'hybrid';
 
-  if (cfgProvider) cfgProvider.value = data.config.llm_provider || 'gemini';
-  if (cfgModel) cfgModel.value = data.config.llm_model || 'gemini-2.5-flash';
-  if (cfgBaseUrl) cfgBaseUrl.value = data.config.llm_base_url || '';
-  if (cfgReasoning) cfgReasoning.value = data.config.llm_reasoning_effort || 'medium';
+  // Only hydrate settings inputs on initial page load so ingest/upload/delete do not overwrite user edits (Bug 28)
+  if (!window._configInitialized) {
+    window._configInitialized = true;
+    const cfgProvider = document.getElementById('cfg-provider');
+    const cfgModel = document.getElementById('cfg-model');
+    const cfgBaseUrl = document.getElementById('cfg-base-url');
+    const cfgReasoning = document.getElementById('cfg-reasoning');
+    const cfgLightragMode = document.getElementById('cfg-lightrag-mode');
+
+    if (cfgProvider) cfgProvider.value = data.config.llm_provider || 'gemini';
+    if (cfgModel) cfgModel.value = data.config.llm_model || 'gemini-2.5-flash';
+    if (cfgBaseUrl) cfgBaseUrl.value = data.config.llm_base_url || '';
+    if (cfgReasoning) cfgReasoning.value = data.config.llm_reasoning_effort || 'off';
+    if (cfgLightragMode) cfgLightragMode.value = data.config.lightrag_query_mode || 'hybrid';
+
+    setLanguage(localStorage.getItem('mininotebook_lang') || localStorage.getItem('scholar_lang') || data.config.llm_language || 'vi');
+    // Preserve server-configured model name on initial load (Bug 1)
+    onProviderChange(true);
+  }
 
   renderSettingsControls();
-  setLanguage(localStorage.getItem('mininotebook_lang') || localStorage.getItem('scholar_lang') || data.config.llm_language || 'vi');
-  onProviderChange();
 
   const badge = document.getElementById('llm-status-badge');
   const dot = document.getElementById('llm-dot');

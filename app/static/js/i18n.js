@@ -49,10 +49,17 @@ const UI_TRANSLATIONS = {
   'chọn từ máy tính': 'browse files',
   'Tiêu đề tùy chỉnh': 'Custom title',
   '(không bắt buộc)': '(optional)',
-  'Phân tích bằng RapidOCR & lập chỉ mục': 'Process with RapidOCR & index',
+  'Phân tích PDF & lập chỉ mục': 'Parse PDF & index',
   'Truy xuất': 'Retrieval',
   'Khuyên dùng': 'Recommended',
-  'Chỉ vector ngữ nghĩa (BGE-Small ONNX)': 'Semantic vectors only (BGE-Small ONNX)',
+  'Kết hợp Vector ngữ nghĩa + BM25 + Reranker': 'Semantic Vector + BM25 + Reranker',
+  'Chỉ tìm kiếm vector ngữ nghĩa': 'Semantic vector search only',
+  'Kết hợp thực thể cục bộ & tổng quan đồ thị tri thức': 'Combines local entities & global knowledge graph context',
+  'Đồ thị tri thức kết hợp truy xuất vector trực tiếp': 'Knowledge graph combined with direct vector retrieval',
+  'Tập trung vào thực thể và ngữ cảnh chi tiết': 'Focuses on specific entities and fine-grained context',
+  'Tổng hợp quan hệ cấp cao trên toàn bộ kho tài liệu': 'Synthesizes high-level relationships across all documents',
+  'Truy xuất đoạn văn bản cơ bản không qua đồ thị': 'Basic text chunk retrieval without graph traversal',
+  'Nguồn này không còn trong thư viện (có thể đã bị xóa).': 'This source is no longer in the library (it may have been deleted).',
   'Chỉ từ khóa (BM25Okapi)': 'Keyword search only (BM25Okapi)',
   'Mô hình ngôn ngữ': 'Language model',
   'Nhà cung cấp': 'Provider',
@@ -116,7 +123,7 @@ const UI_TRANSLATIONS = {
   'Chào mừng bạn đến với khu vực': 'Welcome to the',
   'Đang tải & phân tích PDF...': 'Loading & analyzing PDF...',
   'Đang phân tích PDF...': 'Analyzing PDF...',
-  'Đang chạy layout parser & RapidOCR...': 'Running layout parser & RapidOCR...',
+  'Đang phân tích bố cục PDF & lập chỉ mục...': 'Parsing PDF layout & indexing...',
   'Không thể kết nối đến server. Vui lòng kiểm tra terminal chạy server!': 'Cannot connect to the server. Please check the server terminal!',
   'Dừng': 'Stop',
   'Gửi': 'Send',
@@ -200,7 +207,7 @@ function t(key) {
 function translateTextNode(node) {
   if (!node || !node.nodeValue || !node.nodeValue.trim()) return;
   const parent = node.parentElement;
-  if (!parent || parent.closest('script,style,textarea,input,code,pre,[contenteditable="true"],#md-editor,#md-preview,[data-role="answer"],[data-role="thinking"],.user-bubble')) return;
+  if (!parent || parent.closest('script,style,textarea,input,code,pre,[contenteditable="true"],#md-editor,#md-preview,#md-editor-pane,#md-preview-pane,[data-role="answer"],[data-role="thinking"],.user-bubble')) return;
   let state = uiOriginalTextNodes.get(node);
   if (!state || node.nodeValue !== state.lastApplied) {
     state = { original: node.nodeValue, lastApplied: node.nodeValue };

@@ -340,7 +340,7 @@
             <input id="pdf-title" type="text" placeholder="Tự nhận diện từ PDF nếu để trống" class="field-lg" />
           </div>
 
-          <button onclick="uploadLocalPdf()" id="btn-do-upload" class="btn-fill w-full !py-3 !text-sm">Phân tích bằng RapidOCR & lập chỉ mục</button>
+          <button onclick="uploadLocalPdf()" id="btn-do-upload" class="btn-fill w-full !py-3 !text-sm">Phân tích PDF & lập chỉ mục</button>
         </div>
 
         <div id="ingest-msg" class="hidden mt-4 text-xs font-mono rounded-xl px-4 py-3 surface"></div>
@@ -369,19 +369,20 @@
         <section>
           <div class="section-title">Truy xuất</div>
           <input type="hidden" id="cfg-search-mode" value="hybrid" />
-          <div class="space-y-2">
+          <input type="hidden" id="cfg-lightrag-mode" value="hybrid" />
+          <div id="retrieval-hybrid-group" class="space-y-2">
             <button type="button" class="opt-card" data-retrieval="hybrid" onclick="setRetrieval('hybrid')">
               <span class="opt-radio"></span>
               <span class="min-w-0 text-left">
                 <span class="block text-[13px] font-medium t-strong">Hybrid <span class="chip !py-0 !px-2 !text-[10px] ml-1" style="color: var(--accent)">Khuyên dùng</span></span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Qdrant Dense + BM25 + CrossEncoder rerank</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Kết hợp Vector ngữ nghĩa + BM25 + Reranker</span>
               </span>
             </button>
             <button type="button" class="opt-card" data-retrieval="dense" onclick="setRetrieval('dense')">
               <span class="opt-radio"></span>
               <span class="min-w-0 text-left">
                 <span class="block text-[13px] font-medium t-strong">Dense</span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ vector ngữ nghĩa (BGE-Small ONNX)</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ tìm kiếm vector ngữ nghĩa</span>
               </span>
             </button>
             <button type="button" class="opt-card" data-retrieval="sparse" onclick="setRetrieval('sparse')">
@@ -389,6 +390,43 @@
               <span class="min-w-0 text-left">
                 <span class="block text-[13px] font-medium t-strong">Sparse</span>
                 <span class="block text-[11.5px] t-muted mt-0.5">Chỉ từ khóa (BM25Okapi)</span>
+              </span>
+            </button>
+          </div>
+          <div id="retrieval-lightrag-group" class="hidden space-y-2">
+            <button type="button" class="opt-card" data-lightrag-mode="hybrid" onclick="setLightragMode('hybrid')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Hybrid <span class="chip !py-0 !px-2 !text-[10px] ml-1" style="color: var(--accent)">Khuyên dùng</span></span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Kết hợp thực thể cục bộ & tổng quan đồ thị tri thức</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-lightrag-mode="mix" onclick="setLightragMode('mix')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Mix</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Đồ thị tri thức kết hợp truy xuất vector trực tiếp</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-lightrag-mode="local" onclick="setLightragMode('local')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Local</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Tập trung vào thực thể và ngữ cảnh chi tiết</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-lightrag-mode="global" onclick="setLightragMode('global')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Global</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Tổng hợp quan hệ cấp cao trên toàn bộ kho tài liệu</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-lightrag-mode="naive" onclick="setLightragMode('naive')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Naive</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Truy xuất đoạn văn bản cơ bản không qua đồ thị</span>
               </span>
             </button>
           </div>

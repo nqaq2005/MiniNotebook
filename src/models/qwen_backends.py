@@ -1,5 +1,6 @@
 import gc
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -16,10 +17,12 @@ _V1_DEFAULT_EMBEDDING = "BAAI/bge-small-en-v1.5"
 _V1_DEFAULT_RERANKER = "Xenova/ms-marco-MiniLM-L-6-v2"
 
 
+_VL_MODEL_RE = re.compile(r"(?:^|[-_/.])(?:vl|vision)(?:$|[-_/.0-9])", re.IGNORECASE)
+
+
 def is_multimodal_qwen_model(model_name: str) -> bool:
     """Return True if the model name refers to a Vision-Language (VL) Qwen model."""
-    lowered = (model_name or "").lower()
-    return "vl" in lowered or "vision" in lowered
+    return bool(_VL_MODEL_RE.search(model_name or ""))
 
 
 def _require_ml_deps() -> Tuple[Any, Any]:
@@ -156,6 +159,12 @@ class QwenEmbedder:
             )
         else:
             self.model_name = raw_name
+            if self.multimodal and not is_multimodal_qwen_model(self.model_name):
+                logger.warning(
+                    "Model '%s' does not appear to be a Qwen-VL model; switching QwenEmbedder to text mode.",
+                    self.model_name,
+                )
+                self.multimodal = False
 
         self.device_pref = device
         self.dtype_pref = dtype
@@ -193,6 +202,12 @@ class QwenEmbedder:
                 cache_dir=cache_dir,
                 trust_remote_code=True,
             )
+            proc_tok = getattr(self._processor, "tokenizer", None)
+            if proc_tok is not None:
+                if getattr(proc_tok, "padding_side", None) != "left":
+                    proc_tok.padding_side = "left"
+                if getattr(proc_tok, "truncation_side", None) != "left":
+                    proc_tok.truncation_side = "left"
             self._model = transformers.AutoModel.from_pretrained(
                 self.model_name,
                 cache_dir=cache_dir,
@@ -399,6 +414,12 @@ class QwenReranker:
             )
         else:
             self.model_name = raw_name
+            if self.multimodal and not is_multimodal_qwen_model(self.model_name):
+                logger.warning(
+                    "Model '%s' does not appear to be a Qwen-VL model; switching QwenReranker to text mode.",
+                    self.model_name,
+                )
+                self.multimodal = False
 
         self.device_pref = device
         self.dtype_pref = dtype
@@ -474,14 +495,31 @@ class QwenReranker:
         assert self._tokenizer is not None
         if getattr(self._tokenizer, "padding_side", None) != "left":
             self._tokenizer.padding_side = "left"
-        if getattr(self._tokenizer, "truncation_side", None) != "left":
-            self._tokenizer.truncation_side = "left"
+        # Keep truncation_side='right' and truncate only the <Document> text so system prompt,
+        # <Query>, and assistant prefix are never clipped off the left.
+        if getattr(self._tokenizer, "truncation_side", None) != "right":
+            self._tokenizer.truncation_side = "right"
 
         self._token_false_id = self._tokenizer.convert_tokens_to_ids("no")
         self._token_true_id = self._tokenizer.convert_tokens_to_ids("yes")
 
         self._model.to(self._device)
         self._model.eval()
+
+    def _truncate_document_for_budget(self, query: str, document: str) -> str:
+        """Truncate only the document text so system prompt, query, and assistant suffix fit in max_length."""
+        if not document or self._tokenizer is None:
+            return document
+        try:
+            template_without_doc = self._format_text_prompt(query, "")
+            overhead_ids = self._tokenizer.encode(template_without_doc, add_special_tokens=False)
+            budget = max(64, self.max_length - len(overhead_ids) - 16)
+            doc_ids = self._tokenizer.encode(document, add_special_tokens=False)
+            if len(doc_ids) <= budget:
+                return document
+            return self._tokenizer.decode(doc_ids[:budget], skip_special_tokens=True)
+        except Exception:
+            return document
 
     def _format_text_prompt(self, query: str, document: str) -> str:
         return (
@@ -519,6 +557,7 @@ class QwenReranker:
                 rendered_prompts: List[str] = []
                 pil_images: List[Any] = []
                 for doc, img in zip(doc_batch, img_batch):
+                    safe_doc = self._truncate_document_for_budget(query, doc)
                     user_content: List[Dict[str, Any]] = []
                     if img is not None:
                         pil_images.append(_load_rgb_image(img))
@@ -526,7 +565,7 @@ class QwenReranker:
                     user_content.append(
                         {
                             "type": "text",
-                            "text": f"<Instruct>: {self.instruction}\n<Query>: {query}\n<Document>: {doc}",
+                            "text": f"<Instruct>: {self.instruction}\n<Query>: {query}\n<Document>: {safe_doc}",
                         }
                     )
                     messages = [
@@ -550,7 +589,10 @@ class QwenReranker:
                 inputs = self._processor(**proc_kwargs)
             else:
                 assert self._tokenizer is not None
-                prompts = [self._format_text_prompt(query, doc) for doc in doc_batch]
+                prompts = [
+                    self._format_text_prompt(query, self._truncate_document_for_budget(query, doc))
+                    for doc in doc_batch
+                ]
                 inputs = self._tokenizer(
                     prompts,
                     padding=True,

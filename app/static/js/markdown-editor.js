@@ -51,9 +51,10 @@ function initMarkdownEditor() {
       return;
     }
 
-    // Ctrl + I: Toggle Settings (per user specification)
+    // Ctrl + I: Toggle Settings (stopPropagation prevents window handler from double-toggling, Bug 30)
     if ((e.ctrlKey || e.metaKey) && (e.key === 'i' || e.key === 'I')) {
       e.preventDefault();
+      e.stopPropagation();
       if (typeof toggleSettingsModal === 'function') {
         toggleSettingsModal();
       }
@@ -63,6 +64,7 @@ function initMarkdownEditor() {
     // Ctrl + M: Toggle Markdown panel
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
       e.preventDefault();
+      e.stopPropagation();
       if (typeof toggleMarkdownPanel === 'function') {
         toggleMarkdownPanel();
       }
@@ -72,6 +74,7 @@ function initMarkdownEditor() {
     // Ctrl + Shift + S: Toggle Sources panel
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 's' || e.key === 'S')) {
       e.preventDefault();
+      e.stopPropagation();
       if (typeof toggleSourcesSidebar === 'function') {
         toggleSourcesSidebar();
       }
@@ -357,16 +360,28 @@ function toggleMarkdownPanel() {
   }
 }
 
+let _copyResetTimer = null;
+let _copySavedIndicatorHtml = null;
+
 function copyMarkdownContent() {
   const textarea = document.getElementById('md-textarea');
   if (!textarea) return;
   navigator.clipboard.writeText(textarea.value).then(() => {
     const ind = document.getElementById('md-save-indicator');
     if (ind) {
-      const prev = ind.innerHTML;
+      // Preserve true pre-copy indicator HTML even on rapid double-clicks (Bug 4)
+      if (!_copyResetTimer) {
+        _copySavedIndicatorHtml = ind.innerHTML;
+      } else {
+        clearTimeout(_copyResetTimer);
+      }
       const copiedText = t('✓ Đã chép Markdown');
       ind.innerHTML = `<span class="text-sky-400 font-semibold">${copiedText}</span>`;
-      setTimeout(() => { ind.innerHTML = prev; }, 1800);
+      _copyResetTimer = setTimeout(() => {
+        if (_copySavedIndicatorHtml !== null) ind.innerHTML = _copySavedIndicatorHtml;
+        _copySavedIndicatorHtml = null;
+        _copyResetTimer = null;
+      }, 1800);
     }
   });
 }

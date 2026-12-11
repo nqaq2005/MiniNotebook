@@ -143,13 +143,13 @@ class RAGEvaluator:
 
         # 3. Citation Faithfulness & Evidence Grounding (COR-11)
         valid_ids = set(retrieved_paper_ids)
-        cited_ids = re.findall(r"\[([0-9]{4}\.[0-9]{4,5}|[A-Za-z0-9_.\-]+):", response.answer)
+        cited_ids = [m.strip() for m in re.findall(r"\[([^\[\]:\n]+):", response.answer) if m.strip()]
         if cited_ids:
             id_validity = sum(1 for cid in cited_ids if cid in valid_ids) / len(cited_ids)
             sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", response.answer) if "[" in s]
             overlaps = []
             for s in sentences:
-                s_cids = re.findall(r"\[([0-9]{4}\.[0-9]{4,5}|[A-Za-z0-9_.\-]+):", s)
+                s_cids = [m.strip() for m in re.findall(r"\[([^\[\]:\n]+):", s) if m.strip()]
                 if not s_cids:
                     continue
                 s_tokens = set(tokenize_scientific_text(s.lower()))
@@ -183,15 +183,22 @@ class RAGEvaluator:
             answer_relevance=round(answer_relevance, 3),
         )
 
+    @staticmethod
+    def _infer_sample_language(question: str) -> str:
+        """Infer 'vi' if question contains non-ASCII Vietnamese diacritics, else 'en'."""
+        return "vi" if any(ord(ch) > 127 for ch in (question or "")) else "en"
+
     def run_benchmark(
         self,
         agent: LiteratureReviewAgent,
         samples: List[EvalSample],
+        language: str | None = None,
     ) -> Dict[str, object]:
         """Run evaluation across a list of benchmark samples and compute aggregate scores."""
         per_sample: List[EvalMetrics] = []
         for sample in samples:
-            resp = agent.run(sample.question)
+            sample_lang = language or self._infer_sample_language(sample.question)
+            resp = agent.run(sample.question, language=sample_lang)
             metrics = self.evaluate_response(sample, resp)
             per_sample.append(metrics)
 
@@ -218,12 +225,16 @@ class RAGEvaluator:
         2. 'sparse': BM25 Lexical Search only
         3. 'hybrid': Hybrid (Qdrant + BM25 via RRF) + Reranking
         """
+        from src.retrieval.reranker import CrossEncoderReranker
+
         active_samples = samples or build_dynamic_benchmark(vector_store)
+        shared_reranker = CrossEncoderReranker()
         results: Dict[str, Dict[str, object]] = {}
         for mode in ("dense", "sparse", "hybrid"):
             retriever = HybridGraphRetriever(
                 vector_store=vector_store,
                 citation_graph=citation_graph,
+                reranker=shared_reranker,
                 search_mode=mode,
             )
             agent = LiteratureReviewAgent(retriever=retriever)

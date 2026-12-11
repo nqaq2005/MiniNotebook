@@ -33,7 +33,7 @@ function renderSourcesList() {
   const delLabel = t('Xóa nguồn');
 
   container.innerHTML = filtered.map(p => `
-    <div onclick="inspectSourcePaper('${escapeAttr(p.paper_id)}')" class="src-row">
+    <div data-src-inspect="${escapeAttr(p.paper_id)}" class="src-row">
       <div class="src-icon">
         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5zM14 3v5h5"/></svg>
       </div>
@@ -41,17 +41,34 @@ function renderSourcesList() {
         <div class="src-title-tooltip text-[13px] t-strong leading-snug line-clamp-2" data-tooltip="${escapeHtml(p.title)}" tabindex="0">${escapeHtml(p.title)}</div>
         <div class="text-[11px] t-faint font-mono mt-0.5 truncate">${escapeHtml(p.paper_id)} • ${p.chunk_count} ${chunkUnit}</div>
       </div>
-      <button onclick="event.stopPropagation(); deletePaper('${escapeAttr(p.paper_id)}')" aria-label="${delLabel}" data-tooltip="${delLabel}" class="src-del icon-btn sm shrink-0 hover:!text-[color:var(--danger)]">✕</button>
+      <button data-src-delete="${escapeAttr(p.paper_id)}" aria-label="${delLabel}" data-tooltip="${delLabel}" class="src-del icon-btn sm shrink-0 hover:!text-[color:var(--danger)]">✕</button>
     </div>
   `).join('');
+
+  container.querySelectorAll('[data-src-inspect]').forEach(row => {
+    row.addEventListener('click', () => inspectSourcePaper(row.dataset.srcInspect));
+  });
+  container.querySelectorAll('[data-src-delete]').forEach(btn => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      deletePaper(btn.dataset.srcDelete);
+    });
+  });
 }
 
 function inspectSourcePaper(paperId) {
   const papers = (window.globalState && window.globalState.papers) || [];
   const p = papers.find(x => x.paper_id === paperId);
-  if (!p) return;
+  if (!p) {
+    openDrawer(`${t('Hướng dẫn nguồn')} • ${paperId}`, `
+      <div class="surface p-4 text-xs t-muted leading-relaxed">
+        ${t('Nguồn này không còn trong thư viện (có thể đã bị xóa).')}
+      </div>
+    `);
+    return;
+  }
   const isEn = window.currentLanguage === 'en';
-  const isArxiv = /^\d{4}\.\d{4,5}$/.test(p.paper_id);
+  const isArxiv = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})$/i.test(p.paper_id);
   const linksHtml = isArxiv
     ? `<div class="flex gap-2 pt-1">
          <a href="https://arxiv.org/abs/${p.paper_id}" target="_blank" class="btn-outline !py-1.5 !text-xs">ArXiv ↗</a>
@@ -159,7 +176,7 @@ async function uploadLocalPdf() {
   btn.textContent = t('Đang phân tích PDF...');
   msg.className = 'mt-4 text-xs font-mono rounded-xl px-4 py-3 surface t-muted';
   msg.style.color = '';
-  msg.textContent = t('Đang chạy layout parser & RapidOCR...');
+  msg.textContent = t('Đang phân tích bố cục PDF & lập chỉ mục...');
 
   try {
     const data = await Api.uploadPdf(formData);
@@ -186,7 +203,7 @@ async function uploadLocalPdf() {
     msg.textContent = `${t('Lỗi')}: ${errText}`;
   } finally {
     btn.disabled = false;
-    btn.textContent = t('Phân tích bằng RapidOCR & lập chỉ mục');
+    btn.textContent = t('Phân tích PDF & lập chỉ mục');
   }
 }
 

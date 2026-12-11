@@ -26,6 +26,7 @@ class CrossEncoderReranker:
         self._qwen_reranker = None
 
         if self.use_cross_encoder:
+            fell_back_from_qwen = False
             if self.backend in ("qwen", "qwen_vl"):
                 try:
                     from src.models.qwen_backends import QwenReranker
@@ -38,6 +39,7 @@ class CrossEncoderReranker:
                     self._qwen_reranker = qr
                     self.model_name = qr.model_name
                 except Exception as exc:
+                    fell_back_from_qwen = True
                     import warnings
                     warnings.warn(
                         f"[MiniNotebook Warning] Failed to initialize QwenReranker ({exc}). "
@@ -51,9 +53,12 @@ class CrossEncoderReranker:
                     from fastembed.rerank.cross_encoder import TextCrossEncoder
 
                     cache_dir = settings.models_cache_dir
-                    # Default to fast 85MB ONNX CrossEncoder if legacy uncached bge-reranker-base is set in .env
+                    # Default to fast 85MB ONNX CrossEncoder if falling back from Qwen or legacy uncached bge-reranker-base
                     target_model = self.model_name
-                    if (
+                    if fell_back_from_qwen or "qwen" in (target_model or "").lower():
+                        target_model = "Xenova/ms-marco-MiniLM-L-6-v2"
+                        self.model_name = target_model
+                    elif (
                         target_model == "BAAI/bge-reranker-base"
                         and not any((cache_dir / "models--BAAI--bge-reranker-base" / "snapshots").glob("*/*.onnx"))
                     ):

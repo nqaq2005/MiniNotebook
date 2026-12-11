@@ -13,7 +13,7 @@ from src.models.schemas import RetrievedPassage, SectionChunk
 logger = logging.getLogger(__name__)
 
 
-TOKEN_PATTERN = re.compile(r"[a-zA-Z0-9]+(?:[-_][a-zA-Z0-9]+)*")
+TOKEN_PATTERN = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
 
 
 def tokenize_scientific_text(text: str) -> List[str]:
@@ -119,6 +119,7 @@ def get_default_embedder(
         return HashingEmbedder()
 
     active_backend = (backend or settings.embedding_backend or "fastembed").strip().lower()
+    fell_back_from_qwen = False
     if active_backend in ("qwen", "qwen_vl"):
         try:
             from src.models.qwen_backends import QwenEmbedder
@@ -131,6 +132,7 @@ def get_default_embedder(
             _ = embedder.dimension
             return embedder
         except Exception as exc:
+            fell_back_from_qwen = True
             import warnings
             warnings.warn(
                 f"[MiniNotebook Warning] Failed to initialize QwenEmbedder ({exc}). "
@@ -139,8 +141,12 @@ def get_default_embedder(
                 stacklevel=2,
             )
 
+    fastembed_model = settings.embedding_model
+    if fell_back_from_qwen or "qwen" in (fastembed_model or "").lower():
+        fastembed_model = "BAAI/bge-small-en-v1.5"
+
     try:
-        return FastEmbedder(model_name=settings.embedding_model)
+        return FastEmbedder(model_name=fastembed_model)
     except Exception as exc:
         import warnings
         warnings.warn(
@@ -424,13 +430,14 @@ class HybridVectorStore:
         dense_scores: Dict[str, float] = {}
         if mode in ("hybrid", "dense"):
             query_vec = self.embedder.embed_query(query)
-            dense_res = self.client.query_points(
-                collection_name=self.collection_name,
-                query=query_vec,
-                query_filter=query_filter,
-                limit=top_k,
-                with_payload=True,
-            ).points
+            with self._lock:
+                dense_res = self.client.query_points(
+                    collection_name=self.collection_name,
+                    query=query_vec,
+                    query_filter=query_filter,
+                    limit=top_k,
+                    with_payload=True,
+                ).points
 
             for rank_idx, pt in enumerate(dense_res):
                 cid = (pt.payload or {}).get("chunk_id")

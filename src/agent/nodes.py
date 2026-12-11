@@ -102,7 +102,7 @@ class LLMClient:
         raw_effort = (
             reasoning_effort
             if reasoning_effort is not None
-            else getattr(settings, "llm_reasoning_effort", "medium")
+            else getattr(settings, "llm_reasoning_effort", "off")
         )
         self.reasoning_effort: Optional[str] = raw_effort.strip() if raw_effort else None
         self.transport = transport
@@ -115,16 +115,19 @@ class LLMClient:
             # do NOT leak server .env secrets to arbitrary external endpoints (SEC-01)
             self.api_key = ""
         elif self.provider == "gemini":
-            self.api_key = settings.gemini_api_key.strip()
+            self.api_key = self._pick_valid_key(settings.gemini_api_key)
         elif self.provider == "openai":
-            self.api_key = (settings.openai_api_key or settings.custom_api_key).strip()
+            self.api_key = self._pick_valid_key(settings.openai_api_key, settings.custom_api_key)
         elif self.provider == "ollama":
             self.api_key = ""
+        elif self.provider in ("custom", "openai_compatible"):
+            # Never load custom_api_key without an explicit base_url (prevents leaking to api.openai.com)
+            self.api_key = self._pick_valid_key(settings.custom_api_key) if self.base_url else ""
         elif self.provider in self.OPENAI_COMPATIBLE_PROVIDERS:
-            # custom, deepseek, groq, openrouter, together, mistral
-            self.api_key = settings.custom_api_key.strip()
+            # deepseek, groq, openrouter, together, mistral
+            self.api_key = self._pick_valid_key(settings.custom_api_key)
         else:
-            self.api_key = settings.gemini_api_key.strip()
+            self.api_key = self._pick_valid_key(settings.gemini_api_key)
 
     OPENAI_COMPATIBLE_PROVIDERS = {
         "custom",
@@ -150,13 +153,23 @@ class LLMClient:
 
     @staticmethod
     def _is_valid_key(key: str) -> bool:
+        cleaned = (key or "").strip()
         placeholders = {
             "",
             "your_gemini_api_key_here",
             "your_openai_api_key_here",
             "your_custom_api_key_here",
         }
-        return key not in placeholders
+        return cleaned not in placeholders
+
+    @classmethod
+    def _pick_valid_key(cls, *candidates: str) -> str:
+        """Return the first non-placeholder API key, or empty string if none is valid."""
+        for cand in candidates:
+            cleaned = (cand or "").strip()
+            if cls._is_valid_key(cleaned):
+                return cleaned
+        return ""
 
     @property
     def is_openai_compatible(self) -> bool:
@@ -172,6 +185,8 @@ class LLMClient:
     @property
     def is_configured(self) -> bool:
         if self.is_openai_compatible:
+            if self.provider in ("custom", "openai_compatible") and not self.base_url:
+                return False
             # Local endpoints (Ollama/vLLM) don't require an API key
             if self.provider == "ollama" or (self.base_url and ("localhost" in self.base_url or "127.0.0.1" in self.base_url)):
                 return True
@@ -203,6 +218,10 @@ class LLMClient:
         if self.base_url:
             self._validate_base_url(self.base_url)
         if self.is_openai_compatible:
+            if self.provider in ("custom", "openai_compatible") and not self.base_url:
+                raise ValueError(
+                    "Provider 'custom' requires a non-empty base_url (refusing to fall back to OpenAI)."
+                )
             default_base = self.PROVIDER_DEFAULT_BASE_URLS.get(self.provider, "https://api.openai.com/v1")
             raw_base = (self.base_url or default_base).rstrip("/")
             if raw_base.endswith("/chat/completions"):
@@ -254,51 +273,65 @@ class LLMClient:
         }
         if self.max_tokens and self.max_tokens > 0:
             payload["max_tokens"] = self.max_tokens
-        if self.reasoning_effort and self.reasoning_effort.lower() not in ("none", "off"):
+        sent_reasoning = bool(
+            self.reasoning_effort and self.reasoning_effort.lower() not in ("none", "off")
+        )
+        if sent_reasoning:
             payload["reasoning_effort"] = self.reasoning_effort
 
-        router = _ThinkTagRouter()
-        with client.stream("POST", url, json=payload, headers=headers) as resp:
-            if resp.status_code >= 400:
-                body = resp.read().decode("utf-8", errors="replace")[:300]
-                raise httpx.HTTPStatusError(
-                    f"HTTP {resp.status_code} from {url}: {body}", request=resp.request, response=resp
-                )
+        def _do_stream(req_payload: Dict) -> Iterator[StreamEvent]:
+            router = _ThinkTagRouter()
+            with client.stream("POST", url, json=req_payload, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    body = resp.read().decode("utf-8", errors="replace")[:300]
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {resp.status_code} from {url}: {body}", request=resp.request, response=resp
+                    )
 
-            if "text/event-stream" not in resp.headers.get("content-type", ""):
-                # Server ignored "stream": true and returned a single JSON body
-                data = json.loads(resp.read().decode("utf-8"))
-                choice = (data.get("choices") or [{}])[0]
-                msg = choice.get("message", {}) or {}
-                reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-                if reasoning:
-                    yield ("thinking", reasoning)
-                for ev in router.feed(msg.get("content") or choice.get("text") or ""):
-                    yield ev
+                if "text/event-stream" not in resp.headers.get("content-type", ""):
+                    # Server ignored "stream": true and returned a single JSON body
+                    data = json.loads(resp.read().decode("utf-8"))
+                    choice = (data.get("choices") or [{}])[0]
+                    msg = choice.get("message", {}) or {}
+                    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                    if reasoning:
+                        yield ("thinking", reasoning)
+                    for ev in router.feed(msg.get("content") or choice.get("text") or ""):
+                        yield ev
+                    yield from router.flush()
+                    return
+
+                for data_str in self._iter_sse_data(resp):
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Upstream stream error: {chunk['error']}")
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    # vLLM / DeepSeek use `reasoning_content`, OpenRouter uses `reasoning`
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    if reasoning:
+                        yield ("thinking", reasoning)
+                    content = delta.get("content") or ""
+                    if content:
+                        yield from router.feed(content)
                 yield from router.flush()
-                return
 
-            for data_str in self._iter_sse_data(resp):
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                if chunk.get("error"):
-                    raise RuntimeError(f"Upstream stream error: {chunk['error']}")
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                # vLLM / DeepSeek use `reasoning_content`, OpenRouter uses `reasoning`
-                reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
-                if reasoning:
-                    yield ("thinking", reasoning)
-                content = delta.get("content") or ""
-                if content:
-                    yield from router.feed(content)
-            yield from router.flush()
+        try:
+            yield from _do_stream(payload)
+        except httpx.HTTPStatusError as exc:
+            # Many OpenAI-compatible servers reject unknown `reasoning_effort` with 400/422; retry once without it.
+            if sent_reasoning and exc.response is not None and exc.response.status_code in (400, 422):
+                retry_payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
+                yield from _do_stream(retry_payload)
+            else:
+                raise
 
     def _stream_gemini(self, client: httpx.Client, system: Optional[str], prompt: str, temperature: float) -> Iterator[StreamEvent]:
         url = self.resolve_endpoint_url(stream=True)
@@ -311,7 +344,7 @@ class LLMClient:
         if self.reasoning_effort:
             effort = self.reasoning_effort.lower()
             budget_map = {"low": 1024, "medium": 2048, "high": 4096, "off": 0, "none": 0}
-            if effort in budget_map and budget_map[effort] > 0:
+            if effort in budget_map:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map[effort]}
         payload: Dict = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -655,7 +688,7 @@ class AgentNodes:
             return state
 
         valid_paper_ids = {p.chunk.paper_id for p in passages}
-        cited_brackets = re.findall(r"\[([0-9]{4}\.[0-9]{4,5}|[A-Za-z0-9_.\-]+):", answer)
+        cited_brackets = [m.strip() for m in re.findall(r"\[([^\[\]:\n]+):", answer) if m.strip()]
 
         if not cited_brackets:
             state["is_grounded"] = False

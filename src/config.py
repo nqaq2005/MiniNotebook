@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_timeout_seconds: float = 300.0
     # reasoning_effort for thinking models: "low", "medium", "high", or "off"
-    llm_reasoning_effort: str = "medium"
+    llm_reasoning_effort: str = "off"
     # Response language: "vi" (Tiếng Việt) or "en" (English)
     llm_language: str = "vi"
     # 0 = do not send max_tokens (let the server decide)

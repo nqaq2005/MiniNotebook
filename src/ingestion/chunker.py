@@ -135,21 +135,33 @@ class SectionAwareChunker:
         if len(text) <= self.max_chars:
             return [text]
 
+        effective_overlap = min(max(0, self.overlap_chars), max(0, self.max_chars - 1))
+        step = max(1, self.max_chars - effective_overlap)
+
         paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
         results: List[str] = []
         current = ""
 
         for para in paragraphs:
-            if len(current) + len(para) + 2 <= self.max_chars:
-                current = f"{current}\n\n{para}".strip()
+            sep_len = 2 if current else 0
+            if len(current) + sep_len + len(para) <= self.max_chars:
+                current = f"{current}\n\n{para}".strip() if current else para
             else:
                 if current:
                     results.append(current)
-                    overlap = current[-self.overlap_chars :] if self.overlap_chars > 0 else ""
-                    current = f"{overlap}\n\n{para}".strip()
+                    overlap = current[-effective_overlap:] if effective_overlap > 0 else ""
                 else:
-                    # Single paragraph exceeds max_chars
-                    for i in range(0, len(para), self.max_chars - self.overlap_chars):
+                    overlap = ""
+
+                if len(para) <= self.max_chars:
+                    max_ov = self.max_chars - len(para) - 2
+                    if overlap and max_ov > 0:
+                        current = f"{overlap[-max_ov:]}\n\n{para}".strip()
+                    else:
+                        current = para
+                else:
+                    # Single paragraph exceeds max_chars: slice cleanly within max_chars
+                    for i in range(0, len(para), step):
                         results.append(para[i : i + self.max_chars])
                     current = ""
 

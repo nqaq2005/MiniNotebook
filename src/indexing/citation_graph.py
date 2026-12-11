@@ -170,14 +170,16 @@ class CitationGraphStore:
             with httpx.Client(timeout=10.0) as client:
                 resp = client.get(url, params=params)
                 if resp.status_code == 200:
-                    for item in resp.json().get("results", []):
-                        wid = (item.get("id") or "").split("/")[-1]
-                        name = (item.get("display_name") or "").strip()
-                        year = item.get("publication_year")
-                        if wid and name and self.graph.has_node(wid):
-                            label = f"{name} ({year})" if year else name
-                            self.graph.nodes[wid]["title"] = label
-                            updated += 1
+                    results = resp.json().get("results", [])
+                    with self._lock:
+                        for item in results:
+                            wid = (item.get("id") or "").split("/")[-1]
+                            name = (item.get("display_name") or "").strip()
+                            year = item.get("publication_year")
+                            if wid and name and self.graph.has_node(wid):
+                                label = f"{name} ({year})" if year else name
+                                self.graph.nodes[wid]["title"] = label
+                                updated += 1
             if updated > 0:
                 self.save()
         except Exception:

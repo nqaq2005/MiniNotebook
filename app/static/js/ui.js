@@ -37,7 +37,8 @@ function closeAddSourceModal() {
 function openSettingsModal() {
   const modal = document.getElementById('modal-settings');
   if (modal) modal.classList.remove('hidden');
-  onProviderChange();
+  // Preserve current model name when opening settings modal (Bug 1)
+  onProviderChange(true);
   renderSettingsControls();
 }
 
@@ -150,17 +151,24 @@ window.addEventListener('keydown', (e) => {
 });
 
 /* ================= SETTINGS CONTROLS ================= */
-function onProviderChange() {
+function onProviderChange(preserveModel = false) {
   const provEl = document.getElementById('cfg-provider');
   if (!provEl) return;
   const provider = provEl.value;
   const baseUrlInput = document.getElementById('cfg-base-url');
   const modelInput = document.getElementById('cfg-model');
   const isCustom = (provider === 'custom');
+  const isEn = window.currentLanguage === 'en';
   if (baseUrlInput) {
     baseUrlInput.disabled = !isCustom;
+    if (!isCustom && !preserveModel) {
+      // Clear stale custom base URL when switching back to a standard provider (Bug 1)
+      baseUrlInput.value = '';
+    }
     if (isCustom) {
-      baseUrlInput.placeholder = 'VD: https://...trycloudflare.com/v1 hoặc http://localhost:8000/v1';
+      baseUrlInput.placeholder = isEn
+        ? 'e.g. https://...trycloudflare.com/v1 or http://localhost:8000/v1'
+        : 'VD: https://...trycloudflare.com/v1 hoặc http://localhost:8000/v1';
     } else {
       const defaultUrls = {
         gemini: 'Google Gemini Native API',
@@ -170,7 +178,8 @@ function onProviderChange() {
         openrouter: 'https://openrouter.ai/api/v1',
         ollama: 'http://localhost:11434/v1'
       };
-      baseUrlInput.placeholder = `Mặc định (${defaultUrls[provider] || 'Official API'})`;
+      const defPrefix = isEn ? 'Default' : 'Mặc định';
+      baseUrlInput.placeholder = `${defPrefix} (${defaultUrls[provider] || 'Official API'})`;
     }
   }
   const defaultModels = {
@@ -181,22 +190,38 @@ function onProviderChange() {
     openrouter: 'deepseek/deepseek-r1',
     ollama: 'qwen2.5:7b'
   };
-  if (!isCustom && defaultModels[provider] && modelInput) {
+  if (!preserveModel && !isCustom && defaultModels[provider] && modelInput) {
     modelInput.value = defaultModels[provider];
   }
 }
 
+function setLightragMode(mode) {
+  const el = document.getElementById('cfg-lightrag-mode');
+  if (el) el.value = mode;
+  renderSettingsControls();
+}
+window.setLightragMode = setLightragMode;
+
 function renderSettingsControls() {
   if (typeof syncCustomSelects === 'function') syncCustomSelects();
   const searchEl = document.getElementById('cfg-search-mode');
+  const lrModeEl = document.getElementById('cfg-lightrag-mode');
   const reasonEl = document.getElementById('cfg-reasoning');
   const langEl = document.getElementById('cfg-language');
 
+  const isLightrag = (window.globalState && window.globalState.ragEngine === 'lightrag');
+  const hybridGroup = document.getElementById('retrieval-hybrid-group');
+  const lrGroup = document.getElementById('retrieval-lightrag-group');
+  if (hybridGroup) hybridGroup.classList.toggle('hidden', isLightrag);
+  if (lrGroup) lrGroup.classList.toggle('hidden', !isLightrag);
+
   const mode = (searchEl && searchEl.value) || 'hybrid';
-  const reason = (reasonEl && reasonEl.value) || 'medium';
+  const lrMode = (lrModeEl && lrModeEl.value) || 'hybrid';
+  const reason = (reasonEl && reasonEl.value) || 'off';
   const lang = (langEl && langEl.value) || window.currentLanguage || 'vi';
 
   document.querySelectorAll('[data-retrieval]').forEach(el => el.classList.toggle('active', el.dataset.retrieval === mode));
+  document.querySelectorAll('[data-lightrag-mode]').forEach(el => el.classList.toggle('active', el.dataset.lightragMode === lrMode));
   document.querySelectorAll('[data-reason]').forEach(el => el.classList.toggle('active', el.dataset.reason === reason));
   document.querySelectorAll('[data-langopt]').forEach(el => el.classList.toggle('active', el.dataset.langopt === lang));
   document.querySelectorAll('[data-themeopt]').forEach(el => el.classList.toggle('active', el.dataset.themeopt === (isDark() ? 'dark' : 'light')));
@@ -356,8 +381,11 @@ function initSourceTooltips() {
     if (root && root.querySelectorAll) nodes.push(...root.querySelectorAll('[title]'));
     nodes.forEach(el => {
       const title = el.getAttribute('title');
-      if (title && !el.hasAttribute('data-tooltip')) el.setAttribute('data-tooltip', title);
-      if (title) el.removeAttribute('title');
+      if (title) {
+        // Always overwrite data-tooltip so dynamic title updates (e.g. Send vs Stop) take effect (Bug 34)
+        el.setAttribute('data-tooltip', title);
+        el.removeAttribute('title');
+      }
     });
   }
 

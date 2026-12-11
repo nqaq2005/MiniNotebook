@@ -33,6 +33,7 @@ RUN mkdir -p /app/data/raw_pdfs \
              /app/data/vector_db \
              /app/data/models_cache \
              /app/data/citation_graph \
+             /app/data/lightrag_storage \
              /app/data/qdrant_server_storage && \
     chown -R appuser:appgroup /app
 

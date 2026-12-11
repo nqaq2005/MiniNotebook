@@ -155,11 +155,16 @@ class DriveSync:
 
     @staticmethod
     def _atomic_copy(src: Path, dst: Path) -> None:
-        """Copy `src` to `dst` via a temporary sibling file + `os.replace`."""
+        """Copy `src` to `dst` via a temporary sibling file + `os.replace` (Google Drive FUSE-safe)."""
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(f".{dst.name}.mnsync-tmp")
         try:
-            shutil.copy2(src, tmp)
+            shutil.copyfile(src, tmp)
+            try:
+                st = src.stat()
+                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except OSError:
+                pass
             os.replace(tmp, dst)
         except Exception:
             if tmp.exists():
@@ -256,8 +261,10 @@ class DriveSync:
         """
         report = SyncReport()
         with self._lock:
-            if not self.remote_root.parent.exists():
-                report.errors.append(f"Drive path not available: {self.remote_root}")
+            # Guard against unmounted Colab Google Drive while allowing multi-level nested subdirectories
+            remote_str = str(self.remote_root)
+            if remote_str.startswith("/content/drive/") and not Path("/content/drive/MyDrive").exists():
+                report.errors.append(f"Google Drive is not mounted: {self.remote_root}")
                 return report
 
             try:
@@ -295,7 +302,7 @@ class DriveSync:
                         }
                         missing_tracked = sorted(prev_rels - set(local_files.keys()))
                         if missing_tracked:
-                            can_delete = (self._pulled or allow_delete) and bool(local_files)
+                            can_delete = self._pulled or allow_delete
                             if can_delete:
                                 for rel_str in missing_tracked:
                                     rpath = remote_dir / rel_str
@@ -306,11 +313,11 @@ class DriveSync:
                                         except OSError as exc:
                                             report.errors.append(f"delete {target.name}/{rel_str}: {exc}")
                             else:
-                                # Preserve previous remote entries in manifest when deletion is blocked
+                                # Preserve previous remote entries in manifest when deletion is blocked on a fresh VM
                                 new_targets[target.name] = sorted(set(new_targets[target.name]) | prev_rels)
                                 report.errors.append(
                                     f"Skipped deleting {len(missing_tracked)} remote file(s) in '{target.name}': "
-                                    "pull() has not run or local directory is empty."
+                                    "pull() has not run in this process (pass allow_delete=True to override)."
                                 )
                 except OSError as exc:
                     report.errors.append(f"push {target.name}: {exc}")

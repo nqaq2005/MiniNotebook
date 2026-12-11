@@ -21,7 +21,8 @@ function setAskButtonMode(streaming) {
 // [paper_id: Section, p.X] -> numbered NotebookLM-style citation chip (SEC-06: data attribute instead of inline onclick)
 function formatInlineCitations(htmlStr) {
   const papers = (window.globalState && window.globalState.papers) || [];
-  return htmlStr.replace(/\[([0-9]{4}\.[0-9]{4,5}|[A-Za-z0-9_.\-]+):\s*([^\]]+)\]/g, (match, pid, sec) => {
+  return htmlStr.replace(/\[([^\[\]:\n]+):\s*([^\]]+)\]/g, (match, pid, sec) => {
+    pid = pid.trim();
     const idx = papers.findIndex(p => p.paper_id === pid);
     const label = idx >= 0 ? String(idx + 1) : escapeHtml(pid);
     return `<span data-paper-id="${escapeAttr(pid)}" class="cite-chip cursor-pointer" title="${escapeHtml(pid)} • ${escapeHtml(sec)}">${label}</span>`;
@@ -47,13 +48,18 @@ async function submitQuestion(e) {
   if (!question) return;
   input.value = '';
 
+  const baseUrlEl = document.getElementById('cfg-base-url');
+  const lrModeEl = document.getElementById('cfg-lightrag-mode');
+  const isLightrag = (window.globalState && window.globalState.ragEngine === 'lightrag');
   const payload = {
     question,
     language: window.currentLanguage || 'vi',
     search_mode: document.getElementById('cfg-search-mode').value,
+    lightrag_mode: isLightrag && lrModeEl ? lrModeEl.value : null,
     llm_provider: document.getElementById('cfg-provider').value,
     llm_model: document.getElementById('cfg-model').value,
-    llm_base_url: document.getElementById('cfg-base-url').value,
+    // Do not send stale value from a disabled custom base URL input (Bug 1)
+    llm_base_url: (baseUrlEl && !baseUrlEl.disabled) ? baseUrlEl.value.trim() : null,
     reasoning_effort: document.getElementById('cfg-reasoning').value,
     api_key: document.getElementById('cfg-api-key').value
   };
@@ -269,6 +275,8 @@ function createStreamingCard(question) {
           scheduleRender();
           break;
         case 'fallback': {
+          // Clear hadError when a valid extractive fallback answer is provided so Copy/Insert buttons stay available (Bug 33)
+          if (ev.text) hadError = false;
           answerText = ev.text || '';
           const n = $('notice');
           n.textContent = ev.message;
@@ -305,6 +313,12 @@ function createStreamingCard(question) {
       $('timings').textContent = `${stoppedLabel} ${fmtMs(elapsed)}` + (tFirst ? ` • first token ${fmtMs(Math.round(tFirst - tStart))}` : '');
     },
     finish() {
+      // Cancel any pending throttled render timer so it cannot re-insert the blinking cursor after completion (Bug 33)
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+      renderPending = false;
       $('answer').innerHTML = answerText
         ? formatInlineCitations(renderMarkdown(answerText))
         : `<div class="text-xs t-faint">${t('Chưa có câu trả lời.')}</div>`;

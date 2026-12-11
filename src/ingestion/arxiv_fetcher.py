@@ -308,8 +308,16 @@ class ArxivFetcher:
         safe_filename = paper.paper_id.replace("/", "_")
         target_path = self.download_dir / f"{safe_filename}.pdf"
         if target_path.exists() and target_path.stat().st_size > 0:
-            paper.local_pdf_path = str(target_path)
-            return target_path
+            try:
+                with target_path.open("rb") as fh:
+                    header = fh.read(5)
+                if header == b"%PDF-":
+                    paper.local_pdf_path = str(target_path)
+                    return target_path
+                logger.warning("Cached file %s is not a valid PDF; re-downloading.", target_path)
+                target_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         raw_candidates = [
             paper.pdf_url,
