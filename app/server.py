@@ -337,12 +337,13 @@ def sync_pull():
         raise HTTPException(status_code=400, detail="DriveSync is not enabled (set DRIVE_SYNC_DIR).")
     rep = drive_sync.pull()
     if rep.ok:
-        for fn in (
-            citation_graph._load,
-            vector_store._load_existing_chunks if vector_store is not None else None,
-            lightrag_engine._load_sidecar if lightrag_engine is not None else None,
+        for target, method in (
+            (citation_graph, "load"),
+            (vector_store, "_sync_bm25_from_qdrant"),
+            (lightrag_engine, "_load_sidecar"),
         ):
-            if fn is not None:
+            fn = getattr(target, method, None) if target is not None else None
+            if callable(fn):
                 try:
                     fn()
                 except Exception:

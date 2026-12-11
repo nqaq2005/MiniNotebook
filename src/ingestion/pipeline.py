@@ -94,8 +94,12 @@ class IngestionPipeline:
         pages_data = self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
         chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
 
-        self.vector_store.delete_paper_chunks(paper.paper_id)
+        old_cids = [cid for cid, c in self.vector_store.chunks_by_id.items() if c.paper_id == paper.paper_id]
         indexed_count = self.vector_store.index_chunks(chunks)
+        new_cid_set = {c.chunk_id for c in chunks}
+        stale_cids = [cid for cid in old_cids if cid not in new_cid_set]
+        if stale_cids:
+            self.vector_store.delete_chunk_ids(stale_cids)
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return indexed_count
@@ -113,8 +117,12 @@ class IngestionPipeline:
             categories=["local-pdf"],
         )
         chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
-        self.vector_store.delete_paper_chunks(paper_id)
+        old_cids = [cid for cid, c in self.vector_store.chunks_by_id.items() if c.paper_id == paper_id]
         indexed_count = self.vector_store.index_chunks(chunks)
+        new_cid_set = {c.chunk_id for c in chunks}
+        stale_cids = [cid for cid in old_cids if cid not in new_cid_set]
+        if stale_cids:
+            self.vector_store.delete_chunk_ids(stale_cids)
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return {"paper_id": paper_id, "title": inferred_title, "chunks_indexed": indexed_count}

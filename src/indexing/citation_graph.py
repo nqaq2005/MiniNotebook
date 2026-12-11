@@ -115,11 +115,13 @@ class CitationGraphStore:
             tmp_path.replace(self.graph_path)
 
     def load(self) -> None:
-        """Load the citation graph from JSON if available."""
+        """Load the citation graph from JSON, or reset to empty if the file was removed."""
         with self._lock:
             if self.graph_path and self.graph_path.exists():
                 raw = json.loads(self.graph_path.read_text(encoding="utf-8"))
                 self.graph = nx.node_link_graph(raw, directed=True)
+            else:
+                self.graph = nx.DiGraph()
 
     def get_stats(self) -> Dict[str, int]:
         """Return summary statistics of the citation graph."""

@@ -99,29 +99,16 @@ class CrossEncoderReranker:
         if not passages:
             return []
 
-        if self._qwen_reranker is not None:
-            docs = [
-                f"{p.chunk.paper_title} | {p.chunk.section_title}\n{p.chunk.content}"
-                for p in passages
-            ]
-            probs = self._qwen_reranker.score_pairs(query=query, documents=docs)
+        if self._qwen_reranker is not None or self._cross_encoder is not None:
+            docs = [f"{p.chunk.paper_title} | {p.chunk.section_title}\n{p.chunk.content}" for p in passages]
+            probs = (
+                [float(s) for s in self._qwen_reranker.score_pairs(query=query, documents=docs)]
+                if self._qwen_reranker is not None
+                else [self._sigmoid(float(s)) for s in self._cross_encoder.rerank(query=query, documents=docs)]
+            )
             max_sparse = max((p.sparse_score for p in passages), default=0.0) or 1.0
-
             for passage, ce_prob in zip(passages, probs):
                 norm_sparse = passage.sparse_score / max_sparse if passage.sparse_score > 0 else 0.0
-                passage.rerank_score = 0.70 * float(ce_prob) + 0.20 * norm_sparse + 0.10 * float(passage.rerank_score)
-        elif self._cross_encoder is not None:
-            docs = [
-                f"{p.chunk.paper_title} | {p.chunk.section_title}\n{p.chunk.content}"
-                for p in passages
-            ]
-            raw_scores = list(self._cross_encoder.rerank(query=query, documents=docs))
-            max_sparse = max((p.sparse_score for p in passages), default=0.0) or 1.0
-
-            for passage, ce_logit in zip(passages, raw_scores):
-                ce_prob = self._sigmoid(float(ce_logit))
-                norm_sparse = passage.sparse_score / max_sparse if passage.sparse_score > 0 else 0.0
-                # Combine Cross-Encoder probability with RRF + normalized lexical signal
                 passage.rerank_score = 0.70 * ce_prob + 0.20 * norm_sparse + 0.10 * float(passage.rerank_score)
         else:
             q_tokens = tokenize_scientific_text(query)

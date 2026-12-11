@@ -244,14 +244,17 @@ class LightRAGEngine:
     def _load_sidecar(self) -> None:
         with self._lock:
             if not self.sidecar_path.exists():
+                self.chunks_by_id = {}
+                self.doc_ids_by_paper = {}
                 return
             try:
                 raw = json.loads(self.sidecar_path.read_text(encoding="utf-8"))
-                self.chunks_by_id = {
-                    SectionChunk(**p).chunk_id: SectionChunk(**p)
-                    for p in (raw.get("chunks_by_id") or {}).values()
-                    if isinstance(p, dict)
-                }
+                loaded_chunks: Dict[str, SectionChunk] = {}
+                for payload in (raw.get("chunks_by_id") or {}).values():
+                    if isinstance(payload, dict):
+                        chunk = SectionChunk(**payload)
+                        loaded_chunks[chunk.chunk_id] = chunk
+                self.chunks_by_id = loaded_chunks
                 doc_ids: Dict[str, List[str]] = {
                     str(pid): [str(x) for x in ids]
                     for pid, ids in (raw.get("doc_ids_by_paper") or {}).items()
@@ -405,7 +408,7 @@ class LightRAGEngine:
             return await self._llm_model_func(prompt, system_prompt=system_prompt, history_messages=history_messages, **kwargs)
 
         try:
-            vlm = self._build_vlm_llm_client(self.llm_client)
+            vlm = self._build_vlm_llm_client(_ACTIVE_LLM_CLIENT.get() or self.llm_client)
         except Exception as exc:
             logger.warning("Invalid VLM configuration: %s", exc)
             return ""
@@ -797,19 +800,42 @@ class LightRAGEngine:
                 self._save_sidecar()
         return len(target_cids)
 
+    def _cleanup_stale_paper_ids(self, paper_id: str, old_cids: List[str], old_doc_ids: List[str], keep_ids: set) -> None:
+        stale_cids = [cid for cid in old_cids if cid not in keep_ids]
+        stale_doc_ids = [did for did in dict.fromkeys(old_doc_ids + stale_cids) if did not in keep_ids]
+        if stale_doc_ids and self._lightrag is not None and hasattr(self._lightrag, "adelete_by_doc_id"):
+            async def _del_stale() -> None:
+                for did in stale_doc_ids:
+                    try:
+                        await self._lightrag.adelete_by_doc_id(did)
+                    except Exception:
+                        pass
+            try:
+                self._loop_runner.run(_del_stale())
+            except Exception:
+                pass
+        for cid in stale_cids:
+            self.chunks_by_id.pop(cid, None)
+
     def _index_pdf_for_paper(
         self, paper: PaperMetadata, pdf_path: Path, preparsed_pages: Optional[List[Dict[str, Any]]] = None, replace_existing: bool = False
     ) -> int:
         with self._lock:
+            old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper.paper_id] if replace_existing else []
+            old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
+
             mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
             if mm_res is not None:
-                return self._register_paper_chunks(paper.paper_id, mm_res[0], mm_res[1])
-            pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
-            chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
-            if replace_existing:
-                self._remove_paper_from_registry_and_lightrag(paper.paper_id)
-            doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, chunks))
-            return self._register_paper_chunks(paper.paper_id, chunks, doc_ids)
+                new_chunks, new_doc_ids = mm_res
+            else:
+                pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
+                new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
+                new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks))
+
+            if replace_existing and (old_cids or old_doc_ids):
+                keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
+                self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
+            return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids)
 
     def ingest_topic(self, query: str, max_papers: int = 3) -> Dict[str, object]:
         papers = self.fetcher.search_papers(query=query, max_results=max_papers)

@@ -323,3 +323,100 @@ def test_bug29_gemini_off_sends_thinking_budget_zero():
     out = "".join(t for k, t in client.stream("hello") if k == "token")
     assert out == "Hi"
     assert captured["payload"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+
+
+def test_audit_sync_pull_reloads_graph_and_vector_store_without_attribute_error(tmp_path, monkeypatch):
+    """POST /api/sync/pull must call citation_graph.load() and vector_store._sync_bm25_from_qdrant() safely."""
+    from fastapi.testclient import TestClient
+    import app.server as srv
+    from src.indexing.citation_graph import CitationGraphStore
+    from src.indexing.vector_store import HybridVectorStore
+    from src.models.schemas import PaperMetadata, SectionChunk
+    from src.storage.drive_sync import SyncReport
+
+    cg = CitationGraphStore(graph_path=tmp_path / "graph.json")
+    cg.add_paper(PaperMetadata(paper_id="2401.00001", title="Old Paper"))
+    cg.save()
+
+    vs = HybridVectorStore(in_memory=True)
+    vs.index_chunks([
+        SectionChunk(chunk_id="c1", paper_id="2401.00001", paper_title="Old Paper", section_title="Intro", page_numbers=[1], content="hello")
+    ])
+
+    class _FakeSync:
+        def pull(self):
+            # Simulate Drive pull removing graph file and removing c1 from Qdrant
+            (tmp_path / "graph.json").unlink(missing_ok=True)
+            vs.client.delete(collection_name=vs.collection_name, points_selector=[vs._chunk_id_to_uuid("c1")])
+            return SyncReport()
+
+    monkeypatch.setattr(srv, "drive_sync", _FakeSync())
+    monkeypatch.setattr(srv, "citation_graph", cg)
+    monkeypatch.setattr(srv, "vector_store", vs)
+    monkeypatch.setattr(srv, "lightrag_engine", None)
+
+    client = TestClient(srv.app)
+    resp = client.post("/api/sync/pull")
+    assert resp.status_code == 200
+    assert resp.json()["ok"] is True
+    assert cg.graph.number_of_nodes() == 0
+    assert vs.chunks_by_id == {}
+
+
+def test_audit_lightrag_atomic_reingest_preserves_old_on_failure_and_cleans_stale(tmp_path):
+    """LightRAGEngine._index_pdf_for_paper must preserve old chunks on insert failure and clean stale IDs on success."""
+    from src.indexing.citation_graph import CitationGraphStore
+    from src.indexing.vector_store import HashingEmbedder
+    from src.models.schemas import PaperMetadata, SectionChunk
+    from src.rag_engines.lightrag_engine import LightRAGEngine
+
+    deleted_ids = []
+
+    class _FakeLR:
+        def __init__(self, fail=False):
+            self.fail = fail
+        async def ainsert(self, texts, ids=None):
+            if self.fail:
+                raise RuntimeError("simulated LLM/LightRAG insert failure")
+        async def adelete_by_doc_id(self, did):
+            deleted_ids.append(did)
+
+    class _FakeParser:
+        def parse_pdf_to_pages(self, pdf_path, paper_id):
+            return [{"page": 1, "text": "# Intro\nUpdated body text for paper."}]
+
+    lr = _FakeLR(fail=True)
+    eng = LightRAGEngine(
+        working_dir=tmp_path / "lr",
+        embedder=HashingEmbedder(dimension=32),
+        citation_graph=CitationGraphStore(graph_path=tmp_path / "cg.json"),
+        parser=_FakeParser(),
+        lightrag_instance=lr,
+    )
+    try:
+        old_chunk = SectionChunk(
+            chunk_id="p1_old_0", paper_id="p1", paper_title="Paper 1",
+            section_title="Old", page_numbers=[1], content="old content"
+        )
+        eng._register_paper_chunks("p1", [old_chunk], ["p1_old_0"])
+        paper = PaperMetadata(paper_id="p1", title="Paper 1")
+        pdf = tmp_path / "p1.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n")
+
+        # 1. Failed re-ingest must keep old_chunk intact
+        try:
+            eng._index_pdf_for_paper(paper, pdf, replace_existing=True)
+            assert False, "Expected RuntimeError"
+        except RuntimeError:
+            pass
+        assert "p1_old_0" in eng.chunks_by_id
+        assert deleted_ids == []
+
+        # 2. Successful re-ingest must replace with new chunk and delete stale p1_old_0
+        lr.fail = False
+        n = eng._index_pdf_for_paper(paper, pdf, replace_existing=True)
+        assert n >= 1
+        assert "p1_old_0" not in eng.chunks_by_id
+        assert "p1_old_0" in deleted_ids
+    finally:
+        eng.close()

@@ -290,25 +290,28 @@ class HybridVectorStore:
         return total
 
     def _sync_bm25_from_qdrant(self) -> None:
-        """Rebuild the in-memory BM25 index from stored Qdrant payloads on startup with pagination."""
-        offset = None
-        while True:
-            points, next_offset = self.client.scroll(
-                collection_name=self.collection_name,
-                limit=1000,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            for pt in points:
-                payload = pt.payload or {}
-                if "chunk_id" in payload:
-                    chunk = SectionChunk(**payload)
-                    self.chunks_by_id[chunk.chunk_id] = chunk
-            if next_offset is None or not points:
-                break
-            offset = next_offset
-        self._rebuild_bm25()
+        """Rebuild in-memory chunks & BM25 index from stored Qdrant payloads with pagination."""
+        with self._lock:
+            reloaded: Dict[str, SectionChunk] = {}
+            offset = None
+            while True:
+                points, next_offset = self.client.scroll(
+                    collection_name=self.collection_name,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for pt in points:
+                    payload = pt.payload or {}
+                    if "chunk_id" in payload:
+                        chunk = SectionChunk(**payload)
+                        reloaded[chunk.chunk_id] = chunk
+                if next_offset is None or not points:
+                    break
+                offset = next_offset
+            self.chunks_by_id = reloaded
+            self._rebuild_bm25()
 
     def _rebuild_bm25(self) -> None:
         self._bm25_chunk_ids = list(self.chunks_by_id.keys())
@@ -371,24 +374,26 @@ class HybridVectorStore:
             return 0
         return self.index_chunks(all_chunks)
 
-    def delete_paper_chunks(self, paper_id: str) -> int:
-        """Delete all chunks belonging to a specific paper_id from Qdrant and BM25."""
+    def delete_chunk_ids(self, chunk_ids: List[str]) -> int:
+        """Delete specific chunk IDs from Qdrant and in-memory BM25 registry."""
         with self._lock:
-            target_cids = [
-                cid for cid, chunk in self.chunks_by_id.items() if chunk.paper_id == paper_id
-            ]
+            target_cids = [cid for cid in chunk_ids if cid in self.chunks_by_id]
             if not target_cids:
                 return 0
-
-            point_uuids = [self._chunk_id_to_uuid(cid) for cid in target_cids]
             self.client.delete(
                 collection_name=self.collection_name,
-                points_selector=point_uuids,
+                points_selector=[self._chunk_id_to_uuid(cid) for cid in target_cids],
             )
             for cid in target_cids:
                 self.chunks_by_id.pop(cid, None)
             self._bm25_dirty = True
             return len(target_cids)
+
+    def delete_paper_chunks(self, paper_id: str) -> int:
+        """Delete all chunks belonging to a specific paper_id from Qdrant and BM25."""
+        with self._lock:
+            target_cids = [cid for cid, chunk in self.chunks_by_id.items() if chunk.paper_id == paper_id]
+            return self.delete_chunk_ids(target_cids)
 
     def hybrid_search(
         self,
