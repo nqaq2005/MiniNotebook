@@ -577,10 +577,8 @@ class AgentNodes:
                 lines.append(f"- {rel}")
         return "\n".join(lines)
 
-    def synthesize_answer(self, state: ResearchAgentState) -> ResearchAgentState:
-        """
-        Node 3: Synthesize a grounded scientific response with inline section & page citations.
-        """
+    def synthesize_answer(self, state: ResearchAgentState, prompt_override: Optional[str] = None) -> ResearchAgentState:
+        """Node 3: Synthesize a grounded scientific response with inline section & page citations."""
         question = state["question"]
         passages = state.get("retrieved_passages", [])
         lang = state.get("language") or getattr(settings, "llm_language", "vi")
@@ -597,7 +595,7 @@ class AgentNodes:
         system_prompt = get_synthesis_system_prompt(lang)
         if self.llm.is_configured:
             generated = self.llm.generate(
-                self.build_synthesis_prompt(question, passages),
+                prompt_override or self.build_synthesis_prompt(question, passages),
                 temperature=0.1,
                 system=system_prompt,
             )
@@ -610,12 +608,8 @@ class AgentNodes:
         )
         return state
 
-    def synthesize_answer_stream(self, state: ResearchAgentState) -> Iterator[Dict]:
-        """
-        Streaming variant of Node 3. Yields UI events:
-          {"type": "thinking", "text"} / {"type": "token", "text"} / {"type": "fallback", "message", "text"}
-        and finally stores the complete answer in state["draft_answer"].
-        """
+    def synthesize_answer_stream(self, state: ResearchAgentState, prompt_override: Optional[str] = None) -> Iterator[Dict]:
+        """Streaming variant of Node 3 yielding thinking/token/error/fallback events."""
         question = state["question"]
         passages = state.get("retrieved_passages", [])
         lang = state.get("language") or getattr(settings, "llm_language", "vi")
@@ -639,7 +633,7 @@ class AgentNodes:
             first_token_at: Optional[float] = None
             try:
                 for kind, text in self.llm.stream(
-                    self.build_synthesis_prompt(question, passages),
+                    prompt_override or self.build_synthesis_prompt(question, passages),
                     temperature=0.1,
                     system=system_prompt,
                 ):
