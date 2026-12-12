@@ -1,5 +1,5 @@
 import re
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 from src.config import settings
 from src.models.schemas import PaperMetadata, SectionChunk
@@ -7,26 +7,42 @@ from src.models.schemas import PaperMetadata, SectionChunk
 
 class SectionAwareChunker:
     """
-    Splits parsed academic Markdown into logical section chunks
-    (Abstract, Introduction, Methodology, Experiments, Conclusion, etc.)
-    while stripping out noisy Bibliography/References sections if desired.
+    Splits parsed academic Markdown into logical section chunks with hierarchical
+    section breadcrumbs (`Section > Subsection`) and optional Parent-Child
+    (Small-to-Big) chunking while stripping noisy Bibliography/References sections.
     """
 
     HEADING_PATTERN = re.compile(
         r"^(#{1,4}\s+.+|\*\*(?:\d+(?:\.\d+)*\s+)?[A-Z][A-Za-z0-9\s\-:,]{2,60}\*\*)$",
         re.MULTILINE,
     )
+    _NUMBERED_PREFIX_RE = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s+")
     SKIP_SECTIONS = {"references", "bibliography", "acknowledgments", "acknowledgements"}
 
     def __init__(
         self,
-        max_chars: int = settings.chunk_max_chars,
-        overlap_chars: int = settings.chunk_overlap_chars,
+        max_chars: Optional[int] = None,
+        overlap_chars: Optional[int] = None,
         skip_references: bool = True,
+        chunking_mode: Optional[str] = None,
+        parent_max_chars: Optional[int] = None,
+        child_max_chars: Optional[int] = None,
     ):
-        self.max_chars = max_chars
-        self.overlap_chars = overlap_chars
+        self.max_chars = settings.chunk_max_chars if max_chars is None else max_chars
+        self.overlap_chars = settings.chunk_overlap_chars if overlap_chars is None else overlap_chars
         self.skip_references = skip_references
+        self.chunking_mode = (chunking_mode or getattr(settings, "chunking_mode", "parent_child")).strip().lower()
+        # If caller explicitly passed a custom max_chars without parent/child overrides, respect it in flat mode
+        if max_chars is not None and chunking_mode is None and parent_max_chars is None and child_max_chars is None:
+            self.chunking_mode = "flat"
+        self.parent_max_chars = max(
+            400,
+            getattr(settings, "chunk_parent_max_chars", 3000) if parent_max_chars is None else parent_max_chars,
+        )
+        self.child_max_chars = max(
+            200,
+            getattr(settings, "chunk_child_max_chars", 900) if child_max_chars is None else child_max_chars,
+        )
 
     @staticmethod
     def _clean_heading(raw_heading: str) -> str:
@@ -34,24 +50,63 @@ class SectionAwareChunker:
         cleaned = cleaned.strip("*").strip()
         return cleaned
 
-    def _should_skip_section(self, section_title: str) -> bool:
+    @classmethod
+    def _detect_heading_level(cls, raw_heading: str, clean_title: str) -> int:
+        m = cls._NUMBERED_PREFIX_RE.match(clean_title)
+        if m:
+            depth = m.group(1).count(".") + 1
+            return max(1, min(depth, 4))
+        stripped = raw_heading.strip()
+        if stripped.startswith("#"):
+            hashes = len(stripped) - len(stripped.lstrip("#"))
+            return max(1, min(hashes, 4))
+        return 1
+
+    @staticmethod
+    def update_heading_stack(stack: List[Tuple[int, str]], level: int, title: str) -> List[str]:
+        """Update a mutable (level, title) heading stack and return the current breadcrumb path."""
+        lvl = max(1, int(level))
+        clean = " ".join(title.split()).strip()
+        if not clean:
+            return [t for _, t in stack]
+        while stack and stack[-1][0] >= lvl:
+            stack.pop()
+        stack.append((lvl, clean))
+        return [t for _, t in stack]
+
+    def _should_skip_section(self, section_title: str, section_path: Optional[List[str]] = None) -> bool:
         if not self.skip_references:
             return False
-        normalized = re.sub(r"^\d+(?:\.\d+)*\s*", "", section_title.lower()).strip().rstrip(":")
-        return normalized in self.SKIP_SECTIONS or any(
-            normalized.startswith(s) for s in self.SKIP_SECTIONS
-        )
+        candidates = list(section_path) if section_path else [section_title]
+        for cand in candidates:
+            normalized = re.sub(r"^\d+(?:\.\d+)*\s*", "", cand.lower()).strip().rstrip(":")
+            if normalized in self.SKIP_SECTIONS or any(
+                normalized.startswith(s) for s in self.SKIP_SECTIONS
+            ):
+                return True
+        return False
 
     def chunk_paper(
         self,
         paper: PaperMetadata,
         pages_data: List[Dict],
     ) -> List[SectionChunk]:
+        """Chunk a paper into section-aware segments with page tracking (returns chunks only)."""
+        chunks, _ = self.chunk_paper_with_parents(paper=paper, pages_data=pages_data)
+        return chunks
+
+    def chunk_paper_with_parents(
+        self,
+        paper: PaperMetadata,
+        pages_data: List[Dict],
+    ) -> Tuple[List[SectionChunk], Dict[str, str]]:
         """
-        Chunk a paper into section-aware segments with page number tracking.
-        Always includes the Abstract as the first chunk if present.
+        Chunk a paper into hierarchical section-aware segments with exact per-chunk page numbers.
+        In `parent_child` mode, long sections are split into parent windows (`parent_max_chars`)
+        and child retrieval chunks (`child_max_chars`), returning `(chunks, parents_by_id)`.
         """
         chunks: List[SectionChunk] = []
+        parents_by_id: Dict[str, str] = {}
 
         if paper.abstract:
             chunks.append(
@@ -60,6 +115,7 @@ class SectionAwareChunker:
                     paper_id=paper.paper_id,
                     paper_title=paper.title,
                     section_title="Abstract",
+                    section_path=["Abstract"],
                     page_numbers=[1],
                     content=paper.abstract,
                     token_estimate=len(paper.abstract) // 4,
@@ -67,37 +123,115 @@ class SectionAwareChunker:
             )
 
         sections = self._extract_sections_from_pages(pages_data)
+        use_parent_child = self.chunking_mode == "parent_child"
 
         for sec_idx, sec in enumerate(sections):
             sec_title = sec["section_title"]
-            if self._should_skip_section(sec_title):
+            sec_path = list(sec.get("section_path") or [sec_title])
+            if self._should_skip_section(sec_title, sec_path):
                 continue
-            if paper.abstract and sec_title.strip().lower() == "abstract":
+            if paper.abstract and sec_path[-1].strip().lower() == "abstract":
                 continue
 
-            sub_items = self._split_page_segments_with_overlap(sec.get("page_segments") or [(p, sec["content"]) for p in sorted(sec["pages"])[:1]])
-            for sub_idx, (text, chunk_pages) in enumerate(sub_items):
-                if not text.strip():
-                    continue
-                chunks.append(
-                    SectionChunk(
-                        chunk_id=f"{paper.paper_id}_sec{sec_idx}_{sub_idx}",
-                        paper_id=paper.paper_id,
-                        paper_title=paper.title,
-                        section_title=sec_title,
-                        page_numbers=chunk_pages or sorted(list(sec["pages"])),
-                        content=text.strip(),
-                        token_estimate=len(text) // 4,
+            page_segs = sec.get("page_segments") or [(p, sec["content"]) for p in sorted(sec["pages"])[:1]]
+            if not use_parent_child:
+                sub_items = self._split_page_segments_with_overlap(page_segs, limit=self.max_chars, overlap=self.overlap_chars)
+                for sub_idx, (text, chunk_pages) in enumerate(sub_items):
+                    if not text.strip():
+                        continue
+                    chunks.append(
+                        SectionChunk(
+                            chunk_id=f"{paper.paper_id}_sec{sec_idx}_{sub_idx}",
+                            paper_id=paper.paper_id,
+                            paper_title=paper.title,
+                            section_title=sec_title,
+                            section_path=sec_path,
+                            page_numbers=chunk_pages or sorted(list(sec["pages"])),
+                            content=text.strip(),
+                            token_estimate=len(text) // 4,
+                        )
                     )
-                )
+                continue
 
-        return chunks
+            # Parent-Child mode: group into broad parent windows, then slice into crisp child chunks
+            parent_items = self._split_page_segments_with_overlap(
+                page_segs, limit=self.parent_max_chars, overlap=min(self.overlap_chars, 200)
+            )
+            sub_idx = 0
+            for p_idx, (parent_text, parent_pages) in enumerate(parent_items):
+                parent_text = parent_text.strip()
+                if not parent_text:
+                    continue
+                if len(parent_text) <= self.child_max_chars:
+                    chunks.append(
+                        SectionChunk(
+                            chunk_id=f"{paper.paper_id}_sec{sec_idx}_{sub_idx}",
+                            paper_id=paper.paper_id,
+                            paper_title=paper.title,
+                            section_title=sec_title,
+                            section_path=sec_path,
+                            page_numbers=parent_pages or sorted(list(sec["pages"])),
+                            content=parent_text,
+                            token_estimate=len(parent_text) // 4,
+                        )
+                    )
+                    sub_idx += 1
+                    continue
+
+                parent_id = f"{paper.paper_id}_sec{sec_idx}_p{p_idx}"
+                child_overlap = min(self.overlap_chars, max(0, self.child_max_chars // 4))
+                # Preserve page attribution by slicing from the page segments belonging to this parent
+                parent_page_segs = [(p, txt) for p, txt in page_segs if p in set(parent_pages)] if len(parent_items) == 1 else [(parent_pages[0] if parent_pages else 1, parent_text)]
+                child_items = self._split_page_segments_with_overlap(
+                    parent_page_segs if len(parent_items) == 1 else [(parent_pages[0] if parent_pages else 1, parent_text)],
+                    limit=self.child_max_chars,
+                    overlap=child_overlap,
+                )
+                if len(child_items) <= 1:
+                    chunks.append(
+                        SectionChunk(
+                            chunk_id=f"{paper.paper_id}_sec{sec_idx}_{sub_idx}",
+                            paper_id=paper.paper_id,
+                            paper_title=paper.title,
+                            section_title=sec_title,
+                            section_path=sec_path,
+                            page_numbers=parent_pages or sorted(list(sec["pages"])),
+                            content=parent_text,
+                            token_estimate=len(parent_text) // 4,
+                        )
+                    )
+                    sub_idx += 1
+                    continue
+
+                parents_by_id[parent_id] = parent_text
+                for child_text, child_pages in child_items:
+                    child_text = child_text.strip()
+                    if not child_text:
+                        continue
+                    chunks.append(
+                        SectionChunk(
+                            chunk_id=f"{paper.paper_id}_sec{sec_idx}_{sub_idx}",
+                            paper_id=paper.paper_id,
+                            paper_title=paper.title,
+                            section_title=sec_title,
+                            section_path=sec_path,
+                            parent_id=parent_id,
+                            page_numbers=child_pages or parent_pages or sorted(list(sec["pages"])),
+                            content=child_text,
+                            token_estimate=len(child_text) // 4,
+                        )
+                    )
+                    sub_idx += 1
+
+        return chunks, parents_by_id
 
     def _extract_sections_from_pages(self, pages_data: List[Dict]) -> List[Dict]:
-        """Group page text by detected academic section headings."""
+        """Group page text by detected academic section headings while tracking hierarchy."""
         sections: List[Dict] = []
+        heading_stack: List[Tuple[int, str]] = []
         current_section = {
             "section_title": "Introduction / Overview",
+            "section_path": ["Introduction / Overview"],
             "content": "",
             "pages": set(),
             "page_segments": [],
@@ -125,8 +259,12 @@ class SectionAwareChunker:
                 if not is_caption and self.HEADING_PATTERN.match(stripped):
                     if current_section["content"].strip():
                         sections.append(current_section)
+                    clean_title = self._clean_heading(stripped)
+                    level = self._detect_heading_level(stripped, clean_title)
+                    path = self.update_heading_stack(heading_stack, level, clean_title)
                     current_section = {
-                        "section_title": self._clean_heading(stripped),
+                        "section_title": " > ".join(path),
+                        "section_path": path,
                         "content": "",
                         "pages": {page_num},
                         "page_segments": [],
@@ -149,7 +287,8 @@ class SectionAwareChunker:
             tail = tail[m.end():] if m else ""
         return tail.lstrip()
 
-    def _slice_long_paragraph(self, para: str, effective_overlap: int) -> List[str]:
+    def _slice_long_paragraph(self, para: str, effective_overlap: int, limit: Optional[int] = None) -> List[str]:
+        max_len = self.max_chars if limit is None else limit
         slices: List[str] = []
         n = len(para)
         start = 0
@@ -158,24 +297,28 @@ class SectionAwareChunker:
                 start += 1
             if start >= n:
                 break
-            if n - start <= self.max_chars:
+            if n - start <= max_len:
                 piece = para[start:].strip()
                 if piece:
                     slices.append(piece)
                 break
-            end = start + self.max_chars
-            # Cut at the last whitespace within [start, end] so words are never split mid-way
+            end = start + max_len
             cut = end
             if end < n and not para[end].isspace():
-                sp = para.rfind(" ", start, end)
-                if sp > start:
-                    cut = sp
+                # Prefer sentence boundary ('. ', '? ', '! ') in the last 30% of the window before falling back to whitespace
+                sent_floor = start + int(max_len * 0.7)
+                sent_cut = max(para.rfind(". ", sent_floor, end), para.rfind("? ", sent_floor, end), para.rfind("! ", sent_floor, end))
+                if sent_cut > start:
+                    cut = sent_cut + 1
+                else:
+                    sp = para.rfind(" ", start, end)
+                    if sp > start:
+                        cut = sp
             piece = para[start:cut].strip()
             if piece:
                 slices.append(piece)
             if cut >= n:
                 break
-            # Compute next start with word-aligned overlap, guaranteeing forward progress
             if effective_overlap > 0:
                 ov_start = max(start + 1, cut - effective_overlap)
                 if ov_start > 0 and not para[ov_start - 1].isspace():
@@ -190,8 +333,12 @@ class SectionAwareChunker:
             start = nxt
         return slices
 
-    def _split_page_segments_with_overlap(self, page_segments: List) -> List:
+    def _split_page_segments_with_overlap(
+        self, page_segments: List, limit: Optional[int] = None, overlap: Optional[int] = None
+    ) -> List:
         """Split (page_num, text) segments into (chunk_text, sorted_page_nums) preserving exact chunk pages."""
+        max_len = self.max_chars if limit is None else limit
+        ov_chars = self.overlap_chars if overlap is None else overlap
         tagged_paras = []
         for pnum, seg_text in page_segments:
             for para in (seg_text or "").split("\n\n"):
@@ -201,30 +348,30 @@ class SectionAwareChunker:
         if not tagged_paras:
             return []
 
-        effective_overlap = min(max(0, self.overlap_chars), max(0, self.max_chars - 1))
+        effective_overlap = min(max(0, ov_chars), max(0, max_len - 1))
         results = []
         current = ""
         current_pages = set()
 
         for pnum, para in tagged_paras:
             sep_len = 2 if current else 0
-            if len(current) + sep_len + len(para) <= self.max_chars:
+            if len(current) + sep_len + len(para) <= max_len:
                 current = f"{current}\n\n{para}".strip() if current else para
                 current_pages.add(pnum)
             else:
                 if current:
                     results.append((current, sorted(current_pages)))
-                    overlap = self._tail_on_word_boundary(current, effective_overlap)
+                    overlap_txt = self._tail_on_word_boundary(current, effective_overlap)
                 else:
-                    overlap = ""
+                    overlap_txt = ""
 
-                if len(para) <= self.max_chars:
-                    max_ov = self.max_chars - len(para) - 2
-                    ov_fit = self._tail_on_word_boundary(overlap, max_ov) if overlap and max_ov > 0 else ""
+                if len(para) <= max_len:
+                    max_ov = max_len - len(para) - 2
+                    ov_fit = self._tail_on_word_boundary(overlap_txt, max_ov) if overlap_txt and max_ov > 0 else ""
                     current = f"{ov_fit}\n\n{para}".strip() if ov_fit else para
                     current_pages = {pnum}
                 else:
-                    slices = self._slice_long_paragraph(para, effective_overlap)
+                    slices = self._slice_long_paragraph(para, effective_overlap, limit=max_len)
                     for sl in slices[:-1]:
                         results.append((sl, [pnum]))
                     current = slices[-1] if slices else ""
@@ -234,13 +381,15 @@ class SectionAwareChunker:
             results.append((current, sorted(current_pages)))
         return results
 
-    def _split_text_with_overlap(self, text: str) -> List[str]:
+    def _split_text_with_overlap(self, text: str, limit: Optional[int] = None, overlap: Optional[int] = None) -> List[str]:
         """Split long section text by paragraphs while respecting max_chars and word-boundary overlap."""
+        max_len = self.max_chars if limit is None else limit
+        ov_chars = self.overlap_chars if overlap is None else overlap
         text = text.strip()
-        if len(text) <= self.max_chars:
+        if len(text) <= max_len:
             return [text]
 
-        effective_overlap = min(max(0, self.overlap_chars), max(0, self.max_chars - 1))
+        effective_overlap = min(max(0, ov_chars), max(0, max_len - 1))
 
         paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
         results: List[str] = []
@@ -248,21 +397,21 @@ class SectionAwareChunker:
 
         for para in paragraphs:
             sep_len = 2 if current else 0
-            if len(current) + sep_len + len(para) <= self.max_chars:
+            if len(current) + sep_len + len(para) <= max_len:
                 current = f"{current}\n\n{para}".strip() if current else para
             else:
                 if current:
                     results.append(current)
-                    overlap = self._tail_on_word_boundary(current, effective_overlap)
+                    overlap_txt = self._tail_on_word_boundary(current, effective_overlap)
                 else:
-                    overlap = ""
+                    overlap_txt = ""
 
-                if len(para) <= self.max_chars:
-                    max_ov = self.max_chars - len(para) - 2
-                    ov_fit = self._tail_on_word_boundary(overlap, max_ov) if overlap and max_ov > 0 else ""
+                if len(para) <= max_len:
+                    max_ov = max_len - len(para) - 2
+                    ov_fit = self._tail_on_word_boundary(overlap_txt, max_ov) if overlap_txt and max_ov > 0 else ""
                     current = f"{ov_fit}\n\n{para}".strip() if ov_fit else para
                 else:
-                    results.extend(self._slice_long_paragraph(para, effective_overlap))
+                    results.extend(self._slice_long_paragraph(para, effective_overlap, limit=max_len))
                     current = ""
 
         if current:

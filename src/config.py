@@ -90,7 +90,11 @@ class Settings(BaseSettings):
     models_cache_dir: Path = BASE_DIR / "data" / "models_cache"
     citation_graph_path: Path = BASE_DIR / "data" / "citation_graph" / "graph.json"
 
-    # Retrieval Parameters
+    # Retrieval & Chunking Parameters
+    # chunking_mode: "parent_child" (small 900-char child for dense/rerank + 3000-char parent for LightRAG/LLM) or "flat"
+    chunking_mode: str = "parent_child"
+    chunk_parent_max_chars: int = 3000
+    chunk_child_max_chars: int = 900
     chunk_max_chars: int = 1800
     chunk_overlap_chars: int = 200
     initial_top_k: int = 20

@@ -27,7 +27,15 @@ class SectionChunk(BaseModel):
     chunk_id: str = Field(..., description="Unique chunk identifier (e.g. '2305.14314_sec2_0')")
     paper_id: str = Field(..., description="Parent paper identifier")
     paper_title: str = Field(..., description="Parent paper title")
-    section_title: str = Field(..., description="Section heading (e.g., '3. Methodology')")
+    section_title: str = Field(..., description="Section heading or breadcrumb (e.g., '3. Method > 3.2 Loss')")
+    section_path: List[str] = Field(
+        default_factory=list,
+        description="Hierarchical section breadcrumb path from top-level heading to current subsection",
+    )
+    parent_id: Optional[str] = Field(
+        None,
+        description="Optional parent chunk identifier for Parent-Child (Small-to-Big) retrieval",
+    )
     page_numbers: List[int] = Field(default_factory=list, description="Pages covered by this chunk")
     content: str = Field(..., description="Markdown text content of the chunk")
     token_estimate: int = Field(0, description="Approximate token count")

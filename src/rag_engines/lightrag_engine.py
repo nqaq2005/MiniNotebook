@@ -232,6 +232,7 @@ class LightRAGEngine:
 
         self.sidecar_path = self.working_dir / self.SIDECAR_FILENAME
         self.chunks_by_id: Dict[str, SectionChunk] = {}
+        self.parents_by_id: Dict[str, str] = {}
         self.doc_ids_by_paper: Dict[str, List[str]] = {}
         self._load_sidecar()
 
@@ -274,6 +275,7 @@ class LightRAGEngine:
         with self._lock:
             if not self.sidecar_path.exists():
                 self.chunks_by_id = {}
+                self.parents_by_id = {}
                 self.doc_ids_by_paper = {}
                 return
             try:
@@ -284,6 +286,11 @@ class LightRAGEngine:
                         chunk = SectionChunk(**payload)
                         loaded_chunks[chunk.chunk_id] = chunk
                 self.chunks_by_id = loaded_chunks
+                self.parents_by_id = {
+                    str(pid): str(txt)
+                    for pid, txt in (raw.get("parents_by_id") or {}).items()
+                    if isinstance(txt, str) and txt.strip()
+                }
                 doc_ids: Dict[str, List[str]] = {
                     str(pid): [str(x) for x in ids]
                     for pid, ids in (raw.get("doc_ids_by_paper") or {}).items()
@@ -302,6 +309,7 @@ class LightRAGEngine:
             self.working_dir.mkdir(parents=True, exist_ok=True)
             payload = {
                 "chunks_by_id": {cid: c.model_dump() for cid, c in self.chunks_by_id.items()},
+                "parents_by_id": self.parents_by_id,
                 "doc_ids_by_paper": self.doc_ids_by_paper,
             }
             tmp = self.sidecar_path.with_suffix(".json.tmp")
@@ -627,39 +635,98 @@ class LightRAGEngine:
         chunker: Optional[SectionAwareChunker] = None,
         max_chars: Optional[int] = None,
     ) -> Tuple[List[SectionChunk], List[Dict[str, Any]]]:
+        chunks, tagged_items, _ = LightRAGEngine._content_list_to_parent_child_items(
+            paper=paper, content_list=content_list, chunker=chunker, max_chars=max_chars
+        )
+        return chunks, tagged_items
+
+    @staticmethod
+    def _content_list_to_parent_child_items(
+        paper: PaperMetadata,
+        content_list: List[Dict[str, Any]],
+        chunker: Optional[SectionAwareChunker] = None,
+        max_chars: Optional[int] = None,
+    ) -> Tuple[List[SectionChunk], List[Dict[str, Any]], Dict[str, str]]:
         chunks: List[SectionChunk] = []
         tagged_items: List[Dict[str, Any]] = []
+        parents_by_id: Dict[str, str] = {}
+        heading_stack: List[Tuple[int, str]] = []
+        current_path: List[str] = ["Introduction / Overview"]
+        pending_path: List[str] = ["Introduction / Overview"]
         current_section = pending_section = "Introduction / Overview"
         safe_pid = _sanitize_id_token(paper.paper_id)
         active_chunker = chunker or SectionAwareChunker()
-        char_limit = max(200, max_chars or settings.chunk_max_chars)
-        counter, pending_parts, pending_pages = 0, [], []
+        use_parent_child = (max_chars is None) and (getattr(active_chunker, "chunking_mode", "parent_child") == "parent_child")
+        char_limit = max(200, max_chars or (active_chunker.parent_max_chars if use_parent_child else settings.chunk_max_chars))
+        child_limit = max(200, getattr(active_chunker, "child_max_chars", 900))
+        child_overlap = min(getattr(active_chunker, "overlap_chars", 200), max(0, child_limit // 4))
+        counter, parent_counter, pending_parts, pending_pages = 0, 0, [], []
 
         def _make_chunk(
-            cid: str, section: str, pages: List[int], body: str, image_path: Optional[str] = None
+            cid: str,
+            section: str,
+            section_path: List[str],
+            pages: List[int],
+            body: str,
+            image_path: Optional[str] = None,
+            parent_id: Optional[str] = None,
         ) -> SectionChunk:
             return SectionChunk(
-                chunk_id=cid, paper_id=paper.paper_id, paper_title=paper.title,
-                section_title=section, page_numbers=pages, content=body,
-                token_estimate=max(1, len(body) // 4), image_path=image_path,
+                chunk_id=cid,
+                paper_id=paper.paper_id,
+                paper_title=paper.title,
+                section_title=section,
+                section_path=list(section_path),
+                parent_id=parent_id,
+                page_numbers=pages,
+                content=body,
+                token_estimate=max(1, len(body) // 4),
+                image_path=image_path,
             )
 
         def _flush_pending() -> None:
-            nonlocal counter, pending_parts, pending_pages
+            nonlocal counter, parent_counter, pending_parts, pending_pages
             if not pending_parts:
                 return
             body = "\n\n".join(pending_parts).strip()
             pages = sorted(set(pending_pages)) or [1]
+            sec_title = pending_section
+            sec_path = list(pending_path)
             pending_parts, pending_pages = [], []
             if not body:
                 return
-            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", pending_section, pages, body)
+
+            if use_parent_child and len(body) > child_limit and hasattr(active_chunker, "_split_text_with_overlap"):
+                child_texts = active_chunker._split_text_with_overlap(body, limit=child_limit, overlap=child_overlap)
+                if len(child_texts) > 1:
+                    pid = f"{safe_pid}_mm_p{parent_counter}"
+                    parent_counter += 1
+                    parents_by_id[pid] = body
+                    for ct in child_texts:
+                        ct = ct.strip()
+                        if not ct:
+                            continue
+                        chunks.append(_make_chunk(f"{safe_pid}_mm_{counter}", sec_title, sec_path, pages, ct, parent_id=pid))
+                        counter += 1
+                    parent_stub = _make_chunk(pid, sec_title, sec_path, pages, body)
+                    tagged_items.append({
+                        "type": "text",
+                        "text": LightRAGEngine._format_provenance_chunk(parent_stub, paper.title),
+                        "page_idx": max(0, pages[0] - 1),
+                    })
+                    return
+
+            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_title, sec_path, pages, body)
             counter += 1
             chunks.append(chunk)
-            tagged_items.append({"type": "text", "text": LightRAGEngine._format_provenance_chunk(chunk, paper.title), "page_idx": max(0, pages[0] - 1)})
+            tagged_items.append({
+                "type": "text",
+                "text": LightRAGEngine._format_provenance_chunk(chunk, paper.title),
+                "page_idx": max(0, pages[0] - 1),
+            })
 
         if paper.abstract:
-            abs_c = _make_chunk(f"{safe_pid}_abstract_0", "Abstract", [1], paper.abstract.strip())
+            abs_c = _make_chunk(f"{safe_pid}_abstract_0", "Abstract", ["Abstract"], [1], paper.abstract.strip())
             chunks.append(abs_c)
             tagged_items.append({"type": "text", "text": LightRAGEngine._format_provenance_chunk(abs_c, paper.title), "page_idx": 0})
 
@@ -680,9 +747,15 @@ class LightRAGEngine:
                 cand = text_val.lstrip("#* ").rstrip("* ").strip()
                 if 1 < len(cand) <= 100:
                     _flush_pending()
-                    current_section = pending_section = cand
+                    try:
+                        lvl = max(1, int(item.get("text_level") or 1))
+                    except (TypeError, ValueError):
+                        lvl = 1
+                    current_path = SectionAwareChunker.update_heading_stack(heading_stack, lvl, cand)
+                    pending_path = list(current_path)
+                    current_section = pending_section = " > ".join(current_path)
                     continue
-            if active_chunker._should_skip_section(current_section):
+            if active_chunker._should_skip_section(current_section, current_path):
                 continue
 
             if btype not in ("image", "table", "equation"):
@@ -702,7 +775,7 @@ class LightRAGEngine:
                 if not text_val:
                     continue
                 text_pieces = (
-                    active_chunker._split_text_with_overlap(text_val)
+                    active_chunker._split_text_with_overlap(text_val, limit=char_limit)
                     if len(text_val) > char_limit and hasattr(active_chunker, "_split_text_with_overlap")
                     else [text_val]
                 )
@@ -713,6 +786,7 @@ class LightRAGEngine:
                     if pending_parts and (pending_section != current_section or sum(len(p) for p in pending_parts) + len(piece) + 2 * len(pending_parts) > char_limit):
                         _flush_pending()
                     pending_section = current_section
+                    pending_path = list(current_path)
                     pending_parts.append(piece)
                     pending_pages.append(page_num)
                 continue
@@ -756,7 +830,7 @@ class LightRAGEngine:
             body = "\n".join(p for p in body_parts if p).strip()
             if not body:
                 continue
-            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, [page_num], body, image_path=img_path_val)
+            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, current_path, [page_num], body, image_path=img_path_val)
             counter += 1
             chunks.append(chunk)
             header = f"[SOURCE_TAG: {RetrievedPassage(chunk=chunk).citation_tag} | Title: {paper.title} | chunk_id: {chunk.chunk_id}]"
@@ -771,15 +845,32 @@ class LightRAGEngine:
             tagged_items.append(item)
 
         _flush_pending()
-        return chunks, tagged_items
+        return chunks, tagged_items, parents_by_id
 
-    async def _insert_chunks_lightrag_async(self, paper: PaperMetadata, chunks: List[SectionChunk]) -> List[str]:
+    async def _insert_chunks_lightrag_async(
+        self, paper: PaperMetadata, chunks: List[SectionChunk], parents_by_id: Optional[Dict[str, str]] = None
+    ) -> List[str]:
         await self._ensure_backends_async()
         assert self._lightrag is not None
         if not chunks:
             return []
-        tagged_texts = [self._format_provenance_chunk(c, paper.title) for c in chunks]
-        chunk_ids = [c.chunk_id for c in chunks]
+        parents_map = parents_by_id or {}
+        tagged_texts: List[str] = []
+        chunk_ids: List[str] = []
+        emitted_parents = set()
+        for c in chunks:
+            if c.parent_id and c.parent_id in parents_map:
+                if c.parent_id in emitted_parents:
+                    continue
+                emitted_parents.add(c.parent_id)
+                siblings = [sc for sc in chunks if sc.parent_id == c.parent_id]
+                all_pages = sorted({p for sc in siblings for p in sc.page_numbers}) or c.page_numbers
+                parent_stub = c.model_copy(update={"chunk_id": c.parent_id, "content": parents_map[c.parent_id], "page_numbers": all_pages})
+                tagged_texts.append(self._format_provenance_chunk(parent_stub, paper.title))
+                chunk_ids.append(c.parent_id)
+            else:
+                tagged_texts.append(self._format_provenance_chunk(c, paper.title))
+                chunk_ids.append(c.chunk_id)
 
         if hasattr(self._lightrag, "ainsert"):
             try:
@@ -833,7 +924,7 @@ class LightRAGEngine:
             content_list = parsed_res[0] if isinstance(parsed_res, tuple) else parsed_res
             if not isinstance(content_list, list) or not content_list:
                 raise RuntimeError("RAG-Anything parse_document returned an empty content_list.")
-            chunks, tagged_items = self._content_list_to_chunks_and_tagged_items(paper, content_list, chunker=self.chunker)
+            chunks, tagged_items, parents_map = self._content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
             if not chunks:
                 raise RuntimeError("No usable chunks extracted from multimodal content_list.")
 
@@ -843,7 +934,7 @@ class LightRAGEngine:
                 await (insert_fn(content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id) if asyncio.iscoroutinefunction(insert_fn) else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id))
             except TypeError:
                 await (insert_fn(tagged_items, str(pdf_path)) if asyncio.iscoroutinefunction(insert_fn) else asyncio.to_thread(insert_fn, tagged_items, str(pdf_path)))
-            return chunks, [doc_id] + [c.chunk_id for c in chunks]
+            return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
         except Exception as exc:
             logger.warning("RAG-Anything multimodal parsing failed for '%s' (%s); falling back to text LightRAG.", paper.paper_id, exc)
             if inserted and self._lightrag and hasattr(self._lightrag, "adelete_by_doc_id"):
@@ -858,10 +949,14 @@ class LightRAGEngine:
                     pass
             return None
 
-    def _register_paper_chunks(self, paper_id: str, chunks: List[SectionChunk], doc_ids: List[str]) -> int:
+    def _register_paper_chunks(
+        self, paper_id: str, chunks: List[SectionChunk], doc_ids: List[str], parents_by_id: Optional[Dict[str, str]] = None
+    ) -> int:
         with self._lock:
             for c in chunks:
                 self.chunks_by_id[c.chunk_id] = c
+            if parents_by_id:
+                self.parents_by_id.update(parents_by_id)
             self.doc_ids_by_paper[paper_id] = list(dict.fromkeys(doc_ids + [c.chunk_id for c in chunks]))
             self._save_sidecar()
         return len(chunks)
@@ -890,9 +985,12 @@ class LightRAGEngine:
                 except Exception as exc:
                     logger.warning("LightRAG deletion error for '%s': %s", paper_id, exc)
 
+            stale_pids = {self.chunks_by_id[cid].parent_id for cid in target_cids if self.chunks_by_id[cid].parent_id}
             self.doc_ids_by_paper.pop(paper_id, None)
             for cid in target_cids:
                 self.chunks_by_id.pop(cid, None)
+            for pid in stale_pids:
+                self.parents_by_id.pop(pid, None)
             if target_cids or stored_doc_ids:
                 self._save_sidecar()
         return len(target_cids)
@@ -911,8 +1009,12 @@ class LightRAGEngine:
                 self._loop_runner.run(_del_stale())
             except Exception:
                 pass
+        stale_pids = {self.chunks_by_id[cid].parent_id for cid in stale_cids if cid in self.chunks_by_id and self.chunks_by_id[cid].parent_id}
         for cid in stale_cids:
             self.chunks_by_id.pop(cid, None)
+        for pid in stale_pids:
+            if pid not in keep_ids:
+                self.parents_by_id.pop(pid, None)
 
     def _index_pdf_for_paper(
         self, paper: PaperMetadata, pdf_path: Path, preparsed_pages: Optional[List[Dict[str, Any]]] = None, replace_existing: bool = False
@@ -923,23 +1025,27 @@ class LightRAGEngine:
 
         with self._storage_io_lock:
             mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
+            new_parents: Dict[str, str] = {}
             if mm_res is not None:
-                new_chunks, new_doc_ids = mm_res
+                new_chunks, new_doc_ids, new_parents = mm_res
             else:
                 pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
-                new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
+                if hasattr(self.chunker, "chunk_paper_with_parents"):
+                    new_chunks, new_parents = self.chunker.chunk_paper_with_parents(paper=paper, pages_data=pages)
+                else:
+                    new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
                 if not new_chunks:
                     raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
-                new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks))
+                new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks, parents_by_id=new_parents))
 
             if not new_chunks:
                 raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
 
             with self._lock:
                 if replace_existing and (old_cids or old_doc_ids):
-                    keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
+                    keep_ids = set(new_doc_ids) | set(new_parents.keys()) | {c.chunk_id for c in new_chunks}
                     self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
-                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids)
+                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents)
 
     def ingest_topic(self, query: str, max_papers: int = 3) -> Dict[str, object]:
         papers = self.fetcher.search_papers(query=query, max_results=max_papers)
@@ -957,9 +1063,9 @@ class LightRAGEngine:
 
     async def _ingest_content_list_async(
         self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str
-    ) -> Tuple[List[SectionChunk], List[str]]:
+    ) -> Tuple[List[SectionChunk], List[str], Dict[str, str]]:
         await self._ensure_backends_async()
-        chunks, tagged_items = self._content_list_to_chunks_and_tagged_items(paper, content_list, chunker=self.chunker)
+        chunks, tagged_items, parents_map = self._content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
         if not chunks:
             raise ValueError(f"No usable chunks extracted from '{source_label}'.")
         ra = self._rag_anything
@@ -978,9 +1084,9 @@ class LightRAGEngine:
                     if asyncio.iscoroutinefunction(insert_fn)
                     else asyncio.to_thread(insert_fn, tagged_items, source_label)
                 )
-            return chunks, [doc_id] + [c.chunk_id for c in chunks]
-        new_doc_ids = await self._insert_chunks_lightrag_async(paper, chunks)
-        return chunks, new_doc_ids
+            return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
+        new_doc_ids = await self._insert_chunks_lightrag_async(paper, chunks, parents_by_id=parents_map)
+        return chunks, new_doc_ids, parents_map
 
     def _index_content_list_for_paper(
         self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str, replace_existing: bool = False
@@ -990,14 +1096,14 @@ class LightRAGEngine:
             old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
 
         with self._storage_io_lock:
-            new_chunks, new_doc_ids = self._loop_runner.run(
+            new_chunks, new_doc_ids, new_parents = self._loop_runner.run(
                 self._ingest_content_list_async(paper, content_list, source_label)
             )
             with self._lock:
                 if replace_existing and (old_cids or old_doc_ids):
-                    keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
+                    keep_ids = set(new_doc_ids) | set(new_parents.keys()) | {c.chunk_id for c in new_chunks}
                     self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
-                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids)
+                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents)
 
     def ingest_single_paper(self, paper: PaperMetadata, force: bool = False) -> int:
         if not force and self.citation_graph.graph.has_node(paper.paper_id) and self.citation_graph.graph.nodes[paper.paper_id].get("ingested", False):
@@ -1125,18 +1231,26 @@ class LightRAGEngine:
         kg_context = "" if paper_id_filter else self._distill_kg_context(raw_contexts)
         with self._lock:
             chunks_snapshot = dict(self.chunks_by_id)
+            parents_snapshot = dict(self.parents_by_id)
         if not chunks_snapshot:
             return [], [], kg_context
+
+        children_by_parent: Dict[str, List[str]] = {}
+        for cid, ch in chunks_snapshot.items():
+            if ch.parent_id:
+                children_by_parent.setdefault(ch.parent_id, []).append(cid)
 
         matched_ids: List[str] = []
         seen = set()
         for m in _CHUNK_ID_MARKER_RE.finditer(combined_raw):
-            cid = m.group(1).strip()
-            if cid in chunks_snapshot and cid not in seen:
-                if paper_id_filter and chunks_snapshot[cid].paper_id != paper_id_filter:
-                    continue
-                seen.add(cid)
-                matched_ids.append(cid)
+            raw_id = m.group(1).strip()
+            candidate_ids = [raw_id] if raw_id in chunks_snapshot else children_by_parent.get(raw_id, [])
+            for cid in candidate_ids:
+                if cid in chunks_snapshot and cid not in seen:
+                    if paper_id_filter and chunks_snapshot[cid].paper_id != paper_id_filter:
+                        continue
+                    seen.add(cid)
+                    matched_ids.append(cid)
 
         explicit = [
             RetrievedPassage(chunk=chunks_snapshot[cid], retrieval_score=0.0, rerank_score=0.0)
@@ -1163,7 +1277,26 @@ class LightRAGEngine:
                         break
                     merged[p.chunk.chunk_id] = p
 
-        final = sorted(merged.values(), key=lambda p: p.rerank_score, reverse=True)[: max(1, settings.llm_max_context_passages)]
+        # Promote winning child chunks to their broader parent context and deduplicate siblings sharing a parent
+        ranked = sorted(merged.values(), key=lambda p: p.rerank_score, reverse=True)
+        final: List[RetrievedPassage] = []
+        seen_parents = set()
+        max_passages = max(1, settings.llm_max_context_passages)
+        for p in ranked:
+            if len(final) >= max_passages:
+                break
+            pid = p.chunk.parent_id
+            if pid and pid in parents_snapshot:
+                if pid in seen_parents:
+                    continue
+                seen_parents.add(pid)
+                parent_txt = parents_snapshot[pid]
+                expanded_chunk = p.chunk.model_copy(
+                    update={"content": parent_txt, "token_estimate": max(1, len(parent_txt) // 4)}
+                )
+                final.append(RetrievedPassage(chunk=expanded_chunk, retrieval_score=p.retrieval_score, rerank_score=p.rerank_score))
+            else:
+                final.append(p)
         return final, self.citation_graph.get_related_papers(list({p.chunk.paper_id for p in final})), kg_context
 
     def _retrieve_stage1(self, state: ResearchAgentState, active_mode: str, active_llm: LLMClient) -> Tuple[ResearchAgentState, str]:
