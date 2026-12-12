@@ -13,7 +13,7 @@ DEFAULT_QWEN_VL_EMBEDDING = "Qwen/Qwen3-VL-Embedding-2B"
 DEFAULT_QWEN_TEXT_RERANKER = "Qwen/Qwen3-Reranker-0.6B"
 DEFAULT_QWEN_VL_RERANKER = "Qwen/Qwen3-VL-Reranker-2B"
 
-_V1_DEFAULT_EMBEDDING = ("BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-small")
+_V1_DEFAULT_EMBEDDING = ("BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-large", "intfloat/multilingual-e5-small")
 _V1_DEFAULT_RERANKER = "Xenova/ms-marco-MiniLM-L-6-v2"
 _VL_MODEL_RE = re.compile(r"(?:^|[-_/.])(?:vl|vision)(?:$|[-_/.0-9])", re.IGNORECASE)
 

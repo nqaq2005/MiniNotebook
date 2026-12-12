@@ -58,7 +58,7 @@ Trả về thống kê kho tài liệu, cấu hình engine/model hiện hành, d
     "llm_language": "vi",
     "llm_configured": true,
     "embedder": "FastEmbedder",
-    "embedding_model": "intfloat/multilingual-e5-small",
+    "embedding_model": "intfloat/multilingual-e5-large",
     "reranker_model": "Xenova/ms-marco-MiniLM-L-6-v2"
   },
   "papers": [

@@ -418,9 +418,9 @@ def test_default_embedding_model_is_multilingual_and_qwen_auto_switches():
     from src.models.qwen_backends import _resolve_model_and_mode, _V1_DEFAULT_EMBEDDING
 
     fresh = Settings(_env_file=None)
-    assert fresh.embedding_model == "intfloat/multilingual-e5-small"
+    assert fresh.embedding_model == "intfloat/multilingual-e5-large"
     resolved, is_mm = _resolve_model_and_mode(
-        raw_name="intfloat/multilingual-e5-small",
+        raw_name="intfloat/multilingual-e5-large",
         v1_default=_V1_DEFAULT_EMBEDDING,
         text_default="Qwen/Qwen3-Embedding-0.6B",
         vl_default="Qwen/Qwen3-VL-Embedding-2B",
@@ -429,6 +429,58 @@ def test_default_embedding_model_is_multilingual_and_qwen_auto_switches():
         cls_name="QwenEmbedder",
     )
     assert resolved == "Qwen/Qwen3-VL-Embedding-2B" and is_mm is True
+
+
+def test_default_embedding_model_supported_by_fastembed():
+    pytest = __import__("pytest")
+    from src.config import Settings
+
+    try:
+        from fastembed import TextEmbedding
+    except ImportError:
+        pytest.skip("fastembed is not installed in this offline test environment")
+
+    supported = {m["model"] for m in TextEmbedding.list_supported_models()}
+    default_model = Settings(_env_file=None).embedding_model
+    assert default_model in supported, f"Default model '{default_model}' is not supported by fastembed"
+
+
+def test_fastembedder_applies_e5_prefixes_and_fails_loud_on_unsupported(monkeypatch):
+    import numpy as np
+    from src.indexing import vector_store as vs
+
+    recorded = {"embed": [], "query": []}
+
+    class FakeTextEmbedding:
+        def embed(self, texts):
+            recorded["embed"].extend(list(texts))
+            return [np.array([1.0, 0.0], dtype=np.float32) for _ in texts]
+
+        def query_embed(self, text):
+            recorded["query"].append(text)
+            return iter([np.array([0.0, 1.0], dtype=np.float32)])
+
+    fe = vs.FastEmbedder.__new__(vs.FastEmbedder)
+    fe.model_name = "intfloat/multilingual-e5-large"
+    fe._is_e5 = vs.FastEmbedder._is_e5_model(fe.model_name)
+    fe.model = FakeTextEmbedding()
+    fe._dim = 2
+
+    fe.embed_documents(["hello world", "passage: already prefixed"])
+    fe.embed_query("tìm kiếm tiếng Việt")
+    assert recorded["embed"] == ["passage: hello world", "passage: already prefixed"]
+    assert recorded["query"] == ["query: tìm kiếm tiếng Việt"]
+
+    # Unsupported model must fail loudly (ValueError), never silently fall back to HashingEmbedder
+    def _bad_fastembed(model_name):
+        raise ValueError(f"Model {model_name} is not supported in TextEmbedding")
+
+    monkeypatch.setattr(vs, "FastEmbedder", _bad_fastembed)
+    monkeypatch.setattr(vs.settings, "embedding_backend", "fastembed")
+    monkeypatch.setattr(vs.settings, "embedding_model", "nonexistent/bad-model")
+    import pytest as _pt
+    with _pt.raises(ValueError, match="Unsupported FastEmbed model"):
+        vs.get_default_embedder(in_memory=False)
 
 
 def test_chunker_tracks_exact_per_chunk_page_numbers():

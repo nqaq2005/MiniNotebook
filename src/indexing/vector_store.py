@@ -64,14 +64,33 @@ class HashingEmbedder:
 class FastEmbedder:
     """
     Production neural dense embedder powered by FastEmbed + ONNX Runtime
-    (e.g., BAAI/bge-small-en-v1.5, BAAI/bge-base-en-v1.5).
-    Caches ONNX weights in data/models_cache for fast offline reuse.
+    (e.g., intfloat/multilingual-e5-large, BAAI/bge-small-en-v1.5).
+    Caches ONNX weights in data/models_cache for fast offline reuse and applies
+    required `query: ` / `passage: ` prefixes for E5-family models.
     """
+
+    @staticmethod
+    def _is_e5_model(model_name: str) -> bool:
+        low = (model_name or "").lower()
+        return "/e5-" in low or "-e5-" in low or low.endswith("-e5") or "multilingual-e5" in low
+
+    def _format_passage(self, text: str) -> str:
+        s = str(text or "")
+        if self._is_e5 and not s.lstrip().lower().startswith(("passage:", "query:")):
+            return f"passage: {s}"
+        return s
+
+    def _format_query(self, text: str) -> str:
+        s = str(text or "")
+        if self._is_e5 and not s.lstrip().lower().startswith(("query:", "passage:")):
+            return f"query: {s}"
+        return s
 
     def __init__(self, model_name: str = settings.embedding_model):
         from fastembed import TextEmbedding
 
         self.model_name = model_name
+        self._is_e5 = self._is_e5_model(model_name)
         cache_dir = settings.models_cache_dir
         has_cached = any(cache_dir.glob("models--*"))
         try:
@@ -80,13 +99,16 @@ class FastEmbedder:
                 cache_dir=str(cache_dir),
                 local_files_only=has_cached,
             )
+        except ValueError:
+            # Unsupported model name in fastembed — fail immediately instead of retrying
+            raise
         except Exception:
             self.model = TextEmbedding(
                 model_name=model_name,
                 cache_dir=str(cache_dir),
                 local_files_only=False,
             )
-        sample_vec = next(self.model.embed(["dimension check"]))
+        sample_vec = next(self.model.embed([self._format_passage("dimension check")]))
         self._dim = len(sample_vec)
 
     @property
@@ -96,10 +118,11 @@ class FastEmbedder:
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         if not texts:
             return []
-        return [vec.tolist() for vec in self.model.embed(texts)]
+        formatted = [self._format_passage(t) for t in texts]
+        return [vec.tolist() for vec in self.model.embed(formatted)]
 
     def embed_query(self, text: str) -> List[float]:
-        vec = next(self.model.query_embed(text))
+        vec = next(self.model.query_embed(self._format_query(text)))
         return vec.tolist()
 
 
@@ -139,11 +162,18 @@ def get_default_embedder(
 
     fastembed_model = settings.embedding_model
     if fell_back_from_qwen or "qwen" in (fastembed_model or "").lower():
-        fastembed_model = "intfloat/multilingual-e5-small"
+        fastembed_model = "intfloat/multilingual-e5-large"
 
     try:
         return FastEmbedder(model_name=fastembed_model)
-    except Exception as exc:
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported FastEmbed model '{fastembed_model}': {exc}. "
+            "Use a model from fastembed.TextEmbedding.list_supported_models() "
+            "(e.g., 'intfloat/multilingual-e5-large' or 'BAAI/bge-small-en-v1.5') "
+            "or set EMBEDDING_BACKEND=qwen."
+        ) from exc
+    except ImportError as exc:
         import warnings
         warnings.warn(
             f"[MiniNotebook Warning] Failed to initialize FastEmbedder ({exc}). "
