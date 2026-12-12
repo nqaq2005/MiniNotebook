@@ -4,17 +4,17 @@ from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-# Ensure localhost, 127.0.0.1, and qdrant are bypassed by system proxies (prevents 403 on local Qdrant/Ollama/Docker)
+# Ensure localhost, 127.0.0.1, and host.docker.internal are bypassed by system proxies (prevents 403 on local Ollama/Docker)
 for _var in ("NO_PROXY", "no_proxy"):
     _cur = os.environ.get(_var, "")
     if _cur:
         tokens = [t.strip() for t in _cur.split(",") if t.strip()]
-        for h in ("localhost", "127.0.0.1", "qdrant"):
+        for h in ("localhost", "127.0.0.1", "host.docker.internal"):
             if h not in tokens:
                 tokens.append(h)
         os.environ[_var] = ",".join(tokens)
     else:
-        os.environ[_var] = "localhost,127.0.0.1,qdrant"
+        os.environ[_var] = "localhost,127.0.0.1,host.docker.internal"
 
 # Suppress TensorFlow/oneDNN stderr info banners that raganything/MinerU misclassifies as errors
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")

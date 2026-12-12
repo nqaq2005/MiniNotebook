@@ -251,10 +251,14 @@ class LightRAGEngine:
         _ENGINE_REGISTRY.pop(self._engine_id, None)
         self._loop_runner.close()
 
-    def reload_storage(self) -> None:
-        """Reset in-memory LightRAG/RAG-Anything instances and reload sidecar after external disk updates (e.g., DriveSync pull)."""
+    def reload_storage(self, flush_existing: bool = False) -> None:
+        """Reset in-memory LightRAG/RAG-Anything instances and reload sidecar after external disk updates (e.g., DriveSync pull).
+
+        By default (`flush_existing=False`), stale in-memory storage handles are dropped without calling
+        `finalize_storages()` so they cannot overwrite files that were just pulled from Google Drive.
+        """
         with self._storage_io_lock:
-            if self._lightrag is not None and hasattr(self._lightrag, "finalize_storages"):
+            if flush_existing and self._lightrag is not None and hasattr(self._lightrag, "finalize_storages"):
                 try:
                     self._loop_runner.run(self._lightrag.finalize_storages())
                 except Exception as exc:

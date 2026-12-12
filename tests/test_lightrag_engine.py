@@ -361,11 +361,18 @@ def test_reload_storage_finalizes_and_resets_lightrag_and_rag_anything(tmp_path:
         engine.sidecar_path.parent.mkdir(parents=True, exist_ok=True)
         engine.sidecar_path.write_text(json.dumps(sidecar_payload), encoding="utf-8")
 
+        # Default post-pull reload must NOT flush stale RAM over newly pulled disk files
         engine.reload_storage()
-        assert finalized["called"] is True
+        assert finalized["called"] is False
         assert engine._lightrag is None
         assert engine._rag_anything is None
         assert "p_pulled_0" in engine.chunks_by_id
+
+        # Explicit flush_existing=True calls finalize_storages() when requested
+        engine._lightrag = FinalizableLightRAG()
+        engine.reload_storage(flush_existing=True)
+        assert finalized["called"] is True
+        assert engine._lightrag is None
     finally:
         engine.close()
 

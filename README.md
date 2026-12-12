@@ -150,6 +150,9 @@ python cli.py eval
 
 *(Tệp vector gốc: [docs/architecture.svg](docs/architecture.svg) · Bản nguồn chỉnh sửa Excalidraw: [docs/architecture.excalidraw](docs/architecture.excalidraw))*
 
+- **Tài liệu REST API & CLI**: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
+- **Tài liệu từng Module / Lớp / Hàm**: [docs/FUNCTIONS_REFERENCE.md](docs/FUNCTIONS_REFERENCE.md)
+
 ---
 
 ## Phím tắt
@@ -176,6 +179,8 @@ MiniNotebook/
 │       ├── css/                    # CSS theo module
 │       └── js/                     # JS theo module (state, api, i18n, theme, ui, chat, editor)
 ├── docs/
+│   ├── API_REFERENCE.md            # Đặc tả đầy đủ REST API, NDJSON stream và CLI
+│   ├── FUNCTIONS_REFERENCE.md      # Tài liệu tham chiếu từng module, lớp và hàm
 │   ├── architecture.png            # Sơ đồ kiến trúc (chuẩn báo cáo khoa học)
 │   ├── architecture.svg            # Sơ đồ kiến trúc dạng vector
 │   └── architecture.excalidraw     # Bản nguồn Excalidraw có thể chỉnh sửa

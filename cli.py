@@ -29,14 +29,21 @@ def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore)
         print(f"[*] All local PDFs in {pdf_dir} are already indexed in LightRAG!")
         return
     print(f"[*] Found {len(candidates)} unindexed PDF files. Syncing to LightRAG...")
-    total_chunks = 0
+    total_chunks, ok_count, failed = 0, 0, []
     for pdf in candidates:
         print(f"  -> Indexing '{pdf.name}'...")
-        res = engine.ingest_local_pdf(pdf)
-        n_chunks = res.get("chunks_indexed", 0)
-        total_chunks += n_chunks
-        print(f"     ✓ Added {res['paper_id']} ({n_chunks} chunks)")
-    print(f"[+] Successfully indexed {len(candidates)} papers ({total_chunks} chunks) into LightRAG!")
+        try:
+            res = engine.ingest_local_pdf(pdf)
+            n_chunks = int(res.get("chunks_indexed", 0))
+            total_chunks += n_chunks
+            ok_count += 1
+            print(f"     ✓ Added {res['paper_id']} ({n_chunks} chunks)")
+        except Exception as exc:
+            failed.append((pdf.name, str(exc)))
+            print(f"     ✗ Failed '{pdf.name}': {exc}")
+    print(f"[+] Indexed {ok_count}/{len(candidates)} papers ({total_chunks} chunks) into LightRAG!")
+    if failed:
+        print(f"[!] {len(failed)} file(s) failed: {', '.join(name for name, _ in failed)}")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -100,8 +107,17 @@ def main():
         print("[*] Re-ingesting local PDFs into LightRAG...")
         with _open_lightrag() as engine:
             pdfs = sorted(settings.raw_pdf_dir.glob("*.pdf"))
-            total_chunks = sum(int(engine.ingest_local_pdf(pdf).get("chunks_indexed", 0)) for pdf in pdfs)
-            print(f"[+] Re-indexed {len(pdfs)} PDF(s) ({total_chunks} chunks) into LightRAG!")
+            total_chunks, ok_count, failed = 0, 0, []
+            for pdf in pdfs:
+                try:
+                    total_chunks += int(engine.ingest_local_pdf(pdf).get("chunks_indexed", 0))
+                    ok_count += 1
+                except Exception as exc:
+                    failed.append((pdf.name, str(exc)))
+                    print(f"  ✗ Failed '{pdf.name}': {exc}")
+            print(f"[+] Re-indexed {ok_count}/{len(pdfs)} PDF(s) ({total_chunks} chunks) into LightRAG!")
+            if failed:
+                print(f"[!] {len(failed)} file(s) failed: {', '.join(name for name, _ in failed)}")
         if drive_sync is not None:
             drive_sync.flush()
 
