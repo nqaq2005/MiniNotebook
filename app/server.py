@@ -1,6 +1,7 @@
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+import hmac
 import json
 import sys
 from pathlib import Path
@@ -10,9 +11,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -21,7 +22,7 @@ from src.agent.workflow import LiteratureReviewAgent, passage_to_dict
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
 from src.indexing.vector_store import HybridVectorStore
-from src.ingestion.pipeline import IngestionPipeline, sanitize_local_paper_id
+from src.ingestion.pipeline import IngestionPipeline, sanitize_local_paper_id, validate_paper_id
 from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.hybrid_retriever import HybridGraphRetriever
 from src.retrieval.reranker import CrossEncoderReranker
@@ -66,7 +67,23 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="MiniNotebook API", description="NotebookLM-Style AI Research Assistant & Markdown Workspace", version="0.3.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+_cors_origins = [o.strip() for o in (getattr(settings, "cors_allow_origins", "") or "").split(",") if o.strip()] or [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+app.add_middleware(CORSMiddleware, allow_origins=_cors_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def _api_auth_middleware(request: Request, call_next):
+    expected = (getattr(settings, "api_auth_token", "") or "").strip()
+    if expected and request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        auth = request.headers.get("authorization", "")
+        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        provided = bearer or request.headers.get("x-api-key", "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            return JSONResponse(status_code=401, content={"detail": "Unauthorized: missing or invalid API token."})
+    return await call_next(request)
 
 _retrievers: Dict[str, HybridGraphRetriever] = {}
 _shared_llm_client: Optional[LLMClient] = None
@@ -303,21 +320,52 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
     if not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Invalid PDF file format (missing %PDF- header).")
 
+    settings.raw_pdf_dir.mkdir(parents=True, exist_ok=True)
     save_path = settings.raw_pdf_dir / f"{sanitize_local_paper_id(Path(file.filename).stem)}.pdf"
+    backup_bytes = save_path.read_bytes() if save_path.exists() else None
     save_path.write_bytes(content)
     clean_title = title.strip() if title and title.strip() else None
     try:
         info = _active_ingestor().ingest_local_pdf(pdf_path=save_path, title=clean_title)
-    except HTTPException:
-        raise
     except Exception as exc:
+        # Roll back disk file if ingest fails so an existing valid PDF is never overwritten
+        try:
+            if backup_bytes is not None:
+                save_path.write_bytes(backup_bytes)
+            elif save_path.exists():
+                save_path.unlink()
+        except OSError:
+            pass
+        if isinstance(exc, HTTPException):
+            raise
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc))
         raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}")
     _trigger_drive_sync()
     return info
 
 
+def _paper_exists(paper_id: str) -> bool:
+    with citation_graph._lock:
+        if citation_graph.graph.has_node(paper_id) and citation_graph.graph.nodes[paper_id].get("ingested", False):
+            return True
+    store = _active_store()
+    if store is None:
+        return False
+    if hasattr(store, "has_paper"):
+        return bool(store.has_paper(paper_id))
+    with store._lock:
+        return any(c.paper_id == paper_id for c in store.chunks_by_id.values())
+
+
 @app.delete("/api/papers/{paper_id:path}")
 def delete_paper(paper_id: str):
+    try:
+        validate_paper_id(paper_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not _paper_exists(paper_id):
+        raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
     removed_chunks = _active_ingestor().delete_paper(paper_id)
     _trigger_drive_sync()
     return {"paper_id": paper_id, "removed_chunks": removed_chunks}
@@ -335,11 +383,16 @@ def sync_push():
 def sync_pull():
     if drive_sync is None:
         raise HTTPException(status_code=400, detail="DriveSync is not enabled (set DRIVE_SYNC_DIR).")
-    rep = drive_sync.pull()
+    if vector_store is not None:
+        vector_store.close()
+    try:
+        rep = drive_sync.pull()
+    finally:
+        if vector_store is not None:
+            vector_store.reopen()
     if rep.ok:
         for target, method in (
             (citation_graph, "load"),
-            (vector_store, "_sync_bm25_from_qdrant"),
             (lightrag_engine, "_load_sidecar"),
         ):
             fn = getattr(target, method, None) if target is not None else None

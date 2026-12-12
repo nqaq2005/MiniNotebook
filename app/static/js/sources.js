@@ -123,7 +123,16 @@ async function uploadLocalPdf() {
 }
 
 async function deletePaper(paperId) {
-  try { await Api.deletePaper(paperId); } catch (e) { console.error('Lỗi khi xóa bài báo:', e); }
+  const promptMsg = window.currentLanguage === 'en'
+    ? `Delete source "${paperId}" and its indexed chunks?`
+    : `Bạn có chắc muốn xóa nguồn "${paperId}" và toàn bộ dữ liệu đã lập chỉ mục?`;
+  if (!confirm(promptMsg)) return;
+  try {
+    await Api.deletePaper(paperId);
+  } catch (e) {
+    console.error('Lỗi khi xóa bài báo:', e);
+    alert(`${t('Lỗi')}: ${_formatFetchError(e)}`);
+  }
   await loadStats();
 }
 

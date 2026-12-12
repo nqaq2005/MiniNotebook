@@ -23,7 +23,7 @@ class ArxivFetcher:
     OPENALEX_MAILTO = "research-assistant@example.org"
     SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper"
     ARXIV_ID_REGEX = re.compile(
-        r"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/)?((?:\d{4}\.\d{4,5})|(?:[a-zA-Z\-]+/\d{7}))(?:v\d+)?(?:\.pdf)?$",
+        r"^(?:(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/)|(?:arxiv:))?((?:\d{4}\.\d{4,5})|(?:[a-zA-Z\-]+(?:\.[a-zA-Z]{2})?/\d{7}))(?:v\d+)?(?:\.pdf)?$",
         re.IGNORECASE,
     )
     USER_AGENT = "MiniNotebook/0.3 (mailto:research-assistant@example.org)"
@@ -36,7 +36,7 @@ class ArxivFetcher:
     def normalize_arxiv_id(raw_id: str) -> str:
         """Strip URL prefix and version suffix (e.g., 'https://arxiv.org/abs/2305.14314v2' -> '2305.14314', 'hep-th/9901001v1' -> 'hep-th/9901001')."""
         cleaned = raw_id.strip()
-        cleaned = re.sub(r"^https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/|arxiv:)", "", cleaned, flags=re.IGNORECASE)
         if cleaned.lower().endswith(".pdf"):
             cleaned = cleaned[:-4]
         cleaned = re.sub(r"v\d+$", "", cleaned)
@@ -345,6 +345,11 @@ class ArxivFetcher:
                         target_path.write_bytes(response.content)
                         paper.local_pdf_path = str(target_path)
                         return target_path
+                except httpx.HTTPStatusError as exc:
+                    last_err = exc
+                    if exc.response is not None and exc.response.status_code == 404:
+                        break
+                    time.sleep(1.5)
                 except Exception as exc:
                     last_err = exc
                     time.sleep(1.5)
@@ -366,6 +371,6 @@ class ArxivFetcher:
                     paper.citation_count = data.get("cited_by_count", 0)
                     referenced_works = data.get("referenced_works", [])
                     paper.references = [w.split("/")[-1] for w in referenced_works[:50]]
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ValueError):
             pass
         return paper

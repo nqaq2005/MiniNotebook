@@ -125,8 +125,10 @@ def test_bug11_12_15_old_arxiv_delete_and_safe_local_ids_and_upload_json_error(m
     )
     assert verified["is_grounded"] is True
 
-    # DELETE /api/papers/{paper_id:path} accepts old ArXiv IDs containing '/'
+    # DELETE /api/papers/{paper_id:path} returns 404 for nonexistent paper and 200 for existing old ArXiv ID
     client = TestClient(server.app)
+    assert client.delete("/api/papers/hep-th/9901001").status_code == 404
+    server.citation_graph.add_paper(PaperMetadata(paper_id="hep-th/9901001", title="String Dualities"))
     res_del = client.delete("/api/papers/hep-th/9901001")
     assert res_del.status_code == 200
     assert res_del.json()["paper_id"] == "hep-th/9901001"
@@ -420,3 +422,239 @@ def test_audit_lightrag_atomic_reingest_preserves_old_on_failure_and_cleans_stal
         assert "p1_old_0" in deleted_ids
     finally:
         eng.close()
+
+
+def test_poc_path_traversal_delete_and_glob_safety(tmp_path: Path, monkeypatch):
+    """DELETE /api/papers/.. must return 400 and never delete data_dir; glob must not delete sibling papers."""
+    import app.server as server
+    from src.config import settings
+    from src.ingestion.pipeline import cleanup_paper_disk_files, validate_paper_id
+
+    data_root = tmp_path / "data"
+    raw_dir = data_root / "raw_pdfs"
+    parsed_dir = data_root / "parsed_md"
+    raw_dir.mkdir(parents=True)
+    parsed_dir.mkdir(parents=True)
+
+    sentinel = data_root / "important.db"
+    sentinel.write_text("keep-me", encoding="utf-8")
+    (parsed_dir / "paper.md").write_text("p1", encoding="utf-8")
+    (parsed_dir / "paper_page1.md").write_text("p1 page", encoding="utf-8")
+    (parsed_dir / "paper_v2.md").write_text("sibling", encoding="utf-8")
+    (parsed_dir / "paper2.md").write_text("sibling2", encoding="utf-8")
+
+    monkeypatch.setattr(settings, "raw_pdf_dir", raw_dir)
+    monkeypatch.setattr(settings, "parsed_md_dir", parsed_dir)
+
+    for bad in ("..", ".", "../etc", "a/../b", "foo\\bar", ""):
+        with pytest.raises(ValueError):
+            validate_paper_id(bad)
+
+    # cleanup_paper_disk_files must ignore traversal and only remove exact paper + _page* files
+    with pytest.raises(ValueError):
+        cleanup_paper_disk_files("..")
+    assert sentinel.exists()
+
+    cleanup_paper_disk_files("paper")
+    assert not (parsed_dir / "paper.md").exists()
+    assert not (parsed_dir / "paper_page1.md").exists()
+    assert (parsed_dir / "paper_v2.md").exists()
+    assert (parsed_dir / "paper2.md").exists()
+
+    # HTTP endpoint rejects traversal and returns 400
+    client = TestClient(server.app)
+    resp = client.delete("/api/papers/..%2F..")
+    assert resp.status_code == 400
+    assert sentinel.exists()
+
+
+def test_poc_ssrf_blocks_decimal_hex_and_private_ips_while_allowing_ollama(monkeypatch):
+    """_validate_base_url blocks 2852039166, 0xa9fea9fe, 127.0.0.1:6333, and 10.x, while allowing Ollama :11434."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "allow_private_llm_urls", False)
+    monkeypatch.setattr(settings, "llm_base_url", "")
+
+    for evil in (
+        "http://2852039166/",
+        "http://0xa9fea9fe/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:6333",
+        "http://10.0.0.5:8080/v1",
+        "http://metadata.google.internal/computeMetadata/v1/",
+    ):
+        with pytest.raises(ValueError, match="forbidden"):
+            LLMClient(provider="custom", base_url=evil)
+
+    # Ollama localhost:11434 remains allowed
+    ok_ollama = LLMClient(provider="ollama", base_url="http://localhost:11434/v1")
+    assert ok_ollama.is_configured is True
+
+
+def test_poc_env_api_key_preserved_when_ui_echoes_server_base_url(monkeypatch):
+    """When UI echoes settings.llm_base_url, server .env custom_api_key must be preserved (not zeroed)."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "llm_base_url", "https://openrouter.ai/api/v1")
+    monkeypatch.setattr(settings, "custom_api_key", "sk-or-secret-test-key")
+
+    # Same URL as server .env -> keep server key
+    c_same = LLMClient(provider="custom", base_url="https://openrouter.ai/api/v1")
+    assert c_same.api_key == "sk-or-secret-test-key"
+
+    # Arbitrary external URL -> still zero out server key (SEC-01)
+    c_evil = LLMClient(provider="custom", base_url="https://evil-attacker.example.com/v1")
+    assert c_evil.api_key == ""
+
+
+def test_poc_legacy_networkx_links_graph_loads_and_excludes_seed_papers(tmp_path: Path):
+    """Legacy graph.json with 'links' key must load on NetworkX 3.7+, and get_related_papers excludes seeds."""
+    gpath = tmp_path / "legacy_graph.json"
+    legacy_payload = {
+        "directed": True,
+        "multigraph": False,
+        "graph": {},
+        "nodes": [
+            {"id": "p1", "title": "Paper 1", "ingested": True},
+            {"id": "p2", "title": "Paper 2", "ingested": True},
+            {"id": "p3", "title": "Paper 3", "ingested": False},
+        ],
+        "links": [
+            {"source": "p1", "target": "p2", "relation": "cites"},
+            {"source": "p2", "target": "p1", "relation": "cites"},
+            {"source": "p1", "target": "p3", "relation": "cites"},
+        ],
+    }
+    gpath.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    cg = CitationGraphStore(graph_path=gpath)
+    assert cg.graph.number_of_nodes() == 3
+    assert cg.graph.number_of_edges() == 3
+
+    # Querying [p1, p2] must NOT return p1 or p2 even though they mutually cite each other
+    related = cg.get_related_papers(["p1", "p2"])
+    assert all("p1" not in r and "p2" not in r for r in related)
+    assert any("p3" in r for r in related)
+
+
+def test_poc_decompose_query_grounding_think_router_and_gemini_retry():
+    """Verify decompose_query stopwords/T5, verify_grounding [Note:]/v2/multi-cite, _ThinkTagRouter, Gemini retry."""
+    from src.agent.nodes import _ThinkTagRouter
+
+    nodes = AgentNodes(retriever=SimpleNamespace())
+
+    # 1. decompose_query must not emit 'Compare' or 'What' and must include 'T5'
+    s1 = nodes.decompose_query({"question": "Compare BERT and GPT-3 and T5"})
+    joined1 = " | ".join(s1["sub_queries"])
+    assert "Compare methodology" not in joined1
+    assert "BERT methodology" in joined1
+    assert "GPT-3 methodology" in joined1
+    assert "T5 methodology" in joined1
+
+    s2 = nodes.decompose_query({"question": "What is the difference between BERT, GPT and T5?"})
+    joined2 = " | ".join(s2["sub_queries"])
+    assert "What methodology" not in joined2
+    assert "T5 methodology" in joined2
+
+    # 2. verify_grounding handles [Note: ...], version suffix v2, and semicolon multi-citations
+    p1 = RetrievedPassage(
+        chunk=SectionChunk(
+            chunk_id="a_0", paper_id="2305.14314", paper_title="QLoRA",
+            section_title="3 Method", page_numbers=[4],
+            content="QLoRA uses 4-bit NormalFloat quantization and paged optimizers.",
+        ),
+        rerank_score=0.9,
+    )
+    p2 = RetrievedPassage(
+        chunk=SectionChunk(
+            chunk_id="b_0", paper_id="1706.03762", paper_title="Attention Is All You Need",
+            section_title="3 Architecture", page_numbers=[3],
+            content="Transformer uses multi-head self-attention without recurrence.",
+        ),
+        rerank_score=0.85,
+    )
+    ver = nodes.verify_grounding({
+        "question": "Compare QLoRA and Transformer",
+        "language": "en",
+        "retrieved_passages": [p1, p2],
+        "draft_answer": (
+            "[Note: summary table] QLoRA uses 4-bit NormalFloat quantization [2305.14314v2: 3 Method, p.4] "
+            "while Transformer uses multi-head self-attention [2305.14314: 3 Method, p.4; 1706.03762: 3 Architecture, p.3]."
+        ),
+    })
+    assert ver["is_grounded"] is True
+    assert "3/3" in ver["verification_notes"]
+
+    # 3. _ThinkTagRouter handles stray </think> (Qwen3 template without opening <think>)
+    router = _ThinkTagRouter()
+    events = router.feed("internal reasoning</think>Final answer.") + router.flush()
+    assert ("thinking", "internal reasoning") in events
+    assert ("token", "Final answer.") in events
+    assert all("</think>" not in txt for _, txt in events)
+
+    # 4. Gemini retries without thinkingConfig on HTTP 400
+    seen_cfgs: List[Dict[str, Any]] = []
+
+    def gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_cfgs.append(body.get("generationConfig", {}))
+        if "thinkingConfig" in body.get("generationConfig", {}):
+            return httpx.Response(400, json={"error": {"message": "thinkingBudget=0 unsupported"}})
+        sse = 'data: {"candidates":[{"content":{"parts":[{"text":"Retried OK"}]}}]}\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+    gcli = LLMClient(
+        provider="gemini",
+        api_key="AIza-test",
+        model_name="gemini-2.5-pro",
+        reasoning_effort="off",
+        transport=httpx.MockTransport(gemini_handler),
+    )
+    out = "".join(t for k, t in gcli.stream("hi") if k == "token")
+    assert out == "Retried OK"
+    assert len(seen_cfgs) == 2
+    assert "thinkingConfig" in seen_cfgs[0]
+    assert "thinkingConfig" not in seen_cfgs[1]
+
+
+def test_poc_zero_chunk_pdf_rejected_and_api_auth_token_enforced(tmp_path: Path, monkeypatch):
+    """0-chunk scanned PDFs must raise ValueError (not create ghost nodes), and api_auth_token must protect /api/*."""
+    import app.server as server
+    from src.config import settings
+
+    # 1. 0-chunk PDF rejected before adding to graph
+    vs = HybridVectorStore(embedder=HashingEmbedder(32), collection_name="zero_chk", in_memory=True)
+    cg = CitationGraphStore(graph_path=tmp_path / "g.json")
+    pipe = IngestionPipeline(vector_store=vs, citation_graph=cg)
+    pipe.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [{"page": 1, "text": ""}]  # type: ignore[method-assign]
+    blank_pdf = tmp_path / "scanned.pdf"
+    blank_pdf.write_bytes(b"%PDF-1.4 blank")
+
+    with pytest.raises(ValueError, match="No extractable text chunks"):
+        pipe.ingest_local_pdf(blank_pdf)
+    assert not cg.graph.has_node("scanned")
+
+    # 2. Optional API auth token enforcement on /api/*
+    monkeypatch.setattr(settings, "api_auth_token", "secret-token-123")
+    client = TestClient(server.app)
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/api/stats").status_code == 401
+    assert client.get("/api/stats", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/api/stats", headers={"Authorization": "Bearer secret-token-123"}).status_code == 200
+    assert client.get("/api/stats", headers={"X-API-Key": "secret-token-123"}).status_code == 200
+
+
+def test_poc_lightrag_content_list_list_code_and_oversized_split():
+    """LightRAG content_list parser preserves list & code blocks and splits oversized text blocks."""
+    paper = PaperMetadata(paper_id="2405.00001", title="Multimodal Test")
+    long_text = ("This is a detailed paragraph about attention mechanisms. " * 100).strip()
+    content_list = [
+        {"type": "list", "list_items": ["Item alpha", "Item beta"], "page_idx": 0},
+        {"type": "code", "code_caption": ["Algorithm 1"], "code_body": "def attn(q, k, v): return q @ k.T", "page_idx": 1},
+        {"type": "text", "text": long_text, "page_idx": 2},
+    ]
+    chunks, _ = LightRAGEngine._content_list_to_chunks_and_tagged_items(paper, content_list, max_chars=500)
+    combined = "\n".join(c.content for c in chunks)
+    assert "Item alpha" in combined
+    assert "def attn(q, k, v)" in combined
+    assert len(chunks) >= 4

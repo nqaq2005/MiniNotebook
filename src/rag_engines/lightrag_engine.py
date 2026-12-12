@@ -616,12 +616,34 @@ class LightRAGEngine:
 
             if btype not in ("image", "table", "equation"):
                 if not text_val:
+                    if btype == "list":
+                        items_raw = item.get("list_items") or []
+                        if isinstance(items_raw, list):
+                            text_val = "\n".join(f"- {str(it).strip()}" for it in items_raw if str(it).strip())
+                        else:
+                            text_val = str(items_raw).strip()
+                    elif btype == "code":
+                        cap = item.get("code_caption") or []
+                        cap_s = (" ".join(cap) if isinstance(cap, list) else str(cap or "")).strip()
+                        cbody = str(item.get("code_body") or "").strip()
+                        parts = ([f"Code: {cap_s}"] if cap_s else []) + ([f"```\n{cbody}\n```"] if cbody else [])
+                        text_val = "\n".join(parts).strip()
+                if not text_val:
                     continue
-                if pending_parts and (pending_section != current_section or sum(len(p) for p in pending_parts) + len(text_val) + 2 * len(pending_parts) > char_limit):
-                    _flush_pending()
-                pending_section = current_section
-                pending_parts.append(text_val)
-                pending_pages.append(page_num)
+                text_pieces = (
+                    active_chunker._split_text_with_overlap(text_val)
+                    if len(text_val) > char_limit and hasattr(active_chunker, "_split_text_with_overlap")
+                    else [text_val]
+                )
+                for piece in text_pieces:
+                    piece = piece.strip()
+                    if not piece:
+                        continue
+                    if pending_parts and (pending_section != current_section or sum(len(p) for p in pending_parts) + len(piece) + 2 * len(pending_parts) > char_limit):
+                        _flush_pending()
+                    pending_section = current_section
+                    pending_parts.append(piece)
+                    pending_pages.append(page_num)
                 continue
 
             _flush_pending()
@@ -824,14 +846,20 @@ class LightRAGEngine:
             old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper.paper_id] if replace_existing else []
             old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
 
-            mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
-            if mm_res is not None:
-                new_chunks, new_doc_ids = mm_res
-            else:
-                pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
-                new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
-                new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks))
+        mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
+        if mm_res is not None:
+            new_chunks, new_doc_ids = mm_res
+        else:
+            pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
+            new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
+            if not new_chunks:
+                raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
+            new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks))
 
+        if not new_chunks:
+            raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
+
+        with self._lock:
             if replace_existing and (old_cids or old_doc_ids):
                 keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
                 self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)

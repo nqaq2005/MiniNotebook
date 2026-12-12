@@ -37,18 +37,46 @@ def infer_pdf_title(
     return inferred
 
 
+def validate_paper_id(paper_id: str) -> str:
+    """Validate paper_id against path traversal or empty/dot segments."""
+    pid = (paper_id or "").strip()
+    if not pid or pid in (".", "..") or "\\" in pid or "\x00" in pid:
+        raise ValueError(f"Invalid paper_id: '{paper_id}'")
+    parts = pid.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Invalid paper_id: '{paper_id}'")
+    return pid
+
+
+def _is_within_dir(target: Path, base_dir: Path) -> bool:
+    try:
+        target.resolve().relative_to(base_dir.resolve())
+        return target.resolve() != base_dir.resolve()
+    except ValueError:
+        return False
+
+
 def cleanup_paper_disk_files(paper_id: str) -> None:
-    """Delete cached raw PDF, parsed Markdown, and multimodal output directory for a paper."""
-    safe_id = paper_id.replace("/", "_")
+    """Delete cached raw PDF, parsed Markdown, and multimodal output directory safely within data dirs."""
+    pid = validate_paper_id(paper_id)
+    safe_id = pid.replace("/", "_")
+    if safe_id in ("", ".", ".."):
+        return
     escaped_id = glob.escape(safe_id)
-    for pattern, directory in ((f"{escaped_id}.pdf", settings.raw_pdf_dir), (f"{escaped_id}*.md", settings.parsed_md_dir)):
+    targets = [
+        (f"{escaped_id}.pdf", settings.raw_pdf_dir),
+        (f"{escaped_id}.md", settings.parsed_md_dir),
+        (f"{escaped_id}_page*.md", settings.parsed_md_dir),
+    ]
+    for pattern, directory in targets:
         for fpath in directory.glob(pattern):
-            try:
-                fpath.unlink(missing_ok=True)
-            except Exception:
-                pass
+            if _is_within_dir(fpath, directory):
+                try:
+                    fpath.unlink(missing_ok=True)
+                except Exception:
+                    pass
     parsed_subdir = settings.parsed_md_dir / safe_id
-    if parsed_subdir.is_dir():
+    if parsed_subdir.is_dir() and _is_within_dir(parsed_subdir, settings.parsed_md_dir):
         shutil.rmtree(parsed_subdir, ignore_errors=True)
 
 
@@ -83,10 +111,21 @@ class IngestionPipeline:
             self.citation_graph.save()
         return {"papers_ingested": success_count, "chunks_indexed": total_chunks, "failed": failed}
 
+    def _replace_paper_chunks(self, paper_id: str, chunks: List) -> int:
+        if not chunks:
+            raise ValueError(f"No extractable text chunks found for '{paper_id}' (PDF may be empty or scanned without OCR).")
+        old_cids = self.vector_store.chunk_ids_for_paper(paper_id)
+        indexed_count = self.vector_store.index_chunks(chunks)
+        new_cid_set = {c.chunk_id for c in chunks}
+        stale_cids = [cid for cid in old_cids if cid not in new_cid_set]
+        if stale_cids:
+            self.vector_store.delete_chunk_ids(stale_cids)
+        return indexed_count
+
     def ingest_single_paper(self, paper: PaperMetadata, force: bool = False) -> int:
         if not force and self.citation_graph.graph.has_node(paper.paper_id):
             if self.citation_graph.graph.nodes[paper.paper_id].get("ingested", False):
-                if any(c.paper_id == paper.paper_id for c in self.vector_store.chunks_by_id.values()):
+                if self.vector_store.has_paper(paper.paper_id):
                     return 0
 
         paper = self.fetcher.enrich_citations_openalex(paper)
@@ -94,12 +133,7 @@ class IngestionPipeline:
         pages_data = self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
         chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
 
-        old_cids = [cid for cid, c in self.vector_store.chunks_by_id.items() if c.paper_id == paper.paper_id]
-        indexed_count = self.vector_store.index_chunks(chunks)
-        new_cid_set = {c.chunk_id for c in chunks}
-        stale_cids = [cid for cid in old_cids if cid not in new_cid_set]
-        if stale_cids:
-            self.vector_store.delete_chunk_ids(stale_cids)
+        indexed_count = self._replace_paper_chunks(paper.paper_id, chunks)
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return indexed_count
@@ -117,12 +151,7 @@ class IngestionPipeline:
             categories=["local-pdf"],
         )
         chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
-        old_cids = [cid for cid, c in self.vector_store.chunks_by_id.items() if c.paper_id == paper_id]
-        indexed_count = self.vector_store.index_chunks(chunks)
-        new_cid_set = {c.chunk_id for c in chunks}
-        stale_cids = [cid for cid in old_cids if cid not in new_cid_set]
-        if stale_cids:
-            self.vector_store.delete_chunk_ids(stale_cids)
+        indexed_count = self._replace_paper_chunks(paper_id, chunks)
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return {"paper_id": paper_id, "title": inferred_title, "chunks_indexed": indexed_count}

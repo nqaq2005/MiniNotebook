@@ -89,6 +89,14 @@ class Settings(BaseSettings):
     initial_top_k: int = 20
     rerank_top_k: int = 5
 
+    # Security & Server Settings
+    # Optional Bearer/X-API-Key token for /api/* routes (recommended when exposing via tunnel/Colab)
+    api_auth_token: str = ""
+    # Comma-separated allowed CORS origins (default localhost only; set "*" explicitly if needed)
+    cors_allow_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
+    # Allow client-supplied private/loopback LLM URLs beyond server-configured LLM_BASE_URL / Ollama
+    allow_private_llm_urls: bool = False
+
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
         env_file_encoding="utf-8",
@@ -97,6 +105,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _derive_paths_from_data_dir(self) -> "Settings":
+        if not Path(self.data_dir).is_absolute():
+            self.data_dir = (BASE_DIR / self.data_dir).resolve()
         derived = [
             ("raw_pdf_dir", "raw_pdfs"),
             ("parsed_md_dir", "parsed_md"),
@@ -106,8 +116,13 @@ class Settings(BaseSettings):
             ("lightrag_working_dir", "lightrag_storage"),
         ]
         for field_name, relative in derived:
-            if field_name not in self.model_fields_set:
+            cur = Path(getattr(self, field_name))
+            # Treat default relative .env.example values ('data/<relative>') as derived from data_dir
+            is_example_default = not cur.is_absolute() and cur.as_posix().lstrip("./") == f"data/{relative}"
+            if field_name not in self.model_fields_set or is_example_default:
                 setattr(self, field_name, Path(self.data_dir) / relative)
+            elif not cur.is_absolute():
+                setattr(self, field_name, (BASE_DIR / cur).resolve())
         return self
 
     def ensure_dirs(self) -> None:

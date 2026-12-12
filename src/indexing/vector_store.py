@@ -180,6 +180,7 @@ class HybridVectorStore:
         self.embedder: EmbedderProtocol = embedder or get_default_embedder(in_memory=in_memory)
         self.collection_name = collection_name
 
+        self._local_path: Optional[str] = None
         if client is not None:
             self.client = client
         elif in_memory:
@@ -188,17 +189,20 @@ class HybridVectorStore:
             self.client = None
             if settings.qdrant_url.strip():
                 try:
-                    c = QdrantClient(url=settings.qdrant_url.strip(), timeout=3.0)
-                    c.collection_exists(self.collection_name)
-                    self.client = c
+                    probe = QdrantClient(url=settings.qdrant_url.strip(), timeout=3.0)
+                    probe.collection_exists(self.collection_name)
+                    probe.close()
+                    self.client = QdrantClient(url=settings.qdrant_url.strip(), timeout=30.0)
                 except Exception as e:
                     logger.warning(f"Cannot connect to Qdrant at {settings.qdrant_url} ({e}). Falling back to local storage.")
                     self.client = None
 
             if self.client is None:
                 try:
-                    self.client = QdrantClient(path=str(settings.vector_db_dir))
+                    self._local_path = str(settings.vector_db_dir)
+                    self.client = QdrantClient(path=self._local_path)
                 except RuntimeError as exc:
+                    self._local_path = None
                     import warnings
                     warnings.warn(
                         f"[MiniNotebook Warning] Local storage at '{settings.vector_db_dir}' is locked ({exc}). "
@@ -389,11 +393,49 @@ class HybridVectorStore:
             self._bm25_dirty = True
             return len(target_cids)
 
+    def has_paper(self, paper_id: str) -> bool:
+        """Thread-safe check whether any chunks exist for paper_id."""
+        with self._lock:
+            return any(c.paper_id == paper_id for c in self.chunks_by_id.values())
+
+    def chunk_ids_for_paper(self, paper_id: str) -> List[str]:
+        """Thread-safe snapshot of chunk IDs belonging to paper_id."""
+        with self._lock:
+            return [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
+
+    def close(self) -> None:
+        """Close the underlying Qdrant client safely (needed before overwriting local SQLite files)."""
+        with self._lock:
+            if self._local_path and self.client is not None:
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+                self.client = None
+
+    def reopen(self) -> None:
+        """Reopen local Qdrant storage after external file sync (e.g. DriveSync pull) and reload BM25."""
+        from qdrant_client import QdrantClient
+        from qdrant_client.models import Distance, VectorParams
+        with self._lock:
+            if self._local_path:
+                if self.client is not None:
+                    try:
+                        self.client.close()
+                    except Exception:
+                        pass
+                self.client = QdrantClient(path=self._local_path)
+                if not self.client.collection_exists(self.collection_name):
+                    self.client.create_collection(
+                        collection_name=self.collection_name,
+                        vectors_config=VectorParams(size=self.embedder.dimension, distance=Distance.COSINE),
+                    )
+            self._sync_bm25_from_qdrant()
+
     def delete_paper_chunks(self, paper_id: str) -> int:
         """Delete all chunks belonging to a specific paper_id from Qdrant and BM25."""
         with self._lock:
-            target_cids = [cid for cid, chunk in self.chunks_by_id.items() if chunk.paper_id == paper_id]
-            return self.delete_chunk_ids(target_cids)
+            return self.delete_chunk_ids(self.chunk_ids_for_paper(paper_id))
 
     def hybrid_search(
         self,

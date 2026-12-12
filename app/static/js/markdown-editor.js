@@ -1,7 +1,7 @@
 /**
  * markdown-editor.js - Markdown workspace logic, Split/Overlay layout modes, auto-save, and formatting
  */
-const _mdGet = (k, legacy, fb) => localStorage.getItem(k) || localStorage.getItem(legacy) || fb;
+const _mdGet = (k, legacy, fb) => { try { return localStorage.getItem(k) || localStorage.getItem(legacy) || fb; } catch (e) { return fb; } };
 const _mdSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const _$ = id => document.getElementById(id);
 
@@ -17,7 +17,7 @@ function initMarkdownEditor() {
   const titleInput = _$('md-doc-title');
   if (!textarea) return;
 
-  const saved = localStorage.getItem('mininotebook_markdown_content') ?? localStorage.getItem('scholar_markdown_content');
+  let saved = null; try { saved = localStorage.getItem('mininotebook_markdown_content') ?? localStorage.getItem('scholar_markdown_content'); } catch (e) {}
   textarea.value = saved !== null ? saved : (
     '# Ghi chú nghiên cứu\n\n' +
     'Chào mừng bạn đến với khu vực **soạn thảo Markdown**!\n\n' +

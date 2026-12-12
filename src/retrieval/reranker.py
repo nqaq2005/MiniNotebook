@@ -1,9 +1,12 @@
+import logging
 import math
 from typing import List, Optional
 
 from src.config import settings
 from src.indexing.vector_store import tokenize_scientific_text
 from src.models.schemas import RetrievedPassage
+
+logger = logging.getLogger(__name__)
 
 
 class CrossEncoderReranker:
@@ -60,19 +63,20 @@ class CrossEncoderReranker:
                         self.model_name = target_model
                     elif (
                         target_model == "BAAI/bge-reranker-base"
-                        and not any((cache_dir / "models--BAAI--bge-reranker-base" / "snapshots").glob("*/*.onnx"))
+                        and not any((cache_dir / "models--BAAI--bge-reranker-base" / "snapshots").rglob("*.onnx"))
                     ):
                         target_model = "Xenova/ms-marco-MiniLM-L-6-v2"
                         self.model_name = target_model
 
                     slug = f"models--{target_model.replace('/', '--')}"
-                    is_cached = any((cache_dir / slug / "snapshots").glob("*/*.onnx"))
+                    is_cached = any((cache_dir / slug / "snapshots").rglob("*.onnx"))
                     self._cross_encoder = TextCrossEncoder(
                         model_name=target_model,
                         cache_dir=str(cache_dir),
                         local_files_only=is_cached,
                     )
-                except Exception:
+                except Exception as exc:
+                    logger.warning("FastEmbed CrossEncoder init failed (%s); falling back to lexical reranker.", exc)
                     self._cross_encoder = None
 
     @property

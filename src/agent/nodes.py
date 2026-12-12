@@ -2,6 +2,7 @@ import ipaddress
 import json
 import logging
 import re
+import socket
 import time
 from typing import Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -39,20 +40,38 @@ class _ThinkTagRouter:
         self.buf += text
         out: List[StreamEvent] = []
         while self.buf:
-            tag = self.CLOSE if self.in_think else self.OPEN
-            idx = self.buf.find(tag)
-            if idx >= 0:
-                if idx > 0:
-                    out.append((self._channel(), self.buf[:idx]))
-                self.buf = self.buf[idx + len(tag):]
-                self.in_think = not self.in_think
-                continue
+            if self.in_think:
+                idx = self.buf.find(self.CLOSE)
+                if idx >= 0:
+                    if idx > 0:
+                        out.append(("thinking", self.buf[:idx]))
+                    self.buf = self.buf[idx + len(self.CLOSE):]
+                    self.in_think = False
+                    continue
+                tags = (self.CLOSE,)
+            else:
+                open_idx = self.buf.find(self.OPEN)
+                close_idx = self.buf.find(self.CLOSE)
+                if close_idx >= 0 and (open_idx < 0 or close_idx < open_idx):
+                    # Stray </think> without opening <think> (e.g. Qwen3 chat template)
+                    if close_idx > 0:
+                        out.append(("thinking", self.buf[:close_idx]))
+                    self.buf = self.buf[close_idx + len(self.CLOSE):]
+                    continue
+                if open_idx >= 0:
+                    if open_idx > 0:
+                        out.append(("token", self.buf[:open_idx]))
+                    self.buf = self.buf[open_idx + len(self.OPEN):]
+                    self.in_think = True
+                    continue
+                tags = (self.OPEN, self.CLOSE)
             # Hold back a suffix that could be the beginning of a split tag
             keep = 0
-            for k in range(min(len(tag) - 1, len(self.buf)), 0, -1):
-                if tag.startswith(self.buf[-k:]):
-                    keep = k
-                    break
+            for tag in tags:
+                for k in range(min(len(tag) - 1, len(self.buf)), keep, -1):
+                    if tag.startswith(self.buf[-k:]):
+                        keep = k
+                        break
             emit = self.buf[: len(self.buf) - keep]
             if emit:
                 out.append((self._channel(), emit))
@@ -108,9 +127,19 @@ class LLMClient:
         self.transport = transport
         self.last_error: Optional[str] = None
 
+        norm_base = (base_url or "").strip().rstrip("/")
+        trusted_bases = {
+            b.strip().rstrip("/")
+            for b in (
+                self.PROVIDER_DEFAULT_BASE_URLS.get(self.provider, ""),
+                getattr(settings, "llm_base_url", "") or "",
+                self.DEFAULT_GEMINI_BASE_URL if self.provider == "gemini" else "",
+            )
+            if b and b.strip()
+        }
         if api_key is not None:
             self.api_key = api_key.strip()
-        elif base_url and base_url.strip() and base_url.strip() != self.PROVIDER_DEFAULT_BASE_URLS.get(self.provider, ""):
+        elif norm_base and norm_base not in trusted_bases:
             # User provided a custom external URL without an explicit API key;
             # do NOT leak server .env secrets to arbitrary external endpoints (SEC-01)
             self.api_key = ""
@@ -195,23 +224,56 @@ class LLMClient:
 
     @staticmethod
     def _validate_base_url(raw_url: str) -> None:
-        """Validate custom base_url scheme and block cloud metadata / non-HTTP endpoints."""
+        """Validate custom base_url scheme and block SSRF to metadata/private/loopback targets."""
         if not raw_url:
             return
         parsed = urlparse(raw_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"Invalid LLM base_url '{raw_url}': only http:// and https:// URLs are allowed.")
         host = parsed.hostname.lower()
-        # Block cloud metadata endpoints (169.254.169.254, metadata.google.internal)
-        if host in ("metadata.google.internal", "metadata"):
+        if host in ("metadata.google.internal", "metadata") or host.endswith(".internal"):
             raise ValueError("Access to cloud metadata endpoints is forbidden.")
-        try:
-            ip = ipaddress.ip_address(host)
-            if ip.is_link_local:
+
+        raw_norm = raw_url.strip().rstrip("/")
+        server_base = (getattr(settings, "llm_base_url", "") or "").strip().rstrip("/")
+        is_server_configured = bool(server_base and raw_norm == server_base)
+        is_ollama_local = host in ("localhost", "127.0.0.1", "::1") and parsed.port == 11434
+        allow_private = bool(getattr(settings, "allow_private_llm_urls", False)) or is_server_configured or is_ollama_local
+
+        def _check_ip(ip_obj) -> None:
+            if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or (ip_obj.is_reserved and not ip_obj.is_loopback):
                 raise ValueError("Access to link-local / metadata IP addresses is forbidden.")
-        except ValueError as exc:
-            if "forbidden" in str(exc):
-                raise
+            if not allow_private and (ip_obj.is_private or ip_obj.is_loopback):
+                raise ValueError("Access to private or loopback IP addresses is forbidden.")
+
+        # 1. Standard IP literal check (IPv4 / IPv6)
+        literal_ip = None
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            # 2. Catch decimal/hex/octal IPv4 literals (e.g. 2852039166, 0xa9fea9fe, 127.1)
+            try:
+                literal_ip = ipaddress.IPv4Address(socket.inet_aton(host))
+            except OSError:
+                literal_ip = None
+
+        if literal_ip is not None:
+            _check_ip(literal_ip)
+            return
+
+        # 3. DNS resolution check to catch domains resolving to metadata/private/loopback IPs
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return
+        for info in infos:
+            addr = info[4][0]
+            try:
+                _check_ip(ipaddress.ip_address(addr))
+            except ValueError as exc:
+                if "forbidden" in str(exc):
+                    raise
 
     def resolve_endpoint_url(self, stream: bool = False) -> str:
         """Build the target request URL based on provider and custom base_url."""
@@ -341,11 +403,13 @@ class LLMClient:
         gen_cfg: Dict = {"temperature": temperature}
         if self.max_tokens and self.max_tokens > 0:
             gen_cfg["maxOutputTokens"] = self.max_tokens
+        sent_thinking = False
         if self.reasoning_effort:
             effort = self.reasoning_effort.lower()
             budget_map = {"low": 1024, "medium": 2048, "high": 4096, "off": 0, "none": 0}
             if effort in budget_map:
                 gen_cfg["thinkingConfig"] = {"thinkingBudget": budget_map[effort]}
+                sent_thinking = True
         payload: Dict = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": gen_cfg,
@@ -353,22 +417,34 @@ class LLMClient:
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
 
-        with client.stream("POST", url, json=payload, headers=headers) as resp:
-            if resp.status_code >= 400:
-                body = resp.read().decode("utf-8", errors="replace")[:300]
-                raise httpx.HTTPStatusError(
-                    f"HTTP {resp.status_code} from Gemini: {body}", request=resp.request, response=resp
-                )
-            for data_str in self._iter_sse_data(resp):
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-                for cand in chunk.get("candidates") or []:
-                    for part in (cand.get("content") or {}).get("parts") or []:
-                        text = part.get("text") or ""
-                        if text:
-                            yield ("thinking" if part.get("thought") else "token", text)
+        def _do_gemini_stream(req_payload: Dict) -> Iterator[StreamEvent]:
+            with client.stream("POST", url, json=req_payload, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    body = resp.read().decode("utf-8", errors="replace")[:300]
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {resp.status_code} from Gemini: {body}", request=resp.request, response=resp
+                    )
+                for data_str in self._iter_sse_data(resp):
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    for cand in chunk.get("candidates") or []:
+                        for part in (cand.get("content") or {}).get("parts") or []:
+                            text = part.get("text") or ""
+                            if text:
+                                yield ("thinking" if part.get("thought") else "token", text)
+
+        try:
+            yield from _do_gemini_stream(payload)
+        except httpx.HTTPStatusError as exc:
+            # Models like gemini-2.5-pro or older Gemini variants reject thinkingBudget=0 / thinkingConfig with 400/422
+            if sent_thinking and exc.response is not None and exc.response.status_code in (400, 422):
+                retry_cfg = {k: v for k, v in gen_cfg.items() if k != "thinkingConfig"}
+                retry_payload = {**payload, "generationConfig": retry_cfg}
+                yield from _do_gemini_stream(retry_payload)
+            else:
+                raise
 
     def stream(
         self,
@@ -472,7 +548,19 @@ class AgentNodes:
 
         sub_queries = [question]
         if self.COMPARISON_SPLIT_PATTERN.search(question):
-            entities = re.findall(r"\b[A-Z][A-Za-z0-9\-]{2,}\b", question)
+            _stopwords = {
+                "compare", "comparing", "comparison", "contrast", "difference", "differences",
+                "between", "versus", "what", "which", "how", "why", "when", "where", "who",
+                "explain", "describe", "analyze", "analyse", "evaluate", "summarize", "summarise",
+                "list", "show", "give", "tell", "does", "did", "are", "was", "were",
+                "the", "this", "that", "these", "those", "with", "from", "into", "about", "their",
+                "method", "methods", "methodology", "model", "models", "paper", "papers", "approach",
+                "performance", "results", "architecture", "system", "framework", "using", "based",
+            }
+            entities = [
+                e for e in re.findall(r"\b(?:[A-Z][A-Za-z0-9\-]{2,}|[A-Z][0-9]|[A-Z]{2})\b", question)
+                if e.lower() not in _stopwords
+            ]
             unique_entities = list(dict.fromkeys(entities))
             if len(unique_entities) < 2:
                 # Fallback: extract terms across comparison separators (e.g. lowercase 'compare bert vs roberta') (COR-13)
@@ -509,12 +597,14 @@ class AgentNodes:
         related_graph_set: Dict[str, None] = {}
         paper_id_filter = state.get("paper_id_filter")
 
+        per_query_lists: List[List[RetrievedPassage]] = []
         for sq in sub_queries:
             passages, graph_links = self.retriever.retrieve(
                 query=sq,
                 rerank_top_k=self.per_query_top_k,
                 paper_id_filter=paper_id_filter,
             )
+            per_query_lists.append(passages)
             for p in passages:
                 cid = p.chunk.chunk_id
                 if cid not in merged_passages or p.rerank_score > merged_passages[cid].rerank_score:
@@ -522,11 +612,27 @@ class AgentNodes:
             for gl in graph_links:
                 related_graph_set[gl] = None
 
-        sorted_passages = sorted(
-            merged_passages.values(),
-            key=lambda p: p.rerank_score,
-            reverse=True,
-        )[: max(1, settings.llm_max_context_passages)]
+        max_ctx = max(1, settings.llm_max_context_passages)
+        if len(per_query_lists) > 1:
+            selected: Dict[str, RetrievedPassage] = {}
+            max_len = max((len(lst) for lst in per_query_lists), default=0)
+            for rank_idx in range(max_len):
+                for lst in per_query_lists:
+                    if rank_idx < len(lst):
+                        cid = lst[rank_idx].chunk.chunk_id
+                        if cid not in selected:
+                            selected[cid] = merged_passages[cid]
+                            if len(selected) >= max_ctx:
+                                break
+                if len(selected) >= max_ctx:
+                    break
+            sorted_passages = sorted(selected.values(), key=lambda p: p.rerank_score, reverse=True)
+        else:
+            sorted_passages = sorted(
+                merged_passages.values(),
+                key=lambda p: p.rerank_score,
+                reverse=True,
+            )[:max_ctx]
 
         state["retrieved_passages"] = sorted_passages
         state["related_papers_from_graph"] = list(related_graph_set.keys())
@@ -681,8 +787,26 @@ class AgentNodes:
             state["verification_notes"] = "No retrieved context available."
             return state
 
+        _non_citation_prefixes = {
+            "note", "notes", "warning", "caution", "tip", "example", "examples",
+            "figure", "fig", "table", "tab", "section", "sec", "appendix",
+            "source", "sources", "todo", "tbd", "ref", "refs", "equation", "eq",
+            "lưu ý", "ghi chú", "ví dụ", "hình", "bảng", "chú thích",
+        }
         valid_paper_ids = {p.chunk.paper_id for p in passages}
-        cited_brackets = [m.strip() for m in re.findall(r"\[([^\[\]:\n]+):", answer) if m.strip()]
+        valid_normalized = {re.sub(r"v\d+$", "", pid, flags=re.IGNORECASE) for pid in valid_paper_ids} | valid_paper_ids
+
+        cited_brackets: List[str] = []
+        for raw_bracket in re.findall(r"\[([^\[\]\n]+)\]", answer):
+            if ":" not in raw_bracket:
+                continue
+            for seg in raw_bracket.split(";"):
+                if ":" not in seg:
+                    continue
+                prefix = seg.split(":", 1)[0].strip()
+                if not prefix or prefix.lower() in _non_citation_prefixes:
+                    continue
+                cited_brackets.append(prefix)
 
         if not cited_brackets:
             state["is_grounded"] = False
@@ -690,7 +814,10 @@ class AgentNodes:
             state["verification_notes"] = "Answer did not include explicit inline citation tags."
             return state
 
-        verified_citations = [cid for cid in cited_brackets if cid in valid_paper_ids]
+        verified_citations = [
+            cid for cid in cited_brackets
+            if cid in valid_paper_ids or re.sub(r"v\d+$", "", cid, flags=re.IGNORECASE) in valid_normalized
+        ]
         id_score = len(verified_citations) / len(cited_brackets)
 
         # Lexical & technical-term evidence support check (cross-lingual safe for VI answers over EN sources)

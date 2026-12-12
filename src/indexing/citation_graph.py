@@ -77,7 +77,8 @@ class CitationGraphStore:
                 # Direct outgoing references
                 for _, ref_id in self.graph.out_edges(pid):
                     seed_references.add(ref_id)
-                    related_scores[ref_id] = related_scores.get(ref_id, 0) + 1
+                    if ref_id not in seed_set:
+                        related_scores[ref_id] = related_scores.get(ref_id, 0) + 1
                 # Direct incoming citations
                 for citer_id, _ in self.graph.in_edges(pid):
                     if citer_id not in seed_set:
@@ -109,17 +110,24 @@ class CitationGraphStore:
             return
         with self._lock:
             self.graph_path.parent.mkdir(parents=True, exist_ok=True)
-            data = nx.node_link_data(self.graph)
+            try:
+                data = nx.node_link_data(self.graph, edges="edges")
+            except TypeError:
+                data = nx.node_link_data(self.graph)
             tmp_path = self.graph_path.with_suffix(".json.tmp")
             tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
             tmp_path.replace(self.graph_path)
 
     def load(self) -> None:
-        """Load the citation graph from JSON, or reset to empty if the file was removed."""
+        """Load the citation graph from JSON (compatible with both 'links' and 'edges' schemas)."""
         with self._lock:
             if self.graph_path and self.graph_path.exists():
                 raw = json.loads(self.graph_path.read_text(encoding="utf-8"))
-                self.graph = nx.node_link_graph(raw, directed=True)
+                edge_key = "edges" if "edges" in raw else "links"
+                try:
+                    self.graph = nx.node_link_graph(raw, directed=True, edges=edge_key)
+                except TypeError:
+                    self.graph = nx.node_link_graph(raw, directed=True)
             else:
                 self.graph = nx.DiGraph()
 

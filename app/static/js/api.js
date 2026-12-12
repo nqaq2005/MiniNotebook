@@ -2,6 +2,15 @@
  * api.js - Centralized API calls for backend communication
  */
 
+function _formatApiError(data, status) {
+  const detail = data?.detail;
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail) && detail.length) {
+    return detail.map(d => (typeof d === 'string' ? d : (d?.msg || JSON.stringify(d)))).join('; ');
+  }
+  return `Server trả về mã lỗi HTTP ${status}`;
+}
+
 const Api = {
   async getStats() {
     const res = await fetch('/api/stats');
@@ -16,7 +25,7 @@ const Api = {
       body: JSON.stringify({ query, max_papers: maxPapers })
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `Server trả về mã lỗi HTTP ${res.status}`);
+    if (!res.ok) throw new Error(_formatApiError(data, res.status));
     return data;
   },
 
@@ -26,7 +35,7 @@ const Api = {
       body: formData
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `Server trả về mã lỗi HTTP ${res.status}`);
+    if (!res.ok) throw new Error(_formatApiError(data, res.status));
     return data;
   },
 
@@ -35,8 +44,9 @@ const Api = {
     const res = await fetch(`/api/papers/${encodedPath}`, {
       method: 'DELETE'
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json().catch(() => ({}));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(_formatApiError(data, res.status));
+    return data;
   },
 
   async askStream(payload, signal) {
