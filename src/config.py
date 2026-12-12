@@ -68,7 +68,8 @@ class Settings(BaseSettings):
     rag_anything_parser: str = "mineru"  # "mineru" or "docling"
     rag_anything_enable_image: bool = True
     rag_anything_enable_table: bool = True
-    rag_anything_enable_equation: bool = True
+    # Default False: LaTeX equations are already preserved as text in chunks; enabling triggers 1-2 extra LLM calls per equation
+    rag_anything_enable_equation: bool = False
     # ArXiv HTML-first ingestion (faster & cleaner LaTeX/tables than PDF OCR; auto-falls back to PDF)
     arxiv_prefer_html: bool = True
     arxiv_html_download_images: bool = True

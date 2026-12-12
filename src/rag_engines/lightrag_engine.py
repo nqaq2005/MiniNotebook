@@ -49,6 +49,10 @@ _EMBED_IS_QUERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _ENGINE_REGISTRY: Dict[str, "weakref.ref[LightRAGEngine]"] = {}
 
 
+class _LightRAGIndexingError(RuntimeError):
+    """Raised when LightRAG/LLM indexing fails after document parsing already succeeded."""
+
+
 class _EngineMethodProxy:
     """Deepcopy- and pickle-safe async callback proxy delegating to a registered LightRAGEngine."""
 
@@ -847,6 +851,88 @@ class LightRAGEngine:
         _flush_pending()
         return chunks, tagged_items, parents_by_id
 
+    async def _prune_stuck_doc_status_async(self) -> int:
+        """Purge orphaned PENDING/PROCESSING/FAILED doc_status entries left by crashed runs.
+
+        LightRAG automatically replays every non-processed entry in `kv_store_doc_status.json`
+        on the next `ainsert()`/`insert_content_list()`. Pruning stale entries before ingesting
+        a new paper prevents single-file ingests from re-processing dozens of zombie documents.
+        """
+        lr = self._lightrag
+        if lr is None:
+            return 0
+        doc_status = getattr(lr, "doc_status", None)
+        if doc_status is None:
+            return 0
+
+        stale_ids: List[str] = []
+        if hasattr(doc_status, "get_docs_by_status"):
+            try:
+                from lightrag.base import DocStatus
+                target_statuses: List[Any] = [DocStatus.PENDING, DocStatus.PROCESSING, DocStatus.FAILED]
+            except Exception:
+                target_statuses = ["pending", "processing", "failed"]
+            for st in target_statuses:
+                try:
+                    res = await doc_status.get_docs_by_status(st)
+                    if isinstance(res, dict):
+                        stale_ids.extend(str(k) for k in res.keys())
+                except Exception:
+                    pass
+
+        if not stale_ids:
+            raw_map: Any = None
+            if hasattr(doc_status, "get_all"):
+                try:
+                    raw_map = await doc_status.get_all()
+                except Exception:
+                    raw_map = None
+            if raw_map is None:
+                raw_map = getattr(doc_status, "_data", None)
+            if isinstance(raw_map, dict):
+                for did, entry in list(raw_map.items()):
+                    status_val = entry.get("status") if isinstance(entry, dict) else getattr(entry, "status", "")
+                    st_str = str(status_val or "").strip().lower()
+                    if st_str and "processed" not in st_str:
+                        stale_ids.append(str(did))
+
+        stale_ids = list(dict.fromkeys(stale_ids))
+        if not stale_ids:
+            return 0
+
+        try:
+            if hasattr(doc_status, "delete"):
+                await doc_status.delete(stale_ids)
+            elif isinstance(getattr(doc_status, "_data", None), dict):
+                for did in stale_ids:
+                    doc_status._data.pop(did, None)
+            if hasattr(doc_status, "index_done_callback"):
+                await doc_status.index_done_callback()
+        except Exception as exc:
+            logger.warning("Failed to prune %d stuck doc_status entries: %s", len(stale_ids), exc)
+            return 0
+
+        full_docs = getattr(lr, "full_docs", None)
+        if full_docs is not None:
+            try:
+                if hasattr(full_docs, "delete"):
+                    await full_docs.delete(stale_ids)
+                elif isinstance(getattr(full_docs, "_data", None), dict):
+                    for did in stale_ids:
+                        full_docs._data.pop(did, None)
+                if hasattr(full_docs, "index_done_callback"):
+                    await full_docs.index_done_callback()
+            except Exception as exc:
+                logger.debug("Optional full_docs cleanup skipped during prune: %s", exc)
+
+        logger.warning(
+            "Pruned %d stuck LightRAG doc_status entries before ingest (%s%s).",
+            len(stale_ids),
+            ", ".join(stale_ids[:5]),
+            "..." if len(stale_ids) > 5 else "",
+        )
+        return len(stale_ids)
+
     async def _insert_chunks_lightrag_async(
         self, paper: PaperMetadata, chunks: List[SectionChunk], parents_by_id: Optional[Dict[str, str]] = None
     ) -> List[str]:
@@ -854,6 +940,7 @@ class LightRAGEngine:
         assert self._lightrag is not None
         if not chunks:
             return []
+        await self._prune_stuck_doc_status_async()
         parents_map = parents_by_id or {}
         tagged_texts: List[str] = []
         chunk_ids: List[str] = []
@@ -908,7 +995,9 @@ class LightRAGEngine:
             raise RuntimeError(f"LightRAG failed to index {failed}/{len(chunk_ids)} chunks for '{paper.paper_id}'. Check LLM/VLM configuration.")
         return chunk_ids
 
-    async def _try_ingest_multimodal_async(self, paper: PaperMetadata, pdf_path: Path) -> Optional[Tuple[List[SectionChunk], List[str]]]:
+    async def _try_ingest_multimodal_async(
+        self, paper: PaperMetadata, pdf_path: Path
+    ) -> Optional[Tuple[List[SectionChunk], List[str], Dict[str, str]]]:
         await self._ensure_backends_async()
         ra = self._rag_anything
         if ra is None or not (hasattr(ra, "parse_document") and hasattr(ra, "insert_content_list")):
@@ -916,38 +1005,56 @@ class LightRAGEngine:
 
         output_dir = settings.parsed_md_dir / paper.paper_id.replace("/", "_")
         doc_id = f"doc_{_sanitize_id_token(paper.paper_id)}"
-        inserted = False
+
+        # Stage 1: Parse PDF with RAG-Anything (safe to fall back to PyMuPDF4LLM if parsing fails)
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
             parse_fn = ra.parse_document
-            parsed_res = await (parse_fn(file_path=str(pdf_path), output_dir=str(output_dir)) if asyncio.iscoroutinefunction(parse_fn) else asyncio.to_thread(parse_fn, file_path=str(pdf_path), output_dir=str(output_dir)))
+            parsed_res = await (
+                parse_fn(file_path=str(pdf_path), output_dir=str(output_dir))
+                if asyncio.iscoroutinefunction(parse_fn)
+                else asyncio.to_thread(parse_fn, file_path=str(pdf_path), output_dir=str(output_dir))
+            )
             content_list = parsed_res[0] if isinstance(parsed_res, tuple) else parsed_res
             if not isinstance(content_list, list) or not content_list:
                 raise RuntimeError("RAG-Anything parse_document returned an empty content_list.")
             chunks, tagged_items, parents_map = self._content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
             if not chunks:
                 raise RuntimeError("No usable chunks extracted from multimodal content_list.")
-
-            insert_fn = ra.insert_content_list
-            inserted = True
-            try:
-                await (insert_fn(content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id) if asyncio.iscoroutinefunction(insert_fn) else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id))
-            except TypeError:
-                await (insert_fn(tagged_items, str(pdf_path)) if asyncio.iscoroutinefunction(insert_fn) else asyncio.to_thread(insert_fn, tagged_items, str(pdf_path)))
-            return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
         except Exception as exc:
             logger.warning("RAG-Anything multimodal parsing failed for '%s' (%s); falling back to text LightRAG.", paper.paper_id, exc)
-            if inserted and self._lightrag and hasattr(self._lightrag, "adelete_by_doc_id"):
-                try:
-                    await self._lightrag.adelete_by_doc_id(doc_id)
-                except Exception:
-                    pass
             if output_dir.is_dir() and not any(output_dir.iterdir()):
                 try:
                     output_dir.rmdir()
                 except OSError:
                     pass
             return None
+
+        # Stage 2: Index parsed chunks into LightRAG (do NOT fall back and re-ingest on LLM/index errors)
+        await self._prune_stuck_doc_status_async()
+        try:
+            insert_fn = ra.insert_content_list
+            try:
+                await (
+                    insert_fn(content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id)
+                    if asyncio.iscoroutinefunction(insert_fn)
+                    else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id)
+                )
+            except TypeError:
+                await (
+                    insert_fn(tagged_items, str(pdf_path))
+                    if asyncio.iscoroutinefunction(insert_fn)
+                    else asyncio.to_thread(insert_fn, tagged_items, str(pdf_path))
+                )
+            return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
+        except Exception as exc:
+            logger.warning("RAG-Anything indexing failed for '%s' after parsing succeeded (%s); aborting without re-parsing.", paper.paper_id, exc)
+            if self._lightrag and hasattr(self._lightrag, "adelete_by_doc_id"):
+                try:
+                    await self._lightrag.adelete_by_doc_id(doc_id)
+                except Exception:
+                    pass
+            raise _LightRAGIndexingError(f"LightRAG multimodal indexing failed for '{paper.paper_id}': {exc}") from exc
 
     def _register_paper_chunks(
         self, paper_id: str, chunks: List[SectionChunk], doc_ids: List[str], parents_by_id: Optional[Dict[str, str]] = None
@@ -1070,22 +1177,34 @@ class LightRAGEngine:
             raise ValueError(f"No usable chunks extracted from '{source_label}'.")
         ra = self._rag_anything
         if ra is not None and hasattr(ra, "insert_content_list"):
+            await self._prune_stuck_doc_status_async()
             doc_id = f"doc_{_sanitize_id_token(paper.paper_id)}"
             insert_fn = ra.insert_content_list
             try:
-                await (
-                    insert_fn(content_list=tagged_items, file_path=source_label, doc_id=doc_id)
-                    if asyncio.iscoroutinefunction(insert_fn)
-                    else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=source_label, doc_id=doc_id)
-                )
-            except TypeError:
-                await (
-                    insert_fn(tagged_items, source_label)
-                    if asyncio.iscoroutinefunction(insert_fn)
-                    else asyncio.to_thread(insert_fn, tagged_items, source_label)
-                )
-            return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
-        new_doc_ids = await self._insert_chunks_lightrag_async(paper, chunks, parents_by_id=parents_map)
+                try:
+                    await (
+                        insert_fn(content_list=tagged_items, file_path=source_label, doc_id=doc_id)
+                        if asyncio.iscoroutinefunction(insert_fn)
+                        else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=source_label, doc_id=doc_id)
+                    )
+                except TypeError:
+                    await (
+                        insert_fn(tagged_items, source_label)
+                        if asyncio.iscoroutinefunction(insert_fn)
+                        else asyncio.to_thread(insert_fn, tagged_items, source_label)
+                    )
+                return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
+            except Exception as exc:
+                if self._lightrag and hasattr(self._lightrag, "adelete_by_doc_id"):
+                    try:
+                        await self._lightrag.adelete_by_doc_id(doc_id)
+                    except Exception:
+                        pass
+                raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
+        try:
+            new_doc_ids = await self._insert_chunks_lightrag_async(paper, chunks, parents_by_id=parents_map)
+        except Exception as exc:
+            raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
         return chunks, new_doc_ids, parents_map
 
     def _index_content_list_for_paper(
@@ -1115,11 +1234,16 @@ class LightRAGEngine:
         indexed: Optional[int] = None
         if getattr(settings, "arxiv_prefer_html", True) and is_arxiv_paper_id(paper.paper_id):
             html_out_dir = settings.parsed_md_dir / paper.paper_id.replace("/", "_")
-            html_blocks = self.html_parser.fetch_and_parse(
-                paper.paper_id,
-                output_dir=html_out_dir,
-                download_images=getattr(settings, "arxiv_html_download_images", True),
-            )
+            html_blocks = None
+            try:
+                html_blocks = self.html_parser.fetch_and_parse(
+                    paper.paper_id,
+                    output_dir=html_out_dir,
+                    download_images=getattr(settings, "arxiv_html_download_images", True),
+                )
+            except Exception as exc:
+                logger.warning("ArXiv HTML fetch/parse failed for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
+                html_blocks = None
             if html_blocks:
                 try:
                     indexed = self._index_content_list_for_paper(
@@ -1128,8 +1252,9 @@ class LightRAGEngine:
                         source_label=self.html_parser.build_html_url(paper.paper_id),
                         replace_existing=True,
                     )
-                except Exception as exc:
-                    logger.warning("ArXiv HTML indexing failed for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
+                except ValueError as exc:
+                    # Only fall back to PDF if HTML yielded no usable chunks; do NOT cascade on LLM/indexing errors
+                    logger.warning("ArXiv HTML yielded no usable chunks for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
                     indexed = None
 
         if indexed is None:
@@ -1140,9 +1265,15 @@ class LightRAGEngine:
         self.citation_graph.save()
         return indexed
 
-    def ingest_local_pdf(self, pdf_path: Path, title: Optional[str] = None) -> Dict[str, object]:
+    def ingest_local_pdf(self, pdf_path: Path, title: Optional[str] = None, force: bool = False) -> Dict[str, object]:
         pdf_path = Path(pdf_path)
         paper_id = sanitize_local_paper_id(pdf_path.stem)
+        if not force and self.citation_graph.graph.has_node(paper_id) and self.citation_graph.graph.nodes[paper_id].get("ingested", False):
+            with self._lock:
+                if any(c.paper_id == paper_id for c in self.chunks_by_id.values()):
+                    existing_title = str(self.citation_graph.graph.nodes[paper_id].get("title") or title or pdf_path.stem)
+                    logger.info("Skipping already-indexed local PDF '%s' (pass force=True to re-index).", paper_id)
+                    return {"paper_id": paper_id, "title": existing_title, "chunks_indexed": 0, "skipped": True}
         pages = None if title else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper_id)
         inferred_title = infer_pdf_title(pdf_path, pages, explicit_title=title)
         paper = PaperMetadata(paper_id=paper_id, title=inferred_title, authors=["Local Upload"], local_pdf_path=str(pdf_path), categories=["local-pdf"])
