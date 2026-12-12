@@ -368,32 +368,8 @@
       <div class="flex-1 overflow-y-auto px-7 pb-2 space-y-7">
         <section>
           <div class="section-title">Truy xuất</div>
-          <input type="hidden" id="cfg-search-mode" value="hybrid" />
           <input type="hidden" id="cfg-lightrag-mode" value="hybrid" />
-          <div id="retrieval-hybrid-group" class="space-y-2">
-            <button type="button" class="opt-card" data-retrieval="hybrid" onclick="setRetrieval('hybrid')">
-              <span class="opt-radio"></span>
-              <span class="min-w-0 text-left">
-                <span class="block text-[13px] font-medium t-strong">Hybrid <span class="chip !py-0 !px-2 !text-[10px] ml-1" style="color: var(--accent)">Khuyên dùng</span></span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Kết hợp Vector ngữ nghĩa + BM25 + Reranker</span>
-              </span>
-            </button>
-            <button type="button" class="opt-card" data-retrieval="dense" onclick="setRetrieval('dense')">
-              <span class="opt-radio"></span>
-              <span class="min-w-0 text-left">
-                <span class="block text-[13px] font-medium t-strong">Dense</span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ tìm kiếm vector ngữ nghĩa</span>
-              </span>
-            </button>
-            <button type="button" class="opt-card" data-retrieval="sparse" onclick="setRetrieval('sparse')">
-              <span class="opt-radio"></span>
-              <span class="min-w-0 text-left">
-                <span class="block text-[13px] font-medium t-strong">Sparse</span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ từ khóa (BM25Okapi)</span>
-              </span>
-            </button>
-          </div>
-          <div id="retrieval-lightrag-group" class="hidden space-y-2">
+          <div id="retrieval-lightrag-group" class="space-y-2">
             <button type="button" class="opt-card" data-lightrag-mode="hybrid" onclick="setLightragMode('hybrid')">
               <span class="opt-radio"></span>
               <span class="min-w-0 text-left">

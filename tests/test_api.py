@@ -3,7 +3,10 @@ from fastapi.testclient import TestClient
 from app.server import app
 
 
-def test_fastapi_endpoints():
+def test_fastapi_endpoints(monkeypatch):
+    import app.server as server
+    from tests.test_lightrag_engine import FakeLightRAG
+    monkeypatch.setattr(server.lightrag_engine, '_lightrag', FakeLightRAG())
     client = TestClient(app)
 
     # 1. Serve HTML UI

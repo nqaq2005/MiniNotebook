@@ -51,8 +51,8 @@ class Settings(BaseSettings):
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
     # v2 Engine & Model Backends (backward-compatible with v1 defaults)
-    # rag_engine: "hybrid" (Qdrant + BM25 + CitationGraph) or "lightrag" (LightRAG + RAG-Anything Multimodal Graph-RAG)
-    rag_engine: str = "hybrid"
+    # Active RAG engine (LightRAG + RAG-Anything Multimodal Graph-RAG)
+    rag_engine: str = "lightrag"
     # embedding_backend / reranker_backend: "fastembed" (ONNX CPU), "qwen" (Qwen3 text), "qwen_vl" (Qwen3-VL multimodal)
     embedding_backend: str = "fastembed"
     reranker_backend: str = "fastembed"
@@ -81,11 +81,8 @@ class Settings(BaseSettings):
     # Storage Paths
     raw_pdf_dir: Path = BASE_DIR / "data" / "raw_pdfs"
     parsed_md_dir: Path = BASE_DIR / "data" / "parsed_md"
-    vector_db_dir: Path = BASE_DIR / "data" / "vector_db"
     models_cache_dir: Path = BASE_DIR / "data" / "models_cache"
     citation_graph_path: Path = BASE_DIR / "data" / "citation_graph" / "graph.json"
-    qdrant_url: str = ""
-    qdrant_collection_name: str = "research_papers"
 
     # Retrieval Parameters
     chunk_max_chars: int = 1800
@@ -115,7 +112,6 @@ class Settings(BaseSettings):
         derived = [
             ("raw_pdf_dir", "raw_pdfs"),
             ("parsed_md_dir", "parsed_md"),
-            ("vector_db_dir", "vector_db"),
             ("models_cache_dir", "models_cache"),
             ("citation_graph_path", "citation_graph/graph.json"),
             ("lightrag_working_dir", "lightrag_storage"),
@@ -134,7 +130,6 @@ class Settings(BaseSettings):
         """Ensure all local data directories exist."""
         self.raw_pdf_dir.mkdir(parents=True, exist_ok=True)
         self.parsed_md_dir.mkdir(parents=True, exist_ok=True)
-        self.vector_db_dir.mkdir(parents=True, exist_ok=True)
         self.models_cache_dir.mkdir(parents=True, exist_ok=True)
         self.citation_graph_path.parent.mkdir(parents=True, exist_ok=True)
         self.lightrag_working_dir.mkdir(parents=True, exist_ok=True)

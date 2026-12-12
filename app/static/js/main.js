@@ -35,7 +35,7 @@ async function loadStats() {
   if (overviewSub) overviewSub.textContent = `${n} ${sourceLabel} • ${data.metrics.indexed_chunks} ${chunkLabel}`;
   if (statChunks) statChunks.textContent = data.metrics.indexed_chunks;
 
-  window.globalState.ragEngine = (data.config && data.config.rag_engine) || 'hybrid';
+  window.globalState.ragEngine = 'lightrag';
 
   // Only hydrate settings inputs on initial page load so ingest/upload/delete do not overwrite user edits (Bug 28)
   if (!window._configInitialized) {

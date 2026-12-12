@@ -1,12 +1,9 @@
 import re
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Sequence
 from pydantic import BaseModel, Field
 
-from src.agent.workflow import LiteratureReviewAgent
-from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HybridVectorStore, tokenize_scientific_text
+from src.indexing.vector_store import tokenize_scientific_text
 from src.models.schemas import SynthesisResponse
-from src.retrieval.hybrid_retriever import HybridGraphRetriever
 
 
 class EvalSample(BaseModel):
@@ -47,18 +44,18 @@ DEFAULT_BENCHMARK_SAMPLES: List[EvalSample] = [
 
 
 def build_dynamic_benchmark(
-    vector_store: HybridVectorStore,
+    store: Any,
     max_samples: int = 5,
 ) -> List[EvalSample]:
     """
     Dynamically generate benchmark samples from whatever papers are currently indexed
     in the vector store, so Evaluation works on ANY research topic (Robotics, CV, Bio, RAG, etc.).
     """
-    if not vector_store.chunks_by_id:
+    if not getattr(store, 'chunks_by_id', None):
         return DEFAULT_BENCHMARK_SAMPLES
 
     papers_seen: Dict[str, List] = {}
-    for chunk in vector_store.chunks_by_id.values():
+    for chunk in store.chunks_by_id.values():
         papers_seen.setdefault(chunk.paper_id, []).append(chunk)
 
     samples: List[EvalSample] = []
@@ -190,15 +187,16 @@ class RAGEvaluator:
 
     def run_benchmark(
         self,
-        agent: LiteratureReviewAgent,
+        agent: Any,
         samples: List[EvalSample],
-        language: str | None = None,
+        language: Optional[str] = None,
+        mode: Optional[str] = None,
     ) -> Dict[str, object]:
         """Run evaluation across a list of benchmark samples and compute aggregate scores."""
         per_sample: List[EvalMetrics] = []
         for sample in samples:
             sample_lang = language or self._infer_sample_language(sample.question)
-            resp = agent.run(sample.question, language=sample_lang)
+            resp = agent.run(sample.question, language=sample_lang, mode=mode) if mode else agent.run(sample.question, language=sample_lang)
             metrics = self.evaluate_response(sample, resp)
             per_sample.append(metrics)
 
@@ -215,28 +213,13 @@ class RAGEvaluator:
 
     def run_ablation_study(
         self,
-        vector_store: HybridVectorStore,
-        citation_graph: CitationGraphStore,
-        samples: List[EvalSample] | None = None,
+        engine: Any,
+        modes: Sequence[str] = ("naive", "local", "global", "hybrid"),
+        samples: Optional[List[EvalSample]] = None,
     ) -> Dict[str, Dict[str, object]]:
-        """
-        Compare 3 retrieval modes side-by-side on the same benchmark:
-        1. 'dense': Dense Vector Search only
-        2. 'sparse': BM25 Lexical Search only
-        3. 'hybrid': Hybrid (Qdrant + BM25 via RRF) + Reranking
-        """
-        from src.retrieval.reranker import CrossEncoderReranker
-
-        active_samples = samples or build_dynamic_benchmark(vector_store)
-        shared_reranker = CrossEncoderReranker()
+        """Compare LightRAG retrieval modes (naive, local, global, hybrid, mix) side-by-side."""
+        active_samples = samples or build_dynamic_benchmark(engine)
         results: Dict[str, Dict[str, object]] = {}
-        for mode in ("dense", "sparse", "hybrid"):
-            retriever = HybridGraphRetriever(
-                vector_store=vector_store,
-                citation_graph=citation_graph,
-                reranker=shared_reranker,
-                search_mode=mode,
-            )
-            agent = LiteratureReviewAgent(retriever=retriever)
-            results[mode] = self.run_benchmark(agent=agent, samples=active_samples)
+        for mode in modes:
+            results[mode] = self.run_benchmark(agent=engine, samples=active_samples, mode=mode)
         return results

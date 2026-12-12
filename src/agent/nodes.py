@@ -4,14 +4,13 @@ import logging
 import re
 import socket
 import time
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlparse
 import httpx
 
 from src.agent.state import ResearchAgentState
 from src.config import settings
 from src.models.schemas import RetrievedPassage
-from src.retrieval.hybrid_retriever import HybridGraphRetriever
 
 logger = logging.getLogger(__name__)
 
@@ -570,7 +569,7 @@ class AgentNodes:
 
     def __init__(
         self,
-        retriever: HybridGraphRetriever,
+        retriever: Optional[Any] = None,
         llm_client: Optional[LLMClient] = None,
         per_query_top_k: int = settings.rerank_top_k,
     ):

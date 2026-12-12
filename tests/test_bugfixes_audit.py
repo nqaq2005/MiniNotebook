@@ -12,10 +12,10 @@ from fastapi.testclient import TestClient
 from src.agent.nodes import AgentNodes, LLMClient
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HashingEmbedder, HybridVectorStore, tokenize_scientific_text
+from src.indexing.vector_store import HashingEmbedder, tokenize_scientific_text
 from src.ingestion.arxiv_fetcher import ArxivFetcher
 from src.ingestion.chunker import SectionAwareChunker
-from src.ingestion.pipeline import IngestionPipeline, sanitize_local_paper_id
+from src.ingestion.pipeline import sanitize_local_paper_id
 from src.models.qwen_backends import QwenEmbedder, QwenReranker, is_multimodal_qwen_model
 from src.models.schemas import PaperMetadata, RetrievedPassage, SectionChunk
 from src.rag_engines.lightrag_engine import LightRAGEngine, _EngineMethodProxy
@@ -134,57 +134,60 @@ def test_bug11_12_15_old_arxiv_delete_and_safe_local_ids_and_upload_json_error(m
     assert res_del.json()["paper_id"] == "hep-th/9901001"
 
     # POST /api/upload returns structured JSON 500 on ingestion error
-    if server.pipeline is not None:
-        monkeypatch.setattr(
-            server.pipeline,
-            "ingest_local_pdf",
-            lambda **kwargs: (_ for _ in ()).throw(RuntimeError("corrupt pdf")),
-        )
-        res_up = client.post(
-            "/api/upload",
-            files={"file": ("broken (1).pdf", b"%PDF-1.4 fake", "application/pdf")},
-        )
-        assert res_up.status_code == 500
-        assert "corrupt pdf" in res_up.json()["detail"]
+    monkeypatch.setattr(
+        server.lightrag_engine,
+        "ingest_local_pdf",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("corrupt pdf")),
+    )
+    res_up = client.post(
+        "/api/upload",
+        files={"file": ("broken (1).pdf", b"%PDF-1.4 fake", "application/pdf")},
+    )
+    assert res_up.status_code == 500
+    assert "corrupt pdf" in res_up.json()["detail"]
 
 
 def test_bug13_14_ingest_preserves_old_chunks_on_failure_and_saves_graph(tmp_path: Path):
-    vs = HybridVectorStore(embedder=HashingEmbedder(32), collection_name="b13", in_memory=True)
+    from tests.test_lightrag_engine import FakeLightRAG
+
     cg_path = tmp_path / "graph.json"
     cg = CitationGraphStore(graph_path=cg_path)
-    pipe = IngestionPipeline(vector_store=vs, citation_graph=cg)
-
-    vs.index_chunks(
-        [
-            SectionChunk(
-                chunk_id="p1_sec0_0",
-                paper_id="p1",
-                paper_title="Old Paper",
-                section_title="Intro",
-                page_numbers=[1],
-                content="Original content that must survive failed re-ingest.",
-            )
-        ]
+    engine = LightRAGEngine(
+        working_dir=tmp_path / "lr",
+        embedder=HashingEmbedder(32),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=cg,
+        llm_client=LLMClient(provider="gemini", api_key=""),
+        lightrag_instance=FakeLightRAG(),
     )
-    pipe.fetcher.enrich_citations_openalex = lambda p: p  # type: ignore[method-assign]
-    pipe.fetcher.download_pdf = lambda p: (_ for _ in ()).throw(RuntimeError("network down"))  # type: ignore[method-assign]
+    try:
+        engine.chunks_by_id["p1_sec0_0"] = SectionChunk(
+            chunk_id="p1_sec0_0",
+            paper_id="p1",
+            paper_title="Old Paper",
+            section_title="Intro",
+            page_numbers=[1],
+            content="Original content that must survive failed re-ingest.",
+        )
+        engine.fetcher.enrich_citations_openalex = lambda p: p  # type: ignore[method-assign]
+        engine.fetcher.download_pdf = lambda p: (_ for _ in ()).throw(RuntimeError("network down"))  # type: ignore[method-assign]
 
-    with pytest.raises(RuntimeError, match="network down"):
-        pipe.ingest_single_paper(PaperMetadata(paper_id="p1", title="Old Paper"), force=True)
+        with pytest.raises(RuntimeError, match="network down"):
+            engine.ingest_single_paper(PaperMetadata(paper_id="p1", title="Old Paper"), force=True)
 
-    # Old chunk survived!
-    assert "p1_sec0_0" in vs.chunks_by_id
+        assert "p1_sec0_0" in engine.chunks_by_id
 
-    # Successful ingest saves citation graph to disk (Bug 14)
-    dummy_pdf = tmp_path / "p2.pdf"
-    dummy_pdf.write_bytes(b"%PDF-1.4 ok")
-    pipe.fetcher.download_pdf = lambda p: dummy_pdf  # type: ignore[method-assign]
-    pipe.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [  # type: ignore[method-assign]
-        {"page": 1, "text": "# 1 Intro\nSaved citation graph test."}
-    ]
-    pipe.ingest_single_paper(PaperMetadata(paper_id="p2", title="New Paper"))
-    assert cg_path.exists()
-    assert "p2" in cg_path.read_text(encoding="utf-8")
+        dummy_pdf = tmp_path / "p2.pdf"
+        dummy_pdf.write_bytes(b"%PDF-1.4 ok")
+        engine.fetcher.download_pdf = lambda p: dummy_pdf  # type: ignore[method-assign]
+        engine.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [  # type: ignore[method-assign]
+            {"page": 1, "text": "# 1 Intro\nSaved citation graph test."}
+        ]
+        engine.ingest_single_paper(PaperMetadata(paper_id="p2", title="New Paper"))
+        assert cg_path.exists()
+        assert "p2" in cg_path.read_text(encoding="utf-8")
+    finally:
+        engine.close()
 
 
 def test_bug16_chunker_overlap_guard_and_pdf_cache_validation(tmp_path: Path):
@@ -327,44 +330,51 @@ def test_bug29_gemini_off_sends_thinking_budget_zero():
     assert captured["payload"]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
 
 
-def test_audit_sync_pull_reloads_graph_and_vector_store_without_attribute_error(tmp_path, monkeypatch):
-    """POST /api/sync/pull must call citation_graph.load() and vector_store._sync_bm25_from_qdrant() safely."""
+def test_audit_sync_pull_reloads_graph_and_lightrag_sidecar(tmp_path, monkeypatch):
+    """POST /api/sync/pull must reload citation_graph and lightrag_engine sidecar cleanly."""
     from fastapi.testclient import TestClient
     import app.server as srv
     from src.indexing.citation_graph import CitationGraphStore
-    from src.indexing.vector_store import HybridVectorStore
     from src.models.schemas import PaperMetadata, SectionChunk
     from src.storage.drive_sync import SyncReport
+    from tests.test_lightrag_engine import FakeLightRAG
 
     cg = CitationGraphStore(graph_path=tmp_path / "graph.json")
     cg.add_paper(PaperMetadata(paper_id="2401.00001", title="Old Paper"))
     cg.save()
 
-    vs = HybridVectorStore(in_memory=True)
-    vs.index_chunks([
-        SectionChunk(chunk_id="c1", paper_id="2401.00001", paper_title="Old Paper", section_title="Intro", page_numbers=[1], content="hello")
-    ])
+    engine = LightRAGEngine(
+        working_dir=tmp_path / "lr",
+        embedder=HashingEmbedder(32),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=cg,
+        llm_client=LLMClient(provider="gemini", api_key=""),
+        lightrag_instance=FakeLightRAG(),
+    )
+    try:
+        engine.chunks_by_id["c1"] = SectionChunk(
+            chunk_id="c1", paper_id="2401.00001", paper_title="Old Paper", section_title="Intro", page_numbers=[1], content="hello"
+        )
+        engine._save_sidecar()
 
-    class _FakeSync:
-        def pull(self, hooks=None):
-            import contextlib
-            cm = (hooks or {}).get("vector_db") or contextlib.nullcontext()
-            with cm:
+        class _FakeSync:
+            def pull(self, hooks=None):
                 (tmp_path / "graph.json").unlink(missing_ok=True)
-                vs.client.delete(collection_name=vs.collection_name, points_selector=[vs._chunk_id_to_uuid("c1")])
-            return SyncReport()
+                engine.sidecar_path.unlink(missing_ok=True)
+                return SyncReport()
 
-    monkeypatch.setattr(srv, "drive_sync", _FakeSync())
-    monkeypatch.setattr(srv, "citation_graph", cg)
-    monkeypatch.setattr(srv, "vector_store", vs)
-    monkeypatch.setattr(srv, "lightrag_engine", None)
+        monkeypatch.setattr(srv, "drive_sync", _FakeSync())
+        monkeypatch.setattr(srv, "citation_graph", cg)
+        monkeypatch.setattr(srv, "lightrag_engine", engine)
 
-    client = TestClient(srv.app)
-    resp = client.post("/api/sync/pull")
-    assert resp.status_code == 200
-    assert resp.json()["ok"] is True
-    assert cg.graph.number_of_nodes() == 0
-    assert vs.chunks_by_id == {}
+        client = TestClient(srv.app)
+        resp = client.post("/api/sync/pull")
+        assert resp.status_code == 200
+        assert resp.json()["ok"] is True
+        assert cg.graph.number_of_nodes() == 0
+        assert engine.chunks_by_id == {}
+    finally:
+        engine.close()
 
 
 def test_audit_lightrag_atomic_reingest_preserves_old_on_failure_and_cleans_stale(tmp_path):
@@ -625,16 +635,27 @@ def test_poc_zero_chunk_pdf_rejected_and_api_auth_token_enforced(tmp_path: Path,
     from src.config import settings
 
     # 1. 0-chunk PDF rejected before adding to graph
-    vs = HybridVectorStore(embedder=HashingEmbedder(32), collection_name="zero_chk", in_memory=True)
-    cg = CitationGraphStore(graph_path=tmp_path / "g.json")
-    pipe = IngestionPipeline(vector_store=vs, citation_graph=cg)
-    pipe.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [{"page": 1, "text": ""}]  # type: ignore[method-assign]
-    blank_pdf = tmp_path / "scanned.pdf"
-    blank_pdf.write_bytes(b"%PDF-1.4 blank")
+    from tests.test_lightrag_engine import FakeLightRAG
 
-    with pytest.raises(ValueError, match="No extractable text chunks"):
-        pipe.ingest_local_pdf(blank_pdf)
-    assert not cg.graph.has_node("scanned")
+    cg = CitationGraphStore(graph_path=tmp_path / "g.json")
+    engine = LightRAGEngine(
+        working_dir=tmp_path / "lr_zero",
+        embedder=HashingEmbedder(32),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=cg,
+        llm_client=LLMClient(provider="gemini", api_key=""),
+        lightrag_instance=FakeLightRAG(),
+    )
+    try:
+        engine.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [{"page": 1, "text": ""}]  # type: ignore[method-assign]
+        blank_pdf = tmp_path / "scanned.pdf"
+        blank_pdf.write_bytes(b"%PDF-1.4 blank")
+
+        with pytest.raises(ValueError, match="No extractable text chunks"):
+            engine.ingest_local_pdf(blank_pdf)
+        assert not cg.graph.has_node("scanned")
+    finally:
+        engine.close()
 
     # 2. Optional API auth token enforcement on /api/*
     monkeypatch.setattr(settings, "api_auth_token", "secret-token-123")

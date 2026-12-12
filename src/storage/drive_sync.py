@@ -107,7 +107,6 @@ class DriveSync:
         targets = [
             SyncTarget("raw_pdfs", Path(settings.raw_pdf_dir)),
             SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
-            SyncTarget("vector_db", Path(settings.vector_db_dir)),
             SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
             SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
         ]
@@ -420,7 +419,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             targets=[
                 SyncTarget("raw_pdfs", Path(settings.raw_pdf_dir)),
                 SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
-                SyncTarget("vector_db", Path(settings.vector_db_dir)),
                 SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
                 SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
             ]

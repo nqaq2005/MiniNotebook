@@ -47,13 +47,12 @@ async function submitQuestion(e) {
   input.value = '';
 
   const baseUrlEl = document.getElementById('cfg-base-url');
-  const lrModeEl = document.getElementById('cfg-lightrag-mode');
-  const isLightrag = window.globalState?.ragEngine === 'lightrag';
+  const lrMode = document.getElementById('cfg-lightrag-mode')?.value || 'hybrid';
   const payload = {
     question,
     language: window.currentLanguage || 'vi',
-    search_mode: document.getElementById('cfg-search-mode').value,
-    lightrag_mode: isLightrag && lrModeEl ? lrModeEl.value : null,
+    search_mode: lrMode,
+    lightrag_mode: lrMode,
     llm_provider: document.getElementById('cfg-provider').value,
     llm_model: document.getElementById('cfg-model').value,
     llm_base_url: (baseUrlEl && !baseUrlEl.disabled) ? baseUrlEl.value.trim() : null,

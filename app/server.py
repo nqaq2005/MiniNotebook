@@ -1,5 +1,4 @@
 from collections import defaultdict
-import contextlib
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import hashlib
@@ -8,7 +7,7 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -21,13 +20,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from src.agent.nodes import LLMClient
-from src.agent.workflow import LiteratureReviewAgent, passage_to_dict
+from src.agent.workflow import passage_to_dict
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HybridVectorStore
-from src.ingestion.pipeline import IngestionPipeline, sanitize_local_paper_id, validate_paper_id
+from src.ingestion.pipeline import sanitize_local_paper_id, validate_paper_id
 from src.rag_engines.lightrag_engine import LightRAGEngine
-from src.retrieval.hybrid_retriever import HybridGraphRetriever
 from src.retrieval.reranker import CrossEncoderReranker
 from src.storage.drive_sync import DriveSync
 
@@ -37,27 +34,14 @@ if drive_sync is not None:
     if not pull_rep.ok:
         print(f"[MiniNotebook] DriveSync pull warnings: {pull_rep.errors}")
 
-_raw_engine = (settings.rag_engine or "hybrid").strip().lower()
-active_engine: str = _raw_engine if _raw_engine in ("hybrid", "lightrag") else "hybrid"
-
+active_engine: str = "lightrag"
 citation_graph = CitationGraphStore()
 shared_reranker = CrossEncoderReranker()
-
-if active_engine == "lightrag":
-    lightrag_engine: Optional[LightRAGEngine] = LightRAGEngine(reranker=shared_reranker, citation_graph=citation_graph)
-    vector_store: Optional[HybridVectorStore] = None
-    pipeline: Optional[IngestionPipeline] = None
-else:
-    vector_store = HybridVectorStore()
-    pipeline = IngestionPipeline(vector_store=vector_store, citation_graph=citation_graph)
-    lightrag_engine = None
+lightrag_engine = LightRAGEngine(reranker=shared_reranker, citation_graph=citation_graph)
 
 if drive_sync is not None:
     drive_sync.register_lock("citation_graph", citation_graph._lock)
-    if vector_store is not None:
-        drive_sync.register_lock("vector_db", vector_store._lock)
-    if lightrag_engine is not None:
-        drive_sync.register_lock("lightrag_storage", lightrag_engine._lock)
+    drive_sync.register_lock("lightrag_storage", lightrag_engine._lock)
 
 
 @asynccontextmanager
@@ -73,13 +57,15 @@ logger = logging.getLogger(__name__)
 _auth_enabled = bool((getattr(settings, "api_auth_token", "") or "").strip())
 app = FastAPI(
     title="MiniNotebook API",
-    description="NotebookLM-Style AI Research Assistant & Markdown Workspace",
-    version="0.3.0",
+    description="NotebookLM-Style AI Research Assistant & Multimodal Graph-RAG Workspace",
+    version="0.4.0",
     lifespan=lifespan,
     docs_url=None if _auth_enabled else "/docs",
     redoc_url=None,
     openapi_url=None if _auth_enabled else "/openapi.json",
 )
+
+
 @app.middleware("http")
 async def _api_auth_middleware(request: Request, call_next):
     expected = (getattr(settings, "api_auth_token", "") or "").strip()
@@ -98,7 +84,6 @@ _cors_origins = [o.strip() for o in (getattr(settings, "cors_allow_origins", "")
 ]
 app.add_middleware(CORSMiddleware, allow_origins=_cors_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
-_retrievers: Dict[str, HybridGraphRetriever] = {}
 _shared_llm_client: Optional[LLMClient] = None
 HTML_PATH = Path(__file__).resolve().parent / "index.html"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -107,46 +92,17 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
-def _use_lightrag() -> bool:
-    return active_engine == "lightrag" and lightrag_engine is not None
-
-
-def _active_store():
-    return lightrag_engine if _use_lightrag() else vector_store
-
-
-def _active_ingestor():
-    ing = lightrag_engine if _use_lightrag() else pipeline
-    if ing is None:
-        raise HTTPException(status_code=500, detail="No ingestion engine is initialized.")
-    return ing
-
-
-def get_retriever(search_mode: str) -> HybridGraphRetriever:
-    if vector_store is None:
-        raise RuntimeError("HybridVectorStore is not initialized in lightrag mode.")
-    mode = search_mode if search_mode in ("hybrid", "dense", "sparse") else "hybrid"
-    if mode not in _retrievers:
-        _retrievers[mode] = HybridGraphRetriever(vector_store=vector_store, citation_graph=citation_graph, reranker=shared_reranker, search_mode=mode)
-    return _retrievers[mode]
-
-
 def _get_chunks_snapshot():
-    store = _active_store()
-    if store is None:
-        return []
-    with store._lock:
-        return list(store.chunks_by_id.values())
+    with lightrag_engine._lock:
+        return list(lightrag_engine.chunks_by_id.values())
 
 
 def _get_embedder_name() -> str:
-    store = _active_store()
-    return type(store.embedder).__name__ if store is not None else "None"
+    return type(lightrag_engine.embedder).__name__
 
 
 def _get_active_embedding_model() -> str:
-    store = _active_store()
-    return getattr(store.embedder, "model_name", settings.embedding_model) if store is not None else settings.embedding_model
+    return getattr(lightrag_engine.embedder, "model_name", settings.embedding_model)
 
 
 def _trigger_drive_sync() -> None:
@@ -246,10 +202,6 @@ def _build_llm_client(req: AskRequest) -> LLMClient:
     )
 
 
-def _build_agent(req: AskRequest) -> LiteratureReviewAgent:
-    return LiteratureReviewAgent(retriever=get_retriever(req.search_mode), llm_client=_build_llm_client(req))
-
-
 def _prepare_ask(req: AskRequest):
     question = req.question.strip()
     if not question:
@@ -314,7 +266,7 @@ def ingest_papers(req: IngestRequest):
     if not query:
         raise HTTPException(status_code=400, detail="Truy vấn tìm kiếm không được để trống.")
     try:
-        stats = _active_ingestor().ingest_topic(query=query, max_papers=max(1, min(req.max_papers, 10)))
+        stats = lightrag_engine.ingest_topic(query=query, max_papers=max(1, min(req.max_papers, 10)))
         _trigger_drive_sync()
         return stats
     except HTTPException:
@@ -343,9 +295,8 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
     save_path.write_bytes(content)
     clean_title = title.strip() if title and title.strip() else None
     try:
-        info = _active_ingestor().ingest_local_pdf(pdf_path=save_path, title=clean_title)
+        info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
     except Exception as exc:
-        # Roll back disk file if ingest fails so an existing valid PDF is never overwritten
         try:
             if backup_bytes is not None:
                 save_path.write_bytes(backup_bytes)
@@ -366,13 +317,8 @@ def _paper_exists(paper_id: str) -> bool:
     with citation_graph._lock:
         if citation_graph.graph.has_node(paper_id) and citation_graph.graph.nodes[paper_id].get("ingested", False):
             return True
-    store = _active_store()
-    if store is None:
-        return False
-    if hasattr(store, "has_paper"):
-        return bool(store.has_paper(paper_id))
-    with store._lock:
-        return any(c.paper_id == paper_id for c in store.chunks_by_id.values())
+    with lightrag_engine._lock:
+        return any(c.paper_id == paper_id for c in lightrag_engine.chunks_by_id.values())
 
 
 @app.delete("/api/papers/{paper_id:path}")
@@ -383,7 +329,7 @@ def delete_paper(paper_id: str):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not _paper_exists(paper_id):
         raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-    removed_chunks = _active_ingestor().delete_paper(paper_id)
+    removed_chunks = lightrag_engine.delete_paper(paper_id)
     _trigger_drive_sync()
     return {"paper_id": paper_id, "removed_chunks": removed_chunks}
 
@@ -401,21 +347,7 @@ def sync_pull():
     if drive_sync is None:
         raise HTTPException(status_code=400, detail="DriveSync is not enabled (set DRIVE_SYNC_DIR).")
     reload_errors: List[str] = []
-
-    @contextlib.contextmanager
-    def _vector_store_paused():
-        vector_store.close()
-        try:
-            yield
-        finally:
-            try:
-                vector_store.reopen()
-            except Exception as exc:
-                logger.exception("Failed to reopen vector_store after sync_pull")
-                reload_errors.append(f"reopen vector_store: {exc}")
-
-    hooks = {"vector_db": _vector_store_paused()} if vector_store is not None else None
-    rep = drive_sync.pull(hooks=hooks)
+    rep = drive_sync.pull()
     if rep.ok:
         for name, target, method in (
             ("citation_graph", citation_graph, "load"),
@@ -436,10 +368,8 @@ def sync_pull():
 @app.post("/api/ask")
 def ask_question(req: AskRequest):
     question, lang, llm_client = _prepare_ask(req)
-    if _use_lightrag():
-        resp = lightrag_engine.run(question, language=lang, paper_id_filter=req.paper_id_filter, mode=req.lightrag_mode or req.search_mode, llm_client=llm_client)
-    else:
-        resp = LiteratureReviewAgent(retriever=get_retriever(req.search_mode), llm_client=llm_client).run(question, language=lang, paper_id_filter=req.paper_id_filter)
+    mode = req.lightrag_mode or req.search_mode
+    resp = lightrag_engine.run(question, language=lang, paper_id_filter=req.paper_id_filter, mode=mode, llm_client=llm_client)
     return {
         "question": resp.question,
         "sub_queries": resp.sub_queries,
@@ -453,10 +383,8 @@ def ask_question(req: AskRequest):
 @app.post("/api/ask/stream")
 def ask_question_stream(req: AskRequest):
     question, lang, llm_client = _prepare_ask(req)
-    if _use_lightrag():
-        stream_iter = lightrag_engine.run_stream(question, language=lang, paper_id_filter=req.paper_id_filter, mode=req.lightrag_mode or req.search_mode, llm_client=llm_client)
-    else:
-        stream_iter = LiteratureReviewAgent(retriever=get_retriever(req.search_mode), llm_client=llm_client).run_stream(question, language=lang, paper_id_filter=req.paper_id_filter)
+    mode = req.lightrag_mode or req.search_mode
+    stream_iter = lightrag_engine.run_stream(question, language=lang, paper_id_filter=req.paper_id_filter, mode=mode, llm_client=llm_client)
 
     def event_lines():
         try:

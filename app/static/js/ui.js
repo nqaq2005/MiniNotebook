@@ -123,24 +123,18 @@ function onProviderChange(preserveModel = false) {
 }
 
 function _setCfg(id, v) { const el = _el(id); if (el) el.value = v; renderSettingsControls(); }
-const setRetrieval = v => _setCfg('cfg-search-mode', v);
 const setLightragMode = v => _setCfg('cfg-lightrag-mode', v);
 const setReasoning = v => _setCfg('cfg-reasoning', v);
 
 function renderSettingsControls() {
   if (typeof syncCustomSelects === 'function') syncCustomSelects();
-  const isLightrag = window.globalState?.ragEngine === 'lightrag';
-  _el('retrieval-hybrid-group')?.classList.toggle('hidden', isLightrag);
-  _el('retrieval-lightrag-group')?.classList.toggle('hidden', !isLightrag);
-
   const cur = {
-    retrieval: _el('cfg-search-mode')?.value || 'hybrid',
     lightragMode: _el('cfg-lightrag-mode')?.value || 'hybrid',
     reason: _el('cfg-reasoning')?.value || 'off',
     langopt: _el('cfg-language')?.value || window.currentLanguage || 'vi',
     themeopt: isDark() ? 'dark' : 'light'
   };
-  [['[data-retrieval]', 'retrieval'], ['[data-lightrag-mode]', 'lightragMode'], ['[data-reason]', 'reason'],
+  [['[data-lightrag-mode]', 'lightragMode'], ['[data-reason]', 'reason'],
    ['[data-langopt]', 'langopt'], ['[data-themeopt]', 'themeopt']].forEach(([sel, key]) => {
     document.querySelectorAll(sel).forEach(el => el.classList.toggle('active', el.dataset[key] === cur[key]));
   });

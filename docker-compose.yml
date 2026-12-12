@@ -1,22 +1,4 @@
 services:
-  qdrant:
-    image: qdrant/qdrant:v1.12.6
-    container_name: mininotebook_qdrant
-    ports:
-      - "127.0.0.1:6333:6333"
-      - "127.0.0.1:6334:6334"
-    volumes:
-      - ./data/qdrant_server_storage:/qdrant/storage
-    healthcheck:
-      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/6333' || exit 1"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-      start_period: 3s
-    restart: unless-stopped
-    networks:
-      - mininotebook_net
-
   app:
     build:
       context: .
@@ -24,12 +6,7 @@ services:
     container_name: mininotebook_app
     ports:
       - "${BIND_HOST:-127.0.0.1}:8000:8000"
-    depends_on:
-      qdrant:
-        condition: service_healthy
     environment:
-      - QDRANT_URL=http://qdrant:6333
-      - QDRANT_COLLECTION_NAME=research_papers
       - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
       - LLM_MODEL=${LLM_MODEL:-gemini-2.5-flash}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
@@ -38,7 +15,7 @@ services:
       - LLM_BASE_URL=${LLM_BASE_URL:-}
       - LLM_REASONING_EFFORT=${LLM_REASONING_EFFORT:-off}
       - LLM_LANGUAGE=${LLM_LANGUAGE:-vi}
-      - RAG_ENGINE=${RAG_ENGINE:-hybrid}
+      - RAG_ENGINE=lightrag
       - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-fastembed}
       - RERANKER_BACKEND=${RERANKER_BACKEND:-fastembed}
       - EMBEDDING_MODEL=${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
@@ -55,12 +32,5 @@ services:
       - ./data/parsed_md:/app/data/parsed_md
       - ./data/models_cache:/app/data/models_cache
       - ./data/citation_graph:/app/data/citation_graph
-      - ./data/vector_db:/app/data/vector_db
       - ./data/lightrag_storage:/app/data/lightrag_storage
     restart: unless-stopped
-    networks:
-      - mininotebook_net
-
-networks:
-  mininotebook_net:
-    driver: bridge

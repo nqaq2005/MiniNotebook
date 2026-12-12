@@ -43,8 +43,7 @@ def test_server_reports_active_embedding_model(monkeypatch):
     import app.server as server
 
     fake_embedder = SimpleNamespace(model_name="Qwen/Qwen3-Embedding-0.6B")
-    monkeypatch.setattr(server, "active_engine", "hybrid")
-    monkeypatch.setattr(server.vector_store, "embedder", fake_embedder)
+    monkeypatch.setattr(server.lightrag_engine, "embedder", fake_embedder)
 
     assert server._get_active_embedding_model() == "Qwen/Qwen3-Embedding-0.6B"
 

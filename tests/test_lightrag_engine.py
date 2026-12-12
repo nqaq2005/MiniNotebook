@@ -4,12 +4,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 import httpx
 import pytest
-from qdrant_client import QdrantClient
 
 from src.agent.nodes import LLMClient
 from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HashingEmbedder, HybridVectorStore
-from src.ingestion.pipeline import IngestionPipeline
+from src.indexing.vector_store import HashingEmbedder
 from src.models.schemas import PaperMetadata, SectionChunk
 from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.reranker import CrossEncoderReranker
@@ -208,55 +206,3 @@ def test_vision_model_func_sends_png_data_url_and_strips_think(tmp_path: Path):
         assert img_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
     finally:
         engine.close()
-
-
-def test_pipeline_delete_paper_no_settings_nameerror(tmp_path: Path):
-    pipeline = IngestionPipeline(
-        vector_store=HybridVectorStore(
-            embedder=HashingEmbedder(64),
-            collection_name="t",
-            in_memory=True,
-        ),
-        citation_graph=CitationGraphStore(graph_path=tmp_path / "g.json"),
-    )
-    assert pipeline.delete_paper("nonexistent_paper_xyz") == 0
-
-
-def test_qdrant_dimension_mismatch_auto_migration():
-    shared_client = QdrantClient(":memory:")
-    store1 = HybridVectorStore(
-        embedder=HashingEmbedder(dimension=64),
-        collection_name="mig",
-        in_memory=True,
-        client=shared_client,
-    )
-    store1.index_chunks(
-        [
-            SectionChunk(
-                chunk_id="p1_sec1_0",
-                paper_id="p1",
-                paper_title="Paper One",
-                section_title="1 Intro",
-                page_numbers=[1],
-                content="Graph retrieval augments language models with structured entities.",
-            ),
-            SectionChunk(
-                chunk_id="p2_sec1_0",
-                paper_id="p2",
-                paper_title="Paper Two",
-                section_title="2 Method",
-                page_numbers=[2],
-                content="Multimodal embeddings align charts and text in vector space.",
-            ),
-        ]
-    )
-
-    store2 = HybridVectorStore(
-        embedder=HashingEmbedder(dimension=128),
-        collection_name="mig",
-        in_memory=True,
-        client=shared_client,
-    )
-    assert store2.collection_name == "mig_d128"
-    assert len(store2.chunks_by_id) == 2
-    assert len(store2.hybrid_search("structured entities")) > 0
