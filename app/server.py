@@ -41,7 +41,7 @@ lightrag_engine = LightRAGEngine(reranker=shared_reranker, citation_graph=citati
 
 if drive_sync is not None:
     drive_sync.register_lock("citation_graph", citation_graph._lock)
-    drive_sync.register_lock("lightrag_storage", lightrag_engine._lock)
+    drive_sync.register_lock("lightrag_storage", lightrag_engine._storage_io_lock)
 
 
 @asynccontextmanager
@@ -351,7 +351,7 @@ def sync_pull():
     if rep.ok:
         for name, target, method in (
             ("citation_graph", citation_graph, "load"),
-            ("lightrag_engine", lightrag_engine, "_load_sidecar"),
+            ("lightrag_engine", lightrag_engine, "reload_storage"),
         ):
             fn = getattr(target, method, None) if target is not None else None
             if callable(fn):

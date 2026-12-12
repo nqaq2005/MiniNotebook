@@ -206,3 +206,201 @@ def test_vision_model_func_sends_png_data_url_and_strips_think(tmp_path: Path):
         assert img_parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
     finally:
         engine.close()
+
+
+def test_requirements_and_pyproject_include_lightrag_stack():
+    root = Path(__file__).resolve().parent.parent
+    req = (root / "requirements.txt").read_text(encoding="utf-8")
+    pyp = (root / "pyproject.toml").read_text(encoding="utf-8")
+    for pkg in ("lightrag-hku", "raganything", "numpy"):
+        assert pkg in req, f"{pkg} missing from requirements.txt"
+        assert pkg in pyp, f"{pkg} missing from pyproject.toml"
+    assert "qdrant-client" not in pyp
+    assert "rank-bm25" not in pyp
+
+
+def test_captionless_image_preserved_for_vlm_and_stores_image_path(tmp_path: Path):
+    paper = PaperMetadata(paper_id="2601.99999", title="Multimodal Test", authors=["A"])
+    img1 = tmp_path / "fig1.png"
+    img2 = tmp_path / "fig2.png"
+    img1.write_bytes(b"\x89PNG")
+    img2.write_bytes(b"\x89PNG")
+    content_list = [
+        {"type": "image", "img_path": str(img1), "image_caption": ["Fig 1: Architecture"], "page_idx": 0},
+        {"type": "image", "img_path": str(img2), "image_caption": [], "page_idx": 1},
+    ]
+    chunks, tagged = LightRAGEngine._content_list_to_chunks_and_tagged_items(paper, content_list)
+    img_chunks = [c for c in chunks if "(Figure)" in c.section_title]
+    img_tagged = [it for it in tagged if it.get("type") == "image"]
+    assert len(img_chunks) == 2
+    assert len(img_tagged) == 2
+    assert img_chunks[0].image_path == str(img1)
+    assert img_chunks[1].image_path == str(img2)
+    assert "fig2.png" in img_chunks[1].content
+
+
+def test_async_embed_uses_embed_query_during_aquery_and_embed_documents_during_insert(tmp_path: Path):
+    calls: Dict[str, int] = {"query": 0, "docs": 0}
+
+    class SpyEmbedder:
+        dimension = 4
+        model_name = "spy-qwen"
+
+        def embed_query(self, text: str):
+            calls["query"] += 1
+            return [1.0, 0.0, 0.0, 0.0]
+
+        def embed_documents(self, texts):
+            calls["docs"] += 1
+            return [[0.0, 1.0, 0.0, 0.0] for _ in texts]
+
+    engine_holder: Dict[str, LightRAGEngine] = {}
+
+    class QueryCallingLightRAG(FakeLightRAG):
+        async def aquery(self, query: str, param: Any = None) -> str:
+            await engine_holder["engine"]._async_embed([query])
+            return "ctx"
+
+    engine = LightRAGEngine(
+        working_dir=tmp_path,
+        embedder=SpyEmbedder(),  # type: ignore[arg-type]
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=CitationGraphStore(graph_path=tmp_path / "graph.json"),
+        lightrag_instance=QueryCallingLightRAG(),
+    )
+    engine_holder["engine"] = engine
+    try:
+        asyncio.run(engine._async_embed(["doc chunk"]))
+        assert calls["docs"] == 1 and calls["query"] == 0
+
+        asyncio.run(engine._query_raw_contexts_async(["what is X?"], active_mode="hybrid"))
+        assert calls["query"] == 1 and calls["docs"] == 1
+
+        # ContextVar must be reset after query completes
+        asyncio.run(engine._async_embed(["another doc"]))
+        assert calls["docs"] == 2 and calls["query"] == 1
+    finally:
+        engine.close()
+
+
+def test_reranker_passes_image_paths_to_qwen_reranker(tmp_path: Path):
+    from src.models.schemas import RetrievedPassage, SectionChunk
+
+    fig_file = tmp_path / "diagram.png"
+    fig_file.write_bytes(b"\x89PNG")
+    captured: Dict[str, Any] = {}
+
+    class SpyQwenReranker:
+        model_name = "Qwen/Qwen3-VL-Reranker-2B"
+
+        def score_pairs(self, query, documents, image_paths=None):
+            captured["image_paths"] = image_paths
+            return [0.9 for _ in documents]
+
+    reranker = CrossEncoderReranker(use_cross_encoder=False)
+    reranker._qwen_reranker = SpyQwenReranker()
+    passages = [
+        RetrievedPassage(
+            chunk=SectionChunk(
+                chunk_id="c1",
+                paper_id="p1",
+                paper_title="Paper 1",
+                section_title="Method (Figure)",
+                page_numbers=[2],
+                content="Figure on page 2 (diagram.png)",
+                image_path=str(fig_file),
+            )
+        ),
+        RetrievedPassage(
+            chunk=SectionChunk(
+                chunk_id="c2",
+                paper_id="p1",
+                paper_title="Paper 1",
+                section_title="Intro",
+                page_numbers=[1],
+                content="Text only",
+            )
+        ),
+    ]
+    out = reranker.rerank("explain diagram", passages, top_k=2)
+    assert len(out) == 2
+    assert captured["image_paths"] == [str(fig_file), None]
+
+
+def test_reload_storage_finalizes_and_resets_lightrag_and_rag_anything(tmp_path: Path):
+    finalized = {"called": False}
+
+    class FinalizableLightRAG(FakeLightRAG):
+        async def finalize_storages(self):
+            finalized["called"] = True
+
+    engine = LightRAGEngine(
+        working_dir=tmp_path,
+        embedder=HashingEmbedder(dimension=64),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=CitationGraphStore(graph_path=tmp_path / "graph.json"),
+        lightrag_instance=FinalizableLightRAG(),
+    )
+    engine._rag_anything = object()
+    try:
+        # Simulate external DriveSync pull writing a new sidecar
+        sidecar_payload = {
+            "chunks_by_id": {
+                "p_pulled_0": {
+                    "chunk_id": "p_pulled_0",
+                    "paper_id": "p_pulled",
+                    "paper_title": "Pulled Paper",
+                    "section_title": "Abstract",
+                    "page_numbers": [1],
+                    "content": "Fresh content from Drive",
+                    "token_estimate": 5,
+                }
+            },
+            "doc_ids_by_paper": {"p_pulled": ["p_pulled_0"]},
+        }
+        engine.sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+        engine.sidecar_path.write_text(json.dumps(sidecar_payload), encoding="utf-8")
+
+        engine.reload_storage()
+        assert finalized["called"] is True
+        assert engine._lightrag is None
+        assert engine._rag_anything is None
+        assert "p_pulled_0" in engine.chunks_by_id
+    finally:
+        engine.close()
+
+
+def test_storage_io_lock_held_during_lightrag_insert(tmp_path: Path):
+    import threading
+
+    lock_busy_during_insert = {"blocked": False}
+
+    class LockCheckLightRAG(FakeLightRAG):
+        async def ainsert(self, texts, ids=None):
+            # Try acquiring _storage_io_lock from another thread (simulating DriveSync.push)
+            def _probe():
+                acquired = engine._storage_io_lock.acquire(blocking=False)
+                if acquired:
+                    engine._storage_io_lock.release()
+                lock_busy_during_insert["blocked"] = not acquired
+
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join(timeout=2.0)
+
+    engine = LightRAGEngine(
+        working_dir=tmp_path,
+        embedder=HashingEmbedder(dimension=64),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=CitationGraphStore(graph_path=tmp_path / "graph.json"),
+        lightrag_instance=LockCheckLightRAG(),
+    )
+    try:
+        pdf_path = tmp_path / "sample.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4")
+        paper = PaperMetadata(paper_id="2601.77777", title="Lock Test", authors=["A"])
+        pages = [{"page": 1, "text": "# Intro\nLocking test paragraph for LightRAG."}]
+        engine._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, preparsed_pages=pages)
+        assert lock_busy_during_insert["blocked"] is True
+    finally:
+        engine.close()

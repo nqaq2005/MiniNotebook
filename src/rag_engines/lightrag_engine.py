@@ -42,6 +42,9 @@ _CHUNK_SECTION_SPLIT_RE = re.compile(r"-{3,}\s*(?:Document Chunks|Sources|Text C
 _ACTIVE_LLM_CLIENT: contextvars.ContextVar[Optional[LLMClient]] = contextvars.ContextVar(
     "_mininotebook_active_llm", default=None
 )
+_EMBED_IS_QUERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_mininotebook_embed_is_query", default=False
+)
 _ENGINE_REGISTRY: Dict[str, "weakref.ref[LightRAGEngine]"] = {}
 
 
@@ -218,6 +221,7 @@ class LightRAGEngine:
         self._lightrag: Optional[Any] = lightrag_instance or (getattr(rag_anything_instance, "lightrag", None) if rag_anything_instance else None)
         self._rag_anything: Optional[Any] = rag_anything_instance
         self._lock = threading.RLock()
+        self._storage_io_lock = threading.RLock()
         self._async_init_lock: Optional[asyncio.Lock] = None
         self._loop_runner = _AsyncLoopRunner()
         self._engine_id = uuid.uuid4().hex
@@ -246,6 +250,18 @@ class LightRAGEngine:
                 logger.debug("LightRAG finalize_storages() skipped during close: %s", exc)
         _ENGINE_REGISTRY.pop(self._engine_id, None)
         self._loop_runner.close()
+
+    def reload_storage(self) -> None:
+        """Reset in-memory LightRAG/RAG-Anything instances and reload sidecar after external disk updates (e.g., DriveSync pull)."""
+        with self._storage_io_lock:
+            if self._lightrag is not None and hasattr(self._lightrag, "finalize_storages"):
+                try:
+                    self._loop_runner.run(self._lightrag.finalize_storages())
+                except Exception as exc:
+                    logger.debug("LightRAG finalize_storages() skipped during reload_storage: %s", exc)
+            self._lightrag = None
+            self._rag_anything = None
+            self._load_sidecar()
 
     def _load_sidecar(self) -> None:
         with self._lock:
@@ -294,7 +310,11 @@ class LightRAGEngine:
         dim = self.embedder.dimension
         if not text_list:
             return np.zeros((0, dim), dtype=np.float32)
-        arr = np.asarray(await asyncio.to_thread(self.embedder.embed_documents, text_list), dtype=np.float32)
+        if _EMBED_IS_QUERY.get() and hasattr(self.embedder, "embed_query"):
+            vecs = await asyncio.to_thread(lambda: [self.embedder.embed_query(t) for t in text_list])
+            arr = np.asarray(vecs, dtype=np.float32)
+        else:
+            arr = np.asarray(await asyncio.to_thread(self.embedder.embed_documents, text_list), dtype=np.float32)
         return arr.reshape(len(text_list), dim) if arr.ndim == 1 else arr
 
     def _build_embedding_func(self) -> Any:
@@ -601,10 +621,13 @@ class LightRAGEngine:
         char_limit = max(200, max_chars or settings.chunk_max_chars)
         counter, pending_parts, pending_pages = 0, [], []
 
-        def _make_chunk(cid: str, section: str, pages: List[int], body: str) -> SectionChunk:
+        def _make_chunk(
+            cid: str, section: str, pages: List[int], body: str, image_path: Optional[str] = None
+        ) -> SectionChunk:
             return SectionChunk(
                 chunk_id=cid, paper_id=paper.paper_id, paper_title=paper.title,
-                section_title=section, page_numbers=pages, content=body, token_estimate=max(1, len(body) // 4),
+                section_title=section, page_numbers=pages, content=body,
+                token_estimate=max(1, len(body) // 4), image_path=image_path,
             )
 
         def _flush_pending() -> None:
@@ -682,8 +705,10 @@ class LightRAGEngine:
 
             _flush_pending()
             sec_label, body_parts = current_section, []
+            img_path_val: Optional[str] = None
             if btype == "image":
                 sec_label = f"{current_section} (Figure)"
+                img_path_val = str(item.get("img_path") or item.get("image_path") or "").strip() or None
                 caps = item.get("image_caption") or item.get("img_caption") or []
                 foots = item.get("image_footnote") or item.get("img_footnote") or []
                 cap_s = (" ".join(caps) if isinstance(caps, list) else str(caps or "")).strip()
@@ -694,6 +719,8 @@ class LightRAGEngine:
                     body_parts.append(f"Figure Note: {foot_s}")
                 if text_val:
                     body_parts.append(text_val)
+                if not body_parts and img_path_val:
+                    body_parts.append(f"Figure on page {page_num} ({Path(img_path_val).name})")
             elif btype == "table":
                 sec_label = f"{current_section} (Table)"
                 caps, foots = item.get("table_caption") or [], item.get("table_footnote") or []
@@ -715,7 +742,7 @@ class LightRAGEngine:
             body = "\n".join(p for p in body_parts if p).strip()
             if not body:
                 continue
-            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, [page_num], body)
+            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, [page_num], body, image_path=img_path_val)
             counter += 1
             chunks.append(chunk)
             header = f"[SOURCE_TAG: {RetrievedPassage(chunk=chunk).citation_tag} | Title: {paper.title} | chunk_id: {chunk.chunk_id}]"
@@ -826,7 +853,7 @@ class LightRAGEngine:
         return len(chunks)
 
     def _remove_paper_from_registry_and_lightrag(self, paper_id: str) -> int:
-        with self._lock:
+        with self._storage_io_lock, self._lock:
             target_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
             stored_doc_ids = list(self.doc_ids_by_paper.get(paper_id, []))
             all_doc_ids = list(dict.fromkeys(stored_doc_ids + target_cids))
@@ -880,24 +907,25 @@ class LightRAGEngine:
             old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper.paper_id] if replace_existing else []
             old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
 
-        mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
-        if mm_res is not None:
-            new_chunks, new_doc_ids = mm_res
-        else:
-            pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
-            new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
+        with self._storage_io_lock:
+            mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
+            if mm_res is not None:
+                new_chunks, new_doc_ids = mm_res
+            else:
+                pages = preparsed_pages if preparsed_pages is not None else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
+                new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
+                if not new_chunks:
+                    raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
+                new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks))
+
             if not new_chunks:
                 raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
-            new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks))
 
-        if not new_chunks:
-            raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
-
-        with self._lock:
-            if replace_existing and (old_cids or old_doc_ids):
-                keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
-                self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
-            return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids)
+            with self._lock:
+                if replace_existing and (old_cids or old_doc_ids):
+                    keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
+                    self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
+                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids)
 
     def ingest_topic(self, query: str, max_papers: int = 3) -> Dict[str, object]:
         papers = self.fetcher.search_papers(query=query, max_results=max_papers)
@@ -980,6 +1008,7 @@ class LightRAGEngine:
         param = self._build_query_param(active_mode, top_k=settings.initial_top_k)
         raw_contexts: List[str] = []
         for sq in sub_queries:
+            q_tok = _EMBED_IS_QUERY.set(True)
             try:
                 if hasattr(self._lightrag, "aquery"):
                     res = await self._lightrag.aquery(sq, param=param)
@@ -993,6 +1022,8 @@ class LightRAGEngine:
                     raw_contexts.append(str(res["context"]).strip())
             except Exception as exc:
                 logger.warning("LightRAG query failed for sub-query '%s': %s", sq, exc)
+            finally:
+                _EMBED_IS_QUERY.reset(q_tok)
         return raw_contexts
 
     @staticmethod

@@ -1,5 +1,6 @@
 import logging
 import math
+from pathlib import Path
 from typing import List, Optional
 
 from src.config import settings
@@ -105,11 +106,23 @@ class CrossEncoderReranker:
 
         if self._qwen_reranker is not None or self._cross_encoder is not None:
             docs = [f"{p.chunk.paper_title} | {p.chunk.section_title}\n{p.chunk.content}" for p in passages]
-            probs = (
-                [float(s) for s in self._qwen_reranker.score_pairs(query=query, documents=docs)]
-                if self._qwen_reranker is not None
-                else [self._sigmoid(float(s)) for s in self._cross_encoder.rerank(query=query, documents=docs)]
-            )
+            if self._qwen_reranker is not None:
+                img_paths = [
+                    p.chunk.image_path if (p.chunk.image_path and Path(p.chunk.image_path).is_file()) else None
+                    for p in passages
+                ]
+                if any(img_paths):
+                    try:
+                        raw_scores = self._qwen_reranker.score_pairs(
+                            query=query, documents=docs, image_paths=img_paths
+                        )
+                    except TypeError:
+                        raw_scores = self._qwen_reranker.score_pairs(query=query, documents=docs)
+                else:
+                    raw_scores = self._qwen_reranker.score_pairs(query=query, documents=docs)
+                probs = [float(s) for s in raw_scores]
+            else:
+                probs = [self._sigmoid(float(s)) for s in self._cross_encoder.rerank(query=query, documents=docs)]
             max_sparse = max((p.sparse_score for p in passages), default=0.0) or 1.0
             for passage, ce_prob in zip(passages, probs):
                 norm_sparse = passage.sparse_score / max_sparse if passage.sparse_score > 0 else 0.0

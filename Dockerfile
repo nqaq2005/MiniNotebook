@@ -30,11 +30,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Pre-create data directories with correct permissions
 RUN mkdir -p /app/data/raw_pdfs \
              /app/data/parsed_md \
-             /app/data/vector_db \
              /app/data/models_cache \
              /app/data/citation_graph \
-             /app/data/lightrag_storage \
-             /app/data/qdrant_server_storage && \
+             /app/data/lightrag_storage && \
     chown -R appuser:appgroup /app
 
 # Copy application codebase

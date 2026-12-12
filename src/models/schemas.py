@@ -31,6 +31,7 @@ class SectionChunk(BaseModel):
     page_numbers: List[int] = Field(default_factory=list, description="Pages covered by this chunk")
     content: str = Field(..., description="Markdown text content of the chunk")
     token_estimate: int = Field(0, description="Approximate token count")
+    image_path: Optional[str] = Field(None, description="Optional path to extracted figure image for multimodal reranking")
 
 
 class RetrievedPassage(BaseModel):

@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="776" viewBox="0 0 1280 776">
+<defs><style>text { font-family: "Inter", "DejaVu Sans", "Helvetica Neue", Arial, sans-serif; }</style></defs>
+<rect width="1280" height="776" fill="#FFFFFF"/>
+<text x="36" y="40" font-size="22" font-weight="700" fill="#0F172A">MiniNotebook — Multimodal Graph-RAG Architecture</text>
+<text x="36" y="62" font-size="12.5" fill="#475569">LightRAG + RAG-Anything (5 Retrieval Modes) · Qwen3-VL Multimodal Reranking · Locked DriveSync</text>
+<rect x="1116" y="24" width="128" height="28" rx="14" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+<text x="1180" y="42.5" font-size="11.5" font-weight="600" fill="#1D4ED8" text-anchor="middle">v8 · LightRAG-Only</text>
+<rect x="36" y="82" width="1208" height="116" rx="10" fill="#F8FAFC" stroke="#2563EB" stroke-width="1.3" stroke-dasharray="6,4"/>
+<text x="52" y="105" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#1D4ED8">A. INTERFACE &amp; API LAYER</text>
+<rect x="36" y="244" width="576" height="270" rx="10" fill="#F7FDFB" stroke="#047857" stroke-width="1.3" stroke-dasharray="6,4"/>
+<text x="52" y="267" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#065F46">B. MULTIMODAL INGESTION PIPELINE (OFFLINE)</text>
+<rect x="668" y="244" width="576" height="270" rx="10" fill="#FAF8FF" stroke="#6D28D9" stroke-width="1.3" stroke-dasharray="6,4"/>
+<text x="684" y="267" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#5B21B6">C. GRAPH-RAG RETRIEVAL &amp; AGENTIC SYNTHESIS (ONLINE)</text>
+<rect x="36" y="582" width="1208" height="146" rx="10" fill="#F8FAFC" stroke="#475569" stroke-width="1.3" stroke-dasharray="6,4"/>
+<text x="52" y="605" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#334155">D. SHARED BACKENDS &amp; STORAGE</text>
+<rect x="60" y="118" width="500" height="64" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+<rect x="70" y="132.0" width="36" height="36" rx="7" fill="#EFF6FF"/>
+<g transform="translate(76,138.0)"><rect x="2" y="3" width="20" height="14" rx="2" stroke="#2563EB" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="2" y1="7.5" x2="22" y2="7.5" stroke="#2563EB" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="8" y1="21" x2="16" y2="21" stroke="#2563EB" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="12" y1="17" x2="12" y2="21" stroke="#2563EB" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="118" y="146" font-size="13.5" font-weight="700" fill="#0F172A">Client Entrypoints</text>
+<text x="118" y="166" font-size="11.2" fill="#475569">Web UI (Markdown + Chat) · CLI · Colab GPU</text>
+<rect x="720" y="118" width="500" height="64" rx="8" fill="#FFFFFF" stroke="#B45309" stroke-width="1.4"/>
+<rect x="730" y="132.0" width="36" height="36" rx="7" fill="#FEF3C7"/>
+<g transform="translate(736,138.0)"><path d="M12 2L4 5.5v6c0 5 3.4 9.2 8 10.5 4.6-1.3 8-5.5 8-10.5v-6L12 2z" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><polyline points="9 12 11.2 14.2 15.5 9.8" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="778" y="146" font-size="13.5" font-weight="700" fill="#0F172A">FastAPI Gateway &amp; Security</text>
+<text x="778" y="166" font-size="11.2" fill="#475569">Bearer Auth · CORS · REST &amp; NDJSON · Config</text>
+<rect x="60" y="284" width="240" height="84" rx="8" fill="#FFFFFF" stroke="#047857" stroke-width="1.4"/>
+<rect x="70" y="308.0" width="36" height="36" rx="7" fill="#ECFDF5"/>
+<g transform="translate(76,314.0)"><path d="M6 2h8l5 5v15H6a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><polyline points="14 2 14 7 19 7" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="8.5" y1="12" x2="15.5" y2="12" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="8.5" y1="16" x2="13.5" y2="16" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="118" y="312" font-size="13.2" font-weight="700" fill="#0F172A">Academic Sources</text>
+<text x="118" y="332" font-size="11.0" fill="#475569">ArXiv · OpenAlex · Local PDF</text>
+<text x="118" y="349" font-size="11.0" fill="#475569">SSRF &amp; 100 MB Guard</text>
+<rect x="348" y="284" width="240" height="84" rx="8" fill="#FFFFFF" stroke="#047857" stroke-width="1.4"/>
+<rect x="358" y="308.0" width="36" height="36" rx="7" fill="#ECFDF5"/>
+<g transform="translate(364,314.0)"><rect x="3" y="3" width="18" height="18" rx="2" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9" cy="9" r="1.8" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 15l-4.5-4.5L7 20" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="406" y="312" font-size="13.2" font-weight="700" fill="#0F172A">Multimodal Parser</text>
+<text x="406" y="332" font-size="11.0" fill="#475569">RAG-Anything · MinerU · VLM</text>
+<text x="406" y="349" font-size="11.0" fill="#475569">Text, Figures, Tables &amp; Eq.</text>
+<rect x="60" y="406" width="528" height="84" rx="8" fill="#FFFFFF" stroke="#047857" stroke-width="1.4"/>
+<rect x="70" y="430.0" width="36" height="36" rx="7" fill="#ECFDF5"/>
+<g transform="translate(76,436.0)"><rect x="3" y="3" width="18" height="5" rx="1" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="3" y="10" width="18" height="5" rx="1" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="3" y="17" width="12" height="4" rx="1" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="118" y="434" font-size="13.5" font-weight="700" fill="#0F172A">Section-Aware Chunker &amp; Provenance Tagger</text>
+<text x="118" y="454" font-size="11.2" fill="#475569">Captionless Figure Retention · Image Path Metadata · Skips References</text>
+<rect x="692" y="284" width="240" height="84" rx="8" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.4"/>
+<rect x="702" y="308.0" width="36" height="36" rx="7" fill="#F3E8FF"/>
+<g transform="translate(708,314.0)"><line x1="7.5" y1="7.5" x2="16.5" y2="6.5" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="7.5" y1="8.5" x2="11" y2="16" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="16.5" y1="8" x2="13" y2="16" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="7" r="2.5" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/><circle cx="18" cy="6.5" r="2.5" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/><circle cx="12" cy="18" r="2.5" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.8"/></g>
+<text x="750" y="312" font-size="13.2" font-weight="700" fill="#0F172A">LightRAG Engine</text>
+<text x="750" y="332" font-size="11.0" fill="#475569">KG + Vector Index (5 Modes)</text>
+<text x="750" y="349" font-size="11.0" fill="#475569">Query/Doc Embed Routing</text>
+<rect x="980" y="284" width="240" height="84" rx="8" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.4"/>
+<rect x="990" y="308.0" width="36" height="36" rx="7" fill="#F3E8FF"/>
+<g transform="translate(996,314.0)"><line x1="4" y1="6" x2="14" y2="6" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="4" y1="12" x2="12" y2="12" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="4" y1="18" x2="10" y2="18" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><polyline points="16 9 18.5 6 21 9" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="18.5" y1="6" x2="18.5" y2="18" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="1038" y="312" font-size="13.2" font-weight="700" fill="#0F172A">Multimodal Reranker</text>
+<text x="1038" y="332" font-size="11.0" fill="#475569">Qwen3-VL (Text + Figure)</text>
+<text x="1038" y="349" font-size="11.0" fill="#475569">FastEmbed ONNX Fallback</text>
+<rect x="692" y="406" width="528" height="84" rx="8" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.4"/>
+<rect x="702" y="430.0" width="36" height="36" rx="7" fill="#F3E8FF"/>
+<g transform="translate(708,436.0)"><polygon points="12 2 14.8 9.2 22 12 14.8 14.8 12 22 9.2 14.8 2 12 9.2 9.2 12 2" stroke="#6D28D9" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="750" y="434" font-size="13.5" font-weight="700" fill="#0F172A">4-Stage Agentic Synthesis &amp; Evaluation</text>
+<text x="750" y="454" font-size="11.2" fill="#475569">Decompose → Retrieve → Stream Synthesis → Grounding Guard · Ablation Eval</text>
+<rect x="60" y="622" width="272" height="86" rx="8" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.4"/>
+<rect x="70" y="647.0" width="36" height="36" rx="7" fill="#FFE4E6"/>
+<g transform="translate(76,653.0)"><line x1="6.5" y1="7" x2="17.5" y2="7" stroke="#BE123C" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="6.5" y1="7" x2="17.5" y2="17" stroke="#BE123C" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="6.5" y1="17" x2="17.5" y2="7" stroke="#BE123C" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="6.5" y1="17" x2="17.5" y2="17" stroke="#BE123C" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><circle cx="5" cy="7" r="2.2" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.8"/><circle cx="5" cy="17" r="2.2" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.8"/><circle cx="19" cy="7" r="2.2" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.8"/><circle cx="19" cy="17" r="2.2" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.8"/></g>
+<text x="118" y="650" font-size="13.2" font-weight="700" fill="#0F172A">Embedding Backends</text>
+<text x="118" y="670" font-size="11.0" fill="#475569">Qwen3-VL-2B / Qwen3-0.6B</text>
+<text x="118" y="687" font-size="11.0" fill="#475569">embed_query vs embed_docs</text>
+<rect x="356" y="622" width="272" height="86" rx="8" fill="#FFFFFF" stroke="#B45309" stroke-width="1.4"/>
+<rect x="366" y="647.0" width="36" height="36" rx="7" fill="#FEF3C7"/>
+<g transform="translate(372,653.0)"><rect x="5" y="5" width="14" height="14" rx="2" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><rect x="9" y="9" width="6" height="6" rx="1" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="9" y1="2" x2="9" y2="5" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="15" y1="2" x2="15" y2="5" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="9" y1="19" x2="9" y2="22" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="15" y1="19" x2="15" y2="22" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="2" y1="9" x2="5" y2="9" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="2" y1="15" x2="5" y2="15" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="19" y1="9" x2="22" y2="9" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="19" y1="15" x2="22" y2="15" stroke="#B45309" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="414" y="650" font-size="13.2" font-weight="700" fill="#0F172A">LLM / VLM Gateway</text>
+<text x="414" y="670" font-size="11.0" fill="#475569">Gemini · OpenAI · Ollama</text>
+<text x="414" y="687" font-size="11.0" fill="#475569">SSRF Guard · No-Think Mode</text>
+<rect x="652" y="622" width="272" height="86" rx="8" fill="#FFFFFF" stroke="#475569" stroke-width="1.4"/>
+<rect x="662" y="647.0" width="36" height="36" rx="7" fill="#F1F5F9"/>
+<g transform="translate(668,653.0)"><ellipse cx="12" cy="5.5" rx="7.5" ry="3" stroke="#475569" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 5.5v13c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3v-13" stroke="#475569" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 12c0 1.66 3.36 3 7.5 3s7.5-1.34 7.5-3" stroke="#475569" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="710" y="650" font-size="13.2" font-weight="700" fill="#0F172A">Local Storage &amp; Graphs</text>
+<text x="710" y="670" font-size="11.0" fill="#475569">LightRAG KG · NanoVectorDB</text>
+<text x="710" y="687" font-size="11.0" fill="#475569">Citation Graph · Chunk Sidecar</text>
+<rect x="948" y="622" width="272" height="86" rx="8" fill="#FFFFFF" stroke="#047857" stroke-width="1.4"/>
+<rect x="958" y="647.0" width="36" height="36" rx="7" fill="#ECFDF5"/>
+<g transform="translate(964,653.0)"><path d="M18 15.5a4 4 0 0 0 .5-7.95 5.5 5.5 0 0 0-10.7-1.5A4 4 0 0 0 6 15.5" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><polyline points="9.5 14 12 11.5 14.5 14" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/><line x1="12" y1="11.5" x2="12" y2="20" stroke="#047857" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="1006" y="650" font-size="13.2" font-weight="700" fill="#0F172A">DriveSync Mirror</text>
+<text x="1006" y="670" font-size="11.0" fill="#475569">Shared I/O Lock · Atomic Copy</text>
+<text x="1006" y="687" font-size="11.0" fill="#475569">Full Reload on Pull</text>
+<path d="M 560.0 150.0 L 714.0 150.0" fill="none" stroke="#2563EB" stroke-width="1.8"/>
+<polygon points="720.0,150.0 712.7,153.3 712.7,146.7" fill="#2563EB"/>
+<rect x="587.4" y="139.5" width="97.2" height="21" rx="10.5" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
+<text x="636" y="154" font-size="10.5" font-weight="600" fill="#2563EB" text-anchor="middle">HTTPS / CLI</text>
+<path d="M 840.0 182.0 L 840.0 220.0 L 468.0 220.0 L 468.0 278.0" fill="none" stroke="#047857" stroke-width="1.8"/>
+<polygon points="468.0,284.0 464.7,276.7 471.3,276.7" fill="#047857"/>
+<rect x="577.0" y="209.5" width="126.0" height="21" rx="10.5" fill="#FFFFFF" stroke="#047857" stroke-width="1.1"/>
+<text x="640" y="224" font-size="10.5" font-weight="600" fill="#047857" text-anchor="middle">ingest / upload</text>
+<path d="M 1100.0 182.0 L 1100.0 278.0" fill="none" stroke="#6D28D9" stroke-width="1.8"/>
+<polygon points="1100.0,284.0 1096.7,276.7 1103.3,276.7" fill="#6D28D9"/>
+<rect x="1047.8" y="209.5" width="104.4" height="21" rx="10.5" fill="#FFFFFF" stroke="#6D28D9" stroke-width="1.1"/>
+<text x="1100" y="224" font-size="10.5" font-weight="600" fill="#6D28D9" text-anchor="middle">ask / stream</text>
+<path d="M 300.0 326.0 L 342.0 326.0" fill="none" stroke="#047857" stroke-width="1.8"/>
+<polygon points="348.0,326.0 340.7,329.3 340.7,322.7" fill="#047857"/>
+<path d="M 468.0 368.0 L 468.0 400.0" fill="none" stroke="#047857" stroke-width="1.8"/>
+<polygon points="468.0,406.0 464.7,398.7 471.3,398.7" fill="#047857"/>
+<path d="M 588.0 448.0 L 640.0 448.0 L 640.0 326.0 L 686.0 326.0" fill="none" stroke="#047857" stroke-width="1.8"/>
+<polygon points="692.0,326.0 684.7,329.3 684.7,322.7" fill="#047857"/>
+<rect x="609.0" y="376.5" width="62.0" height="21" rx="10.5" fill="#FFFFFF" stroke="#047857" stroke-width="1.1"/>
+<text x="640" y="391" font-size="10.5" font-weight="600" fill="#047857" text-anchor="middle">chunks</text>
+<path d="M 932.0 326.0 L 974.0 326.0" fill="none" stroke="#6D28D9" stroke-width="1.8"/>
+<polygon points="980.0,326.0 972.7,329.3 972.7,322.7" fill="#6D28D9"/>
+<path d="M 1100.0 368.0 L 1100.0 400.0" fill="none" stroke="#6D28D9" stroke-width="1.8"/>
+<polygon points="1100.0,406.0 1096.7,398.7 1103.3,398.7" fill="#6D28D9"/>
+<path d="M 736.0 514.0 L 736.0 534.0 L 272.0 534.0 L 272.0 616.0" fill="none" stroke="#BE123C" stroke-width="1.8" stroke-dasharray="5,4"/>
+<polygon points="272.0,622.0 268.7,614.7 275.3,614.7" fill="#BE123C"/>
+<rect x="241.0" y="545.5" width="62.0" height="21" rx="10.5" fill="#FFFFFF" stroke="#BE123C" stroke-width="1.1"/>
+<text x="272" y="560" font-size="10.5" font-weight="600" fill="#BE123C" text-anchor="middle">embed</text>
+<path d="M 492.0 514.0 L 492.0 616.0" fill="none" stroke="#B45309" stroke-width="1.8" stroke-dasharray="5,4"/>
+<polygon points="492.0,622.0 488.7,614.7 495.3,614.7" fill="#B45309"/>
+<rect x="450.6" y="545.5" width="82.8" height="21" rx="10.5" fill="#FFFFFF" stroke="#B45309" stroke-width="1.1"/>
+<text x="492" y="560" font-size="10.5" font-weight="600" fill="#B45309" text-anchor="middle">VLM / LLM</text>
+<path d="M 788.0 514.0 L 788.0 616.0" fill="none" stroke="#475569" stroke-width="1.8"/>
+<polygon points="788.0,622.0 784.7,614.7 791.3,614.7" fill="#475569"/>
+<rect x="735.8" y="545.5" width="104.4" height="21" rx="10.5" fill="#FFFFFF" stroke="#475569" stroke-width="1.1"/>
+<text x="788" y="560" font-size="10.5" font-weight="600" fill="#475569" text-anchor="middle">read / write</text>
+<path d="M 930.0 665.0 L 942.0 665.0" fill="none" stroke="#047857" stroke-width="1.8"/>
+<polygon points="948.0,665.0 940.7,668.3 940.7,661.7" fill="#047857"/>
+<polygon points="924.0,665.0 931.3,661.7 931.3,668.3" fill="#047857"/>
+<text x="36" y="754" font-size="10.5" fill="#475569">Figure 1. Solid arrows indicate primary data/control flow; dashed arrows denote model inference callbacks (embedding &amp; LLM/VLM).</text>
+</svg>
