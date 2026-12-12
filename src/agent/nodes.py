@@ -337,24 +337,46 @@ class LLMClient:
                 if data_str:
                     yield data_str
 
+    def _is_ollama_endpoint(self, url: str = "") -> bool:
+        if self.provider == "ollama":
+            return True
+        return ":11434" in (url or self.base_url or "").lower()
+
     def _stream_openai(self, client: httpx.Client, messages: List[Dict], temperature: float) -> Iterator[StreamEvent]:
         url = self.resolve_endpoint_url(stream=True)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if self._is_valid_key(self.api_key):
             headers["Authorization"] = f"Bearer {self.api_key}"
+
+        effort = (self.reasoning_effort or "").lower()
+        sent_reasoning = bool(effort and effort not in ("none", "off"))
+        reasoning_disabled = effort in ("none", "off")
+        is_ollama = self._is_ollama_endpoint(url)
+
+        req_messages = [dict(m) for m in messages]
+        if is_ollama and reasoning_disabled and "qwen3" in self.model_name.lower():
+            sys_idx = next((i for i, m in enumerate(req_messages) if m.get("role") == "system"), None)
+            if sys_idx is not None:
+                cur_sys = str(req_messages[sys_idx].get("content") or "")
+                if "/no_think" not in cur_sys:
+                    req_messages[sys_idx]["content"] = f"{cur_sys}\n/no_think".strip()
+            else:
+                req_messages.insert(0, {"role": "system", "content": "/no_think"})
+
         payload: Dict = {
             "model": self.model_name,
-            "messages": messages,
+            "messages": req_messages,
             "temperature": temperature,
             "stream": True,
         }
         if self.max_tokens and self.max_tokens > 0:
             payload["max_tokens"] = self.max_tokens
-        sent_reasoning = bool(
-            self.reasoning_effort and self.reasoning_effort.lower() not in ("none", "off")
-        )
+        sent_think_off = False
         if sent_reasoning:
             payload["reasoning_effort"] = self.reasoning_effort
+        elif is_ollama and reasoning_disabled:
+            payload["think"] = False
+            sent_think_off = True
 
         def _do_stream(req_payload: Dict) -> Iterator[StreamEvent]:
             router = _ThinkTagRouter()
@@ -403,9 +425,9 @@ class LLMClient:
         try:
             yield from _do_stream(payload)
         except httpx.HTTPStatusError as exc:
-            # Many OpenAI-compatible servers reject unknown `reasoning_effort` with 400/422; retry once without it.
-            if sent_reasoning and exc.response is not None and exc.response.status_code in (400, 422):
-                retry_payload = {k: v for k, v in payload.items() if k != "reasoning_effort"}
+            # Many OpenAI-compatible servers reject unknown `reasoning_effort` or `think` with 400/422; retry once without them.
+            if (sent_reasoning or sent_think_off) and exc.response is not None and exc.response.status_code in (400, 422):
+                retry_payload = {k: v for k, v in payload.items() if k not in ("reasoning_effort", "think")}
                 yield from _do_stream(retry_payload)
             else:
                 raise

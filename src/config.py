@@ -16,6 +16,10 @@ for _var in ("NO_PROXY", "no_proxy"):
     else:
         os.environ[_var] = "localhost,127.0.0.1,qdrant"
 
+# Suppress TensorFlow/oneDNN stderr info banners that raganything/MinerU misclassifies as errors
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 

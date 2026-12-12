@@ -89,6 +89,56 @@ def _release_memory() -> None:
         pass
 
 
+def _load_pretrained_with_dtype(
+    model_cls: Any,
+    source: str,
+    cache_dir: Optional[str],
+    dtype: Any,
+    trust_remote_code: bool,
+) -> Any:
+    """Load a transformers model using `dtype=` (new) with fallback to `torch_dtype=` (legacy)."""
+    kw: Dict[str, Any] = {"trust_remote_code": trust_remote_code}
+    if cache_dir:
+        kw["cache_dir"] = cache_dir
+    try:
+        return model_cls.from_pretrained(source, dtype=dtype, **kw)
+    except TypeError:
+        return model_cls.from_pretrained(source, torch_dtype=dtype, **kw)
+
+
+def _load_processor_resilient(
+    transformers_mod: Any,
+    model_name: str,
+    cache_dir: str,
+    trust_remote_code: bool,
+) -> Tuple[Any, str]:
+    """
+    Load AutoProcessor, working around HF Hub chat_template.jinja PathLike(NoneType) errors
+    (observed on Qwen3-VL-Reranker-2B) by resolving a local snapshot directory first.
+    Returns (processor, resolved_model_source).
+    """
+    try:
+        proc = transformers_mod.AutoProcessor.from_pretrained(
+            model_name, cache_dir=cache_dir, trust_remote_code=trust_remote_code
+        )
+        return proc, model_name
+    except TypeError as exc:
+        if "PathLike" not in str(exc) and "NoneType" not in str(exc):
+            raise
+        if Path(model_name).exists():
+            raise
+        logger.warning(
+            "AutoProcessor.from_pretrained('%s') hit PathLike/NoneType error; retrying from local snapshot.",
+            model_name,
+        )
+        from huggingface_hub import snapshot_download
+        local_dir = snapshot_download(model_name, cache_dir=cache_dir)
+        proc = transformers_mod.AutoProcessor.from_pretrained(
+            local_dir, trust_remote_code=trust_remote_code
+        )
+        return proc, local_dir
+
+
 def _resolve_model_and_mode(
     raw_name: str,
     v1_default: str,
@@ -153,19 +203,41 @@ class QwenEmbedder:
         self._dtype = resolve_torch_dtype(self.dtype_pref, device=self._device)
         cache_dir = str(settings.models_cache_dir)
 
+        model_source = self.model_name
         if self.multimodal:
-            self._processor = transformers.AutoProcessor.from_pretrained(self.model_name, cache_dir=cache_dir, trust_remote_code=settings.trust_remote_code)
+            self._processor, model_source = _load_processor_resilient(
+                transformers, self.model_name, cache_dir, settings.trust_remote_code
+            )
             proc_tok = getattr(self._processor, "tokenizer", None)
             if proc_tok is not None:
                 proc_tok.padding_side = "left"
                 proc_tok.truncation_side = "left"
+            # Qwen3-VL-Embedding checkpoints store weights under `model.language_model.*` / `model.visual.*`
+            # (matching Qwen3VLForConditionalGeneration / AutoModelForImageTextToText). Loading via AutoModel
+            # directly leaves language_model weights randomly initialized.
+            vl_cls = (
+                getattr(transformers, "AutoModelForImageTextToText", None)
+                or getattr(transformers, "AutoModelForMultimodalLM", None)
+                or transformers.AutoModel
+            )
+            try:
+                loaded = _load_pretrained_with_dtype(
+                    vl_cls, model_source, None if model_source != self.model_name else cache_dir,
+                    self._dtype, settings.trust_remote_code,
+                )
+            except Exception:
+                loaded = _load_pretrained_with_dtype(
+                    transformers.AutoModel, model_source, None if model_source != self.model_name else cache_dir,
+                    self._dtype, settings.trust_remote_code,
+                )
+            self._model = getattr(loaded, "model", loaded)
         else:
             self._tokenizer = transformers.AutoTokenizer.from_pretrained(
                 self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=settings.trust_remote_code
             )
-        self._model = transformers.AutoModel.from_pretrained(
-            self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code
-        )
+            self._model = _load_pretrained_with_dtype(
+                transformers.AutoModel, self.model_name, cache_dir, self._dtype, settings.trust_remote_code
+            )
         self._model.to(self._device)
         self._model.eval()
 
@@ -186,7 +258,12 @@ class QwenEmbedder:
         import torch.nn.functional as F
         inputs = {k: v.to(self._device) for k, v in inputs.items()}
         with torch.no_grad():
-            pooled = _last_token_pool(self._model(**inputs).last_hidden_state, inputs["attention_mask"])
+            out = self._model(**inputs)
+            hidden = getattr(out, "last_hidden_state", None)
+            if hidden is None:
+                out = self._model(**inputs, output_hidden_states=True)
+                hidden = out.hidden_states[-1]
+            pooled = _last_token_pool(hidden, inputs["attention_mask"])
             return F.normalize(pooled.float(), p=2, dim=1).cpu().tolist()
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
@@ -284,16 +361,36 @@ class QwenReranker:
         cache_dir = str(settings.models_cache_dir)
 
         if self.multimodal:
-            self._processor = transformers.AutoProcessor.from_pretrained(self.model_name, cache_dir=cache_dir, trust_remote_code=settings.trust_remote_code)
+            self._processor, model_source = _load_processor_resilient(
+                transformers, self.model_name, cache_dir, settings.trust_remote_code
+            )
             self._tokenizer = getattr(self._processor, "tokenizer", None)
-            model_cls = getattr(transformers, "AutoModelForImageTextToText", transformers.AutoModelForCausalLM)
+            eff_cache = None if model_source != self.model_name else cache_dir
+            if self._tokenizer is None:
+                tok_kw: Dict[str, Any] = {"trust_remote_code": settings.trust_remote_code}
+                if eff_cache:
+                    tok_kw["cache_dir"] = eff_cache
+                self._tokenizer = transformers.AutoTokenizer.from_pretrained(model_source, **tok_kw)
+            model_cls = (
+                getattr(transformers, "AutoModelForImageTextToText", None)
+                or getattr(transformers, "AutoModelForMultimodalLM", None)
+                or transformers.AutoModelForCausalLM
+            )
             try:
-                self._model = model_cls.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code)
+                self._model = _load_pretrained_with_dtype(
+                    model_cls, model_source, eff_cache, self._dtype, settings.trust_remote_code
+                )
             except Exception:
-                self._model = transformers.AutoModelForCausalLM.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code)
+                self._model = _load_pretrained_with_dtype(
+                    transformers.AutoModelForCausalLM, model_source, eff_cache, self._dtype, settings.trust_remote_code
+                )
         else:
-            self._tokenizer = transformers.AutoTokenizer.from_pretrained(self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=settings.trust_remote_code)
-            self._model = transformers.AutoModelForCausalLM.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code)
+            self._tokenizer = transformers.AutoTokenizer.from_pretrained(
+                self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=settings.trust_remote_code
+            )
+            self._model = _load_pretrained_with_dtype(
+                transformers.AutoModelForCausalLM, self.model_name, cache_dir, self._dtype, settings.trust_remote_code
+            )
 
         assert self._tokenizer is not None
         self._tokenizer.padding_side = "left"

@@ -2,8 +2,10 @@ import asyncio
 import base64
 import contextvars
 import importlib.util
+import inspect
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -379,6 +381,15 @@ class LightRAGEngine:
         )
 
     @staticmethod
+    def _is_local_ollama(client: Optional[LLMClient]) -> bool:
+        if client is None:
+            return False
+        if client.provider == "ollama":
+            return True
+        url = (client.base_url or "").lower()
+        return ":11434" in url and any(h in url for h in ("localhost", "127.0.0.1", "::1", "host.docker.internal"))
+
+    @staticmethod
     def _messages_have_images(messages: Optional[List[Dict[str, Any]]]) -> bool:
         return any(
             isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image")
@@ -447,6 +458,8 @@ class LightRAGEngine:
                 payload: Dict[str, Any] = {"model": vlm.model_name, "messages": req_messages, "temperature": temperature, "stream": False}
                 if vlm.max_tokens and vlm.max_tokens > 0:
                     payload["max_tokens"] = vlm.max_tokens
+                if self._is_local_ollama(vlm) and (vlm.reasoning_effort or "").lower() in ("off", "none"):
+                    payload["think"] = False
                 resp = await asyncio.to_thread(_post_sync, url, payload, headers)
                 if resp.status_code >= 400:
                     logger.warning("OpenAI-compatible VLM HTTP %s: %s", resp.status_code, resp.text[:250])
@@ -522,8 +535,25 @@ class LightRAGEngine:
             llm_proxy = _EngineMethodProxy(self._engine_id, "_llm_model_func")
             vision_proxy = _EngineMethodProxy(self._engine_id, "_vision_model_func")
 
+            os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+            os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
             self.working_dir.mkdir(parents=True, exist_ok=True)
-            inst = LightRAG(working_dir=str(self.working_dir), llm_model_func=llm_proxy, embedding_func=embedding_func)
+            lightrag_kwargs: Dict[str, Any] = {
+                "working_dir": str(self.working_dir),
+                "llm_model_func": llm_proxy,
+                "embedding_func": embedding_func,
+            }
+            if self._is_local_ollama(_ACTIVE_LLM_CLIENT.get() or self.llm_client):
+                try:
+                    sig_params = inspect.signature(LightRAG.__init__).parameters
+                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                    if "llm_model_max_async" in sig_params or accepts_var_kw:
+                        lightrag_kwargs["llm_model_max_async"] = 1
+                    if "max_parallel_insert" in sig_params or accepts_var_kw:
+                        lightrag_kwargs["max_parallel_insert"] = 1
+                except (TypeError, ValueError):
+                    pass
+            inst = LightRAG(**lightrag_kwargs)
             if hasattr(inst, "initialize_storages"):
                 await inst.initialize_storages()
             try:

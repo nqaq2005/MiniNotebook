@@ -824,3 +824,163 @@ def test_poc_v5_chunker_word_boundaries_and_no_lost_words():
                 assert w in all_words, f"Mid-word fragment detected: {w!r}"
             chunk_words.update(words)
         assert chunk_words == all_words
+
+
+# --- v6 Colab / GPU / LightRAG / Qwen3-VL Runtime Fixes ---
+
+
+def test_config_sets_tf_onednn_suppression():
+    import os
+    import src.config  # noqa: F401
+    assert os.environ.get("TF_ENABLE_ONEDNN_OPTS") == "0"
+    assert os.environ.get("TF_CPP_MIN_LOG_LEVEL") == "3"
+
+
+def test_ollama_qwen3_reasoning_off_sends_think_false_and_no_think_with_400_retry():
+    import httpx
+    import json
+    from src.agent.nodes import LLMClient
+
+    seen_payloads = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            return httpx.Response(400, json={"error": "unknown field: think"})
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"choices": [{"message": {"content": "ok"}}]},
+        )
+
+    client = LLMClient(
+        provider="ollama",
+        model_name="hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M",
+        base_url="http://127.0.0.1:11434/v1",
+        reasoning_effort="off",
+        transport=httpx.MockTransport(handler),
+    )
+    out = "".join(t for k, t in client.stream("Extract entities", system="You are helpful."))
+    assert out == "ok"
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0].get("think") is False
+    assert "/no_think" in seen_payloads[0]["messages"][0]["content"]
+    assert "think" not in seen_payloads[1]
+    assert "/no_think" in seen_payloads[1]["messages"][0]["content"]
+
+
+def test_lightrag_passes_max_async_1_for_local_ollama(tmp_path, monkeypatch):
+    import sys
+    import types
+    from src.agent.nodes import LLMClient
+    from src.rag_engines.lightrag_engine import LightRAGEngine
+
+    captured = {}
+
+    class FakeLightRAG:
+        def __init__(self, working_dir, llm_model_func, embedding_func, llm_model_max_async=4, max_parallel_insert=2):
+            captured["llm_model_max_async"] = llm_model_max_async
+            captured["max_parallel_insert"] = max_parallel_insert
+
+        async def initialize_storages(self):
+            pass
+
+    fake_mod = types.ModuleType("lightrag")
+    fake_mod.LightRAG = FakeLightRAG
+    monkeypatch.setitem(sys.modules, "lightrag", fake_mod)
+    monkeypatch.setitem(sys.modules, "raganything", None)
+
+    class DummyEmbedder:
+        model_name = "dummy"
+        dimension = 8
+        def embed_documents(self, texts):
+            return [[0.1] * 8 for _ in texts]
+
+    ollama_llm = LLMClient(
+        provider="ollama",
+        model_name="hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M",
+        base_url="http://127.0.0.1:11434/v1",
+    )
+    eng = LightRAGEngine(working_dir=tmp_path, embedder=DummyEmbedder(), llm_client=ollama_llm)
+    eng._loop_runner.run(eng._ensure_backends_async())
+    eng.close()
+
+    assert captured["llm_model_max_async"] == 1
+    assert captured["max_parallel_insert"] == 1
+
+
+def test_qwen_processor_resilient_falls_back_to_snapshot_download(tmp_path, monkeypatch):
+    import sys
+    import types
+    from src.models.qwen_backends import _load_processor_resilient
+
+    calls = []
+
+    class FakeAutoProcessor:
+        @staticmethod
+        def from_pretrained(src, **kwargs):
+            calls.append((src, kwargs))
+            if src == "Qwen/Qwen3-VL-Reranker-2B":
+                raise TypeError("expected str, bytes or os.PathLike object, not NoneType")
+            return {"loaded_from": src}
+
+    fake_tf = types.SimpleNamespace(AutoProcessor=FakeAutoProcessor)
+    local_snap = str(tmp_path / "snap")
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.snapshot_download = lambda repo_id, cache_dir=None: local_snap
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    proc, resolved = _load_processor_resilient(fake_tf, "Qwen/Qwen3-VL-Reranker-2B", str(tmp_path), False)
+    assert resolved == local_snap
+    assert proc == {"loaded_from": local_snap}
+    assert len(calls) == 2
+
+
+def test_qwen_vl_embedder_uses_image_text_to_text_and_unwraps_backbone(tmp_path, monkeypatch):
+    import types
+    from src.models.qwen_backends import QwenEmbedder
+
+    used_classes = []
+
+    class FakeInnerBackbone:
+        def __init__(self):
+            self.config = types.SimpleNamespace(text_config=types.SimpleNamespace(hidden_size=2048))
+        def to(self, device):
+            return self
+        def eval(self):
+            return self
+
+    class FakeFullVLModel:
+        def __init__(self):
+            self.model = FakeInnerBackbone()
+
+    class FakeAutoModelForImageTextToText:
+        @staticmethod
+        def from_pretrained(src, **kwargs):
+            used_classes.append(("AutoModelForImageTextToText", kwargs))
+            return FakeFullVLModel()
+
+    class FakeAutoProcessor:
+        @staticmethod
+        def from_pretrained(src, **kwargs):
+            return types.SimpleNamespace(tokenizer=types.SimpleNamespace(padding_side="right", truncation_side="right"))
+
+    fake_torch = types.SimpleNamespace(
+        float32="fp32",
+        float16="fp16",
+        bfloat16="bf16",
+        cuda=types.SimpleNamespace(is_available=lambda: False, is_bf16_supported=lambda: False),
+    )
+    fake_tf = types.SimpleNamespace(
+        AutoProcessor=FakeAutoProcessor,
+        AutoModelForImageTextToText=FakeAutoModelForImageTextToText,
+        AutoModel=None,
+    )
+    monkeypatch.setattr("src.models.qwen_backends._require_ml_deps", lambda: (fake_torch, fake_tf))
+
+    emb = QwenEmbedder(model_name="Qwen/Qwen3-VL-Embedding-2B", multimodal=True, device="cpu")
+    assert emb.dimension == 2048
+    assert isinstance(emb._model, FakeInnerBackbone)
+    assert used_classes[0][0] == "AutoModelForImageTextToText"
+    assert "dtype" in used_classes[0][1]
