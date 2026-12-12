@@ -1062,8 +1062,8 @@ class LightRAGEngine:
                 matched_ids.append(cid)
 
         explicit = [
-            RetrievedPassage(chunk=chunks_snapshot[cid], dense_score=1.0 / (1.0 + 0.1 * i), sparse_score=1.0 / (1.0 + 0.1 * i), rerank_score=1.0 / (1.0 + 0.1 * i))
-            for i, cid in enumerate(matched_ids)
+            RetrievedPassage(chunk=chunks_snapshot[cid], retrieval_score=0.0, rerank_score=0.0)
+            for cid in matched_ids
         ]
         if explicit:
             explicit = self.reranker.rerank(query=question, passages=explicit, top_k=max(len(explicit), settings.rerank_top_k))
@@ -1080,7 +1080,7 @@ class LightRAGEngine:
                     ((len(q_toks & set(tokenize_scientific_text(f"{c.paper_title} {c.section_title} {c.content}"))) / max(1, len(q_toks)), c) for c in remaining),
                     key=lambda pair: pair[0], reverse=True,
                 )
-                shortlist = [RetrievedPassage(chunk=c, dense_score=ov, sparse_score=ov, rerank_score=ov) for ov, c in scored[: max(settings.initial_top_k * 2, 30)]]
+                shortlist = [RetrievedPassage(chunk=c, retrieval_score=ov, rerank_score=ov) for ov, c in scored[: max(settings.initial_top_k * 2, 30)]]
                 for p in self.reranker.rerank(query=question, passages=shortlist, top_k=settings.rerank_top_k):
                     if len(merged) >= target_k:
                         break

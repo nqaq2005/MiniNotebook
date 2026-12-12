@@ -38,8 +38,7 @@ class RetrievedPassage(BaseModel):
     """A retrieved chunk along with relevance scores and citation info."""
 
     chunk: SectionChunk
-    dense_score: float = 0.0
-    sparse_score: float = 0.0
+    retrieval_score: float = 0.0
     rerank_score: float = 0.0
 
     @property

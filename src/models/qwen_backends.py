@@ -13,7 +13,7 @@ DEFAULT_QWEN_VL_EMBEDDING = "Qwen/Qwen3-VL-Embedding-2B"
 DEFAULT_QWEN_TEXT_RERANKER = "Qwen/Qwen3-Reranker-0.6B"
 DEFAULT_QWEN_VL_RERANKER = "Qwen/Qwen3-VL-Reranker-2B"
 
-_V1_DEFAULT_EMBEDDING = "BAAI/bge-small-en-v1.5"
+_V1_DEFAULT_EMBEDDING = ("BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-small")
 _V1_DEFAULT_RERANKER = "Xenova/ms-marco-MiniLM-L-6-v2"
 _VL_MODEL_RE = re.compile(r"(?:^|[-_/.])(?:vl|vision)(?:$|[-_/.0-9])", re.IGNORECASE)
 
@@ -141,23 +141,25 @@ def _load_processor_resilient(
 
 def _resolve_model_and_mode(
     raw_name: str,
-    v1_default: str,
+    v1_default: Union[str, Tuple[str, ...]],
     text_default: str,
     vl_default: str,
     backend_setting: str,
     multimodal: Optional[bool],
     cls_name: str,
 ) -> Tuple[str, bool]:
+    v1_defaults = (v1_default,) if isinstance(v1_default, str) else tuple(v1_default)
+    is_default_model = (not raw_name) or (raw_name in v1_defaults)
     if multimodal is not None:
         is_mm = multimodal
     elif (backend_setting or "").strip().lower() == "qwen_vl":
         is_mm = True
-    elif raw_name and raw_name != v1_default:
+    elif not is_default_model:
         is_mm = is_multimodal_qwen_model(raw_name)
     else:
         is_mm = False
 
-    if not raw_name or raw_name == v1_default:
+    if is_default_model:
         return (vl_default if is_mm else text_default), is_mm
     if is_mm and not is_multimodal_qwen_model(raw_name):
         logger.warning("Model '%s' does not appear to be Qwen-VL; switching %s to text mode.", raw_name, cls_name)

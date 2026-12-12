@@ -58,7 +58,7 @@ Trả về thống kê kho tài liệu, cấu hình engine/model hiện hành, d
     "llm_language": "vi",
     "llm_configured": true,
     "embedder": "FastEmbedder",
-    "embedding_model": "BAAI/bge-small-en-v1.5",
+    "embedding_model": "intfloat/multilingual-e5-small",
     "reranker_model": "Xenova/ms-marco-MiniLM-L-6-v2"
   },
   "papers": [
@@ -96,7 +96,7 @@ Tìm kiếm bài báo trên ArXiv (có fallback tự động sang OpenAlex và S
   "failed": []
 }
 ```
-- **Errors**: `400` (truy vấn rỗng), `500` (lỗi tải/lập chỉ mục).
+- **Errors**: `400` (truy vấn rỗng), `503` (thiếu `lightrag-hku`), `500` (lỗi tải/lập chỉ mục).
 
 ---
 
@@ -114,7 +114,7 @@ Tải lên tệp PDF cục bộ (`multipart/form-data`), kiểm tra định dạ
   "chunks_indexed": 12
 }
 ```
-- **Errors**: `400` (không phải `.pdf`, thiếu header `%PDF-`, hoặc PDF không trích xuất được văn bản), `413` (> 50 MB), `500` (lỗi xử lý).
+- **Errors**: `400` (không phải `.pdf`, thiếu header `%PDF-`, hoặc PDF không trích xuất được văn bản), `413` (> 50 MB), `503` (thiếu `lightrag-hku`), `500` (lỗi xử lý).
 
 ---
 
@@ -177,7 +177,7 @@ Kéo các tệp mới hơn từ Google Drive về đĩa cục bộ, sau đó n�
   ]
 }
 ```
-- **Errors**: `400` (câu hỏi rỗng hoặc `llm_base_url` vi phạm SSRF).
+- **Errors**: `400` (câu hỏi rỗng hoặc `llm_base_url` vi phạm SSRF), `503` (thiếu `lightrag-hku`).
 
 ---
 

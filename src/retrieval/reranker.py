@@ -123,17 +123,12 @@ class CrossEncoderReranker:
                 probs = [float(s) for s in raw_scores]
             else:
                 probs = [self._sigmoid(float(s)) for s in self._cross_encoder.rerank(query=query, documents=docs)]
-            max_sparse = max((p.sparse_score for p in passages), default=0.0) or 1.0
             for passage, ce_prob in zip(passages, probs):
-                norm_sparse = passage.sparse_score / max_sparse if passage.sparse_score > 0 else 0.0
-                passage.rerank_score = 0.70 * ce_prob + 0.20 * norm_sparse + 0.10 * float(passage.rerank_score)
+                passage.rerank_score = float(ce_prob)
         else:
             q_tokens = tokenize_scientific_text(query)
             q_set = set(q_tokens)
             q_bigrams = {f"{q_tokens[i]}_{q_tokens[i+1]}" for i in range(len(q_tokens) - 1)}
-
-            max_sparse = max((p.sparse_score for p in passages), default=0.0) or 1.0
-            max_dense = max((p.dense_score for p in passages), default=0.0) or 1.0
 
             for passage in passages:
                 title_tokens = set(tokenize_scientific_text(passage.chunk.paper_title))
@@ -148,16 +143,11 @@ class CrossEncoderReranker:
                 title_overlap = len(q_set & title_tokens) / max(len(q_set), 1)
                 bigram_overlap = len(q_bigrams & d_bigrams) / max(len(q_bigrams), 1) if q_bigrams else 0.0
 
-                norm_sparse = passage.sparse_score / max_sparse if passage.sparse_score > 0 else 0.0
-                norm_dense = passage.dense_score / max_dense if passage.dense_score > 0 else 0.0
-
                 passage.rerank_score = (
-                    float(passage.rerank_score)
-                    + 0.45 * token_overlap
+                    0.45 * token_overlap
                     + 0.35 * title_overlap
                     + 0.25 * bigram_overlap
-                    + 0.30 * norm_sparse
-                    + 0.15 * norm_dense
+                    + 0.20 * float(passage.retrieval_score)
                 )
 
         ranked = sorted(passages, key=lambda p: p.rerank_score, reverse=True)

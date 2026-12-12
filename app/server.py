@@ -271,6 +271,11 @@ def ingest_papers(req: IngestRequest):
         return stats
     except HTTPException:
         raise
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Thiếu thư viện Graph-RAG ({exc}). Cài đặt: pip install lightrag-hku raganything numpy",
+        ) from exc
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi tải hoặc lập chỉ mục từ ArXiv: {str(e)}") from e
 
@@ -306,6 +311,11 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
             pass
         if isinstance(exc, HTTPException):
             raise
+        if isinstance(exc, ImportError):
+            raise HTTPException(
+                status_code=503,
+                detail=f"Thiếu thư viện Graph-RAG ({exc}). Cài đặt: pip install lightrag-hku raganything numpy",
+            ) from exc
         if isinstance(exc, ValueError):
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}") from exc
@@ -369,7 +379,13 @@ def sync_pull():
 def ask_question(req: AskRequest):
     question, lang, llm_client = _prepare_ask(req)
     mode = req.lightrag_mode or req.search_mode
-    resp = lightrag_engine.run(question, language=lang, paper_id_filter=req.paper_id_filter, mode=mode, llm_client=llm_client)
+    try:
+        resp = lightrag_engine.run(question, language=lang, paper_id_filter=req.paper_id_filter, mode=mode, llm_client=llm_client)
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Thiếu thư viện Graph-RAG ({exc}). Cài đặt: pip install lightrag-hku raganything numpy",
+        ) from exc
     return {
         "question": resp.question,
         "sub_queries": resp.sub_queries,

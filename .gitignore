@@ -77,8 +77,6 @@ data/citation_graph/*.gpickle
 data/models_cache/
 
 # Qdrant Docker Server storage volume
-data/qdrant_server_storage/*
-!data/qdrant_server_storage/.gitkeep
 
 # General database files
 *.sqlite3

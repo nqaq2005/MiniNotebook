@@ -411,3 +411,83 @@ def test_storage_io_lock_held_during_lightrag_insert(tmp_path: Path):
         assert lock_busy_during_insert["blocked"] is True
     finally:
         engine.close()
+
+
+def test_default_embedding_model_is_multilingual_and_qwen_auto_switches():
+    from src.config import Settings
+    from src.models.qwen_backends import _resolve_model_and_mode, _V1_DEFAULT_EMBEDDING
+
+    fresh = Settings(_env_file=None)
+    assert fresh.embedding_model == "intfloat/multilingual-e5-small"
+    resolved, is_mm = _resolve_model_and_mode(
+        raw_name="intfloat/multilingual-e5-small",
+        v1_default=_V1_DEFAULT_EMBEDDING,
+        text_default="Qwen/Qwen3-Embedding-0.6B",
+        vl_default="Qwen/Qwen3-VL-Embedding-2B",
+        backend_setting="qwen_vl",
+        multimodal=None,
+        cls_name="QwenEmbedder",
+    )
+    assert resolved == "Qwen/Qwen3-VL-Embedding-2B" and is_mm is True
+
+
+def test_chunker_tracks_exact_per_chunk_page_numbers():
+    from src.ingestion.chunker import SectionAwareChunker
+
+    chunker = SectionAwareChunker(max_chars=120, overlap_chars=0)
+    paper = PaperMetadata(paper_id="2602.00001", title="Page Test", authors=["A"])
+    pages_data = [
+        {"page": 1, "text": "# 1 Method\n" + ("Alpha paragraph on page one. " * 3)},
+        {"page": 2, "text": "Beta paragraph on page two. " * 3},
+        {"page": 3, "text": "Gamma paragraph on page three. " * 3},
+    ]
+    chunks = chunker.chunk_paper(paper, pages_data)
+    assert len(chunks) == 3
+    assert chunks[0].page_numbers == [1]
+    assert chunks[1].page_numbers == [2]
+    assert chunks[2].page_numbers == [3]
+
+
+def test_retrieved_passage_uses_honest_scores_and_no_dead_retrieve_evidence():
+    from src.agent.nodes import AgentNodes
+    from src.agent.workflow import passage_to_dict
+    from src.models.schemas import RetrievedPassage, SectionChunk
+
+    assert not hasattr(AgentNodes, "retrieve_evidence")
+    p = RetrievedPassage(
+        chunk=SectionChunk(
+            chunk_id="c1",
+            paper_id="p1",
+            paper_title="T",
+            section_title="Intro",
+            page_numbers=[1],
+            content="Body",
+        ),
+        retrieval_score=0.42,
+        rerank_score=0.88,
+    )
+    d = passage_to_dict(p)
+    assert "dense_score" not in d and "sparse_score" not in d
+    assert d["retrieval_score"] == 0.42 and d["rerank_score"] == 0.88
+
+
+def test_upload_and_ingest_return_503_when_lightrag_missing(monkeypatch):
+    from fastapi.testclient import TestClient
+    import app.server as srv
+
+    def _raise_import(*args, **kwargs):
+        raise ImportError("LightRAG engine requires 'lightrag-hku'.")
+
+    monkeypatch.setattr(srv.lightrag_engine, "ingest_local_pdf", _raise_import)
+    monkeypatch.setattr(srv.lightrag_engine, "ingest_topic", _raise_import)
+    monkeypatch.setattr(srv.lightrag_engine, "run", _raise_import)
+
+    client = TestClient(srv.app)
+    r_up = client.post("/api/upload", files={"file": ("demo.pdf", b"%PDF-1.4\nbody", "application/pdf")})
+    assert r_up.status_code == 503 and "lightrag-hku" in r_up.json()["detail"]
+
+    r_ing = client.post("/api/ingest", json={"query": "transformers", "max_papers": 1})
+    assert r_ing.status_code == 503 and "lightrag-hku" in r_ing.json()["detail"]
+
+    r_ask = client.post("/api/ask", json={"question": "test?"})
+    assert r_ask.status_code == 503 and "lightrag-hku" in r_ask.json()["detail"]

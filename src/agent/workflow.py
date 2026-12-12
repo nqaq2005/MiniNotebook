@@ -12,7 +12,6 @@ def passage_to_dict(p: RetrievedPassage) -> Dict:
         "section_title": p.chunk.section_title,
         "page_numbers": p.chunk.page_numbers,
         "content": p.chunk.content,
+        "retrieval_score": round(p.retrieval_score, 4),
         "rerank_score": round(p.rerank_score, 4),
-        "dense_score": round(p.dense_score, 4),
-        "sparse_score": round(p.sparse_score, 4),
     }

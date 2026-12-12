@@ -139,7 +139,7 @@ def get_default_embedder(
 
     fastembed_model = settings.embedding_model
     if fell_back_from_qwen or "qwen" in (fastembed_model or "").lower():
-        fastembed_model = "BAAI/bge-small-en-v1.5"
+        fastembed_model = "intfloat/multilingual-e5-small"
 
     try:
         return FastEmbedder(model_name=fastembed_model)

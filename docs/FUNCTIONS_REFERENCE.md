@@ -19,7 +19,7 @@ Quản lý cấu hình tập trung nạp từ `.env` và biến môi trường. 
 ### `src/models/schemas.py`
 - `class PaperMetadata(BaseModel)`: Siêu dữ liệu bài báo (`paper_id`, `title`, `authors`, `abstract`, `published_date`, `pdf_url`, `local_pdf_path`, `categories`, `citation_count`, `references`).
 - `class SectionChunk(BaseModel)`: Phân đoạn văn bản theo mục (`chunk_id`, `paper_id`, `paper_title`, `section_title`, `page_numbers`, `content`, `token_estimate`, `image_path: Optional[str]`).
-- `class RetrievedPassage(BaseModel)`: Kết quả truy xuất gồm `chunk`, `dense_score`, `sparse_score`, `rerank_score`.
+- `class RetrievedPassage(BaseModel)`: Kết quả truy xuất gồm `chunk`, `retrieval_score`, `rerank_score`.
   - `citation_tag -> str` *(property)*: Sinh thẻ trích dẫn chuẩn dạng `[paper_id: section_title, p.X]`.
 - `class SynthesisResponse(BaseModel)`: Câu trả lời cuối cùng gồm `question`, `sub_queries`, `answer`, `citations`, `related_papers_from_graph`, `is_grounded`.
 
@@ -161,7 +161,6 @@ Engine Graph-RAG đa phương thức cốt lõi (kết hợp LightRAG + RAG-Anyt
 - `get_synthesis_system_prompt(language: str = "vi") -> str`: Sinh system prompt học thuật song ngữ.
 - `class AgentNodes`:
   - `decompose_query(state)`: Node 1 — tách câu hỏi so sánh/đa ý thành sub-queries tất định (< 1 ms).
-  - `retrieve_evidence(state)`: Node 2 — truy xuất ứng viên (nếu dùng retriever rời).
   - `build_synthesis_prompt(question, passages)` & `build_extractive_answer(...)`: Tạo prompt tổng hợp và câu trả lời trích xuất dự phòng.
   - `synthesize_answer(state, prompt_override=None)` & `synthesize_answer_stream(...)`: Node 3 — tổng hợp câu trả lời có trích dẫn (đồng bộ hoặc streaming).
   - `verify_grounding(state)`: Node 4 — đối chiếu thẻ trích dẫn `[paper_id: ...]` với danh sách chunk thực tế và đo tỷ lệ trùng khớp từ vựng.

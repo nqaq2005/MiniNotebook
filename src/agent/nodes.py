@@ -625,57 +625,6 @@ class AgentNodes:
         state["sub_queries"] = sub_queries
         return state
 
-    def retrieve_evidence(self, state: ResearchAgentState) -> ResearchAgentState:
-        """
-        Node 2: Execute Hybrid + Rerank + Citation Graph retrieval across all sub-queries
-        and deduplicate retrieved chunks.
-        """
-        sub_queries = state.get("sub_queries") or [state["question"]]
-        merged_passages: Dict[str, RetrievedPassage] = {}
-        related_graph_set: Dict[str, None] = {}
-        paper_id_filter = state.get("paper_id_filter")
-
-        per_query_lists: List[List[RetrievedPassage]] = []
-        for sq in sub_queries:
-            passages, graph_links = self.retriever.retrieve(
-                query=sq,
-                rerank_top_k=self.per_query_top_k,
-                paper_id_filter=paper_id_filter,
-            )
-            per_query_lists.append(passages)
-            for p in passages:
-                cid = p.chunk.chunk_id
-                if cid not in merged_passages or p.rerank_score > merged_passages[cid].rerank_score:
-                    merged_passages[cid] = p
-            for gl in graph_links:
-                related_graph_set[gl] = None
-
-        max_ctx = max(1, settings.llm_max_context_passages)
-        if len(per_query_lists) > 1:
-            selected: Dict[str, RetrievedPassage] = {}
-            max_len = max((len(lst) for lst in per_query_lists), default=0)
-            for rank_idx in range(max_len):
-                for lst in per_query_lists:
-                    if rank_idx < len(lst):
-                        cid = lst[rank_idx].chunk.chunk_id
-                        if cid not in selected:
-                            selected[cid] = merged_passages[cid]
-                            if len(selected) >= max_ctx:
-                                break
-                if len(selected) >= max_ctx:
-                    break
-            sorted_passages = sorted(selected.values(), key=lambda p: p.rerank_score, reverse=True)
-        else:
-            sorted_passages = sorted(
-                merged_passages.values(),
-                key=lambda p: p.rerank_score,
-                reverse=True,
-            )[:max_ctx]
-
-        state["retrieved_passages"] = sorted_passages
-        state["related_papers_from_graph"] = list(related_graph_set.keys())
-        return state
-
     @staticmethod
     def _compact(text: str, limit: int) -> str:
         """Collapse whitespace / OCR picture-text noise and cap passage length to keep prefill fast."""

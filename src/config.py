@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     # Prompt budget: fewer / shorter passages => faster prefill & time-to-first-token
     llm_max_context_passages: int = 6
     llm_context_chars_per_passage: int = 1500
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model: str = "intfloat/multilingual-e5-small"
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
     # v2 Engine & Model Backends (backward-compatible with v1 defaults)

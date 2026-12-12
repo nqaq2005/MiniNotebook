@@ -110,7 +110,7 @@ function createStreamingCard(question) {
         <div data-role="answer" class="markdown-body text-[14.5px]">
           <div class="flex items-center gap-2 text-xs t-muted">
             <span class="w-3.5 h-3.5 border-2 rounded-full animate-spin" style="border-color: var(--accent); border-top-color: transparent"></span>
-            <span data-role="status">${t('Đang tìm trong nguồn (Hybrid + Cross-Encoder)…')}</span>
+            <span data-role="status">${t('Đang truy xuất nguồn (LightRAG + Reranker)…')}</span>
           </div>
         </div>
         <div data-role="actions" class="hidden flex items-center gap-2 pt-1"></div>
