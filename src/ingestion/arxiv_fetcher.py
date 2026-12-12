@@ -1,9 +1,12 @@
 from datetime import date
+import ipaddress
 import logging
+import socket
 import re
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from urllib.parse import urlparse
+from typing import Dict, List, Optional, Tuple
 import httpx
 
 from src.config import settings
@@ -303,8 +306,78 @@ class ArxivFetcher:
 
         return papers
 
+    MAX_REDIRECTS = 5
+    MAX_PDF_BYTES = 100 * 1024 * 1024  # 100 MB
+    _TRUSTED_ARXIV_HOSTS = {"arxiv.org", "export.arxiv.org"}
+
+    @classmethod
+    def _assert_public_http_url(cls, url: str) -> None:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid PDF URL '{url}': only http:// and https:// URLs are allowed.")
+        host = parsed.hostname.lower()
+        if host in cls._TRUSTED_ARXIV_HOSTS:
+            return
+        if host in ("metadata.google.internal", "metadata") or host.endswith(".internal"):
+            raise ValueError(f"Forbidden PDF host '{host}'.")
+
+        cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+
+        def _check_public_ip(ip_obj) -> None:
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                ip_obj = ip_obj.ipv4_mapped
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_unspecified
+                or ip_obj.is_reserved
+                or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat_net)
+            ):
+                raise ValueError(f"Forbidden non-public IP address for PDF URL: {ip_obj}")
+
+        literal_ip = None
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            try:
+                literal_ip = ipaddress.IPv4Address(socket.inet_aton(host))
+            except OSError:
+                literal_ip = None
+
+        if literal_ip is not None:
+            _check_public_ip(literal_ip)
+            return
+
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"Cannot resolve PDF host '{host}'.") from exc
+        for info in infos:
+            _check_public_ip(ipaddress.ip_address(info[4][0]))
+
+    def _fetch_pdf_bytes(self, client: httpx.Client, url: str) -> Tuple[int, Optional[bytes]]:
+        for _ in range(self.MAX_REDIRECTS + 1):
+            self._assert_public_http_url(url)
+            with client.stream("GET", url) as resp:
+                if resp.is_redirect and resp.headers.get("location"):
+                    url = str(resp.url.join(resp.headers["location"]))
+                    continue
+                if resp.status_code == 429:
+                    return 429, None
+                resp.raise_for_status()
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf += chunk
+                    if len(buf) > self.MAX_PDF_BYTES:
+                        raise ValueError(f"PDF exceeds maximum allowed size ({self.MAX_PDF_BYTES} bytes).")
+                return resp.status_code, bytes(buf)
+        raise ValueError(f"Too many redirects (>{self.MAX_REDIRECTS}) while downloading PDF.")
+
     def download_pdf(self, paper: PaperMetadata) -> Path:
-        """Download the PDF for a paper with retry, `%PDF-` verification, and User-Agent header."""
+        """Download the PDF for a paper with per-hop SSRF validation, size cap, `%PDF-` check, and retry."""
         safe_filename = paper.paper_id.replace("/", "_")
         target_path = self.download_dir / f"{safe_filename}.pdf"
         if target_path.exists() and target_path.stat().st_size > 0:
@@ -332,19 +405,22 @@ class ArxivFetcher:
         for url in candidate_urls:
             for attempt in range(2):
                 try:
-                    with httpx.Client(follow_redirects=True, timeout=60.0, headers=headers) as client:
-                        response = client.get(url)
-                        if response.status_code == 429:
+                    with httpx.Client(follow_redirects=False, timeout=60.0, headers=headers) as client:
+                        status, content = self._fetch_pdf_bytes(client, url)
+                        if status == 429 or content is None:
+                            last_err = RuntimeError(f"HTTP 429 Too Many Requests from {url}")
                             time.sleep(2.5 * (attempt + 1))
                             continue
-                        response.raise_for_status()
-                        if not response.content.startswith(b"%PDF-"):
+                        if not content.startswith(b"%PDF-"):
                             logger.warning("Non-PDF payload returned from %s (likely rate-limit/HTML page).", url)
                             last_err = ValueError(f"Non-PDF response from {url}")
                             break
-                        target_path.write_bytes(response.content)
+                        target_path.write_bytes(content)
                         paper.local_pdf_path = str(target_path)
                         return target_path
+                except ValueError as exc:
+                    last_err = exc
+                    break
                 except httpx.HTTPStatusError as exc:
                     last_err = exc
                     if exc.response is not None and exc.response.status_code == 404:

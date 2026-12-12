@@ -13,11 +13,18 @@ from src.ingestion.pdf_parser import AcademicPDFParser
 from src.models.schemas import PaperMetadata
 
 
+_ARXIV_LIKE_ID = re.compile(r"^(?:\d{4}\.\d{4,5}|[A-Za-z\-]+(?:\.[A-Za-z]{2})?_\d{7})(?:v\d+)?$")
+
+
 def sanitize_local_paper_id(stem: str) -> str:
-    """Normalize local PDF stems into safe paper IDs (no spaces, brackets, slashes, or glob wildcards)."""
+    """Normalize local PDF stems into safe paper IDs (no spaces, brackets, slashes, or arXiv ID collision)."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (stem or "").strip())
     cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
-    return cleaned or "local_paper"
+    if not cleaned:
+        return "local_paper"
+    if _ARXIV_LIKE_ID.match(cleaned):
+        cleaned = f"local_{cleaned}"
+    return cleaned
 
 
 def infer_pdf_title(

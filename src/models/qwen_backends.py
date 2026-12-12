@@ -154,17 +154,17 @@ class QwenEmbedder:
         cache_dir = str(settings.models_cache_dir)
 
         if self.multimodal:
-            self._processor = transformers.AutoProcessor.from_pretrained(self.model_name, cache_dir=cache_dir, trust_remote_code=True)
+            self._processor = transformers.AutoProcessor.from_pretrained(self.model_name, cache_dir=cache_dir, trust_remote_code=settings.trust_remote_code)
             proc_tok = getattr(self._processor, "tokenizer", None)
             if proc_tok is not None:
                 proc_tok.padding_side = "left"
                 proc_tok.truncation_side = "left"
         else:
             self._tokenizer = transformers.AutoTokenizer.from_pretrained(
-                self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=True
+                self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=settings.trust_remote_code
             )
         self._model = transformers.AutoModel.from_pretrained(
-            self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=True
+            self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code
         )
         self._model.to(self._device)
         self._model.eval()
@@ -284,16 +284,16 @@ class QwenReranker:
         cache_dir = str(settings.models_cache_dir)
 
         if self.multimodal:
-            self._processor = transformers.AutoProcessor.from_pretrained(self.model_name, cache_dir=cache_dir, trust_remote_code=True)
+            self._processor = transformers.AutoProcessor.from_pretrained(self.model_name, cache_dir=cache_dir, trust_remote_code=settings.trust_remote_code)
             self._tokenizer = getattr(self._processor, "tokenizer", None)
             model_cls = getattr(transformers, "AutoModelForImageTextToText", transformers.AutoModelForCausalLM)
             try:
-                self._model = model_cls.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=True)
+                self._model = model_cls.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code)
             except Exception:
-                self._model = transformers.AutoModelForCausalLM.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=True)
+                self._model = transformers.AutoModelForCausalLM.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code)
         else:
-            self._tokenizer = transformers.AutoTokenizer.from_pretrained(self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=True)
-            self._model = transformers.AutoModelForCausalLM.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=True)
+            self._tokenizer = transformers.AutoTokenizer.from_pretrained(self.model_name, cache_dir=cache_dir, padding_side="left", trust_remote_code=settings.trust_remote_code)
+            self._model = transformers.AutoModelForCausalLM.from_pretrained(self.model_name, cache_dir=cache_dir, torch_dtype=self._dtype, trust_remote_code=settings.trust_remote_code)
 
         assert self._tokenizer is not None
         self._tokenizer.padding_side = "left"

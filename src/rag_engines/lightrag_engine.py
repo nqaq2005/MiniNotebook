@@ -158,8 +158,12 @@ def _detect_image_mime_and_b64(image_data: Any) -> Optional[Tuple[str, str]]:
         isinstance(image_data, str) and len(image_data) < 1024 and not image_data.startswith("data:") and "\n" not in image_data
     ):
         try:
-            p = Path(image_data).expanduser()
+            p = Path(image_data).expanduser().resolve()
+            allowed_roots = (settings.parsed_md_dir, settings.raw_pdf_dir, settings.lightrag_working_dir)
             if p.is_file():
+                if not any(p.is_relative_to(Path(r).resolve()) for r in allowed_roots):
+                    logger.warning("Refusing to read image outside data directories: %s", p)
+                    return None
                 raw = p.read_bytes()
                 if not raw:
                     return None

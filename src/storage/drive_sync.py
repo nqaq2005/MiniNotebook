@@ -210,10 +210,11 @@ class DriveSync:
     def _target_guard(target: SyncTarget) -> Any:
         return target.lock if target.lock is not None else contextlib.nullcontext()
 
-    def pull(self) -> SyncReport:
+    def pull(self, hooks: Optional[Dict[str, Any]] = None) -> SyncReport:
         """
         Restore newer or missing files from Google Drive (`remote_root/<target>`) into local targets.
-        Never deletes local files.
+        Never deletes local files. Optional `hooks` maps target name -> context manager entered
+        while holding the target lock, only when files will actually be copied.
         """
         report = SyncReport()
         with self._lock:
@@ -224,28 +225,35 @@ class DriveSync:
                         remote_files = self._iter_files(remote_dir)
                         if not remote_files:
                             continue
-                        target.local_path.mkdir(parents=True, exist_ok=True)
+                        to_copy: List[tuple] = []
                         for rel_str, rpath in remote_files.items():
                             lpath = target.local_path / rel_str
                             try:
                                 if not lpath.exists():
-                                    self._atomic_copy(rpath, lpath)
-                                    report.copied += 1
+                                    to_copy.append((rel_str, rpath, lpath))
                                     continue
-
                                 r_stat = rpath.stat()
                                 l_stat = lpath.stat()
                                 size_differs = r_stat.st_size != l_stat.st_size
                                 remote_newer_strict = r_stat.st_mtime_ns > l_stat.st_mtime_ns + MTIME_TOLERANCE_NS
                                 remote_newer_for_diff = r_stat.st_mtime_ns > l_stat.st_mtime_ns
-
                                 if (size_differs and remote_newer_for_diff) or remote_newer_strict:
-                                    self._atomic_copy(rpath, lpath)
-                                    report.copied += 1
+                                    to_copy.append((rel_str, rpath, lpath))
                                 else:
                                     report.skipped += 1
                             except OSError as exc:
                                 report.errors.append(f"pull {target.name}/{rel_str}: {exc}")
+                        if not to_copy:
+                            continue
+                        target.local_path.mkdir(parents=True, exist_ok=True)
+                        hook_cm = (hooks or {}).get(target.name) or contextlib.nullcontext()
+                        with hook_cm:
+                            for rel_str, rpath, lpath in to_copy:
+                                try:
+                                    self._atomic_copy(rpath, lpath)
+                                    report.copied += 1
+                                except OSError as exc:
+                                    report.errors.append(f"pull {target.name}/{rel_str}: {exc}")
                 except OSError as exc:
                     report.errors.append(f"pull {target.name}: {exc}")
 

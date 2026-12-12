@@ -129,14 +129,64 @@ class SectionAwareChunker:
 
         return sections
 
+    @staticmethod
+    def _tail_on_word_boundary(text: str, n: int) -> str:
+        if n <= 0 or not text:
+            return ""
+        tail = text[-n:]
+        if len(text) > n and not text[-n - 1].isspace():
+            m = re.search(r"\s", tail)
+            tail = tail[m.end():] if m else ""
+        return tail.lstrip()
+
+    def _slice_long_paragraph(self, para: str, effective_overlap: int) -> List[str]:
+        slices: List[str] = []
+        n = len(para)
+        start = 0
+        while start < n:
+            while start < n and para[start].isspace():
+                start += 1
+            if start >= n:
+                break
+            if n - start <= self.max_chars:
+                piece = para[start:].strip()
+                if piece:
+                    slices.append(piece)
+                break
+            end = start + self.max_chars
+            # Cut at the last whitespace within [start, end] so words are never split mid-way
+            cut = end
+            if end < n and not para[end].isspace():
+                sp = para.rfind(" ", start, end)
+                if sp > start:
+                    cut = sp
+            piece = para[start:cut].strip()
+            if piece:
+                slices.append(piece)
+            if cut >= n:
+                break
+            # Compute next start with word-aligned overlap, guaranteeing forward progress
+            if effective_overlap > 0:
+                ov_start = max(start + 1, cut - effective_overlap)
+                if ov_start > 0 and not para[ov_start - 1].isspace():
+                    sp_after = para.find(" ", ov_start, cut)
+                    nxt = sp_after + 1 if sp_after != -1 else cut
+                else:
+                    nxt = ov_start
+            else:
+                nxt = cut
+            if nxt <= start:
+                nxt = cut
+            start = nxt
+        return slices
+
     def _split_text_with_overlap(self, text: str) -> List[str]:
-        """Split long section text by paragraphs while respecting max_chars and overlap."""
+        """Split long section text by paragraphs while respecting max_chars and word-boundary overlap."""
         text = text.strip()
         if len(text) <= self.max_chars:
             return [text]
 
         effective_overlap = min(max(0, self.overlap_chars), max(0, self.max_chars - 1))
-        step = max(1, self.max_chars - effective_overlap)
 
         paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
         results: List[str] = []
@@ -149,20 +199,16 @@ class SectionAwareChunker:
             else:
                 if current:
                     results.append(current)
-                    overlap = current[-effective_overlap:] if effective_overlap > 0 else ""
+                    overlap = self._tail_on_word_boundary(current, effective_overlap)
                 else:
                     overlap = ""
 
                 if len(para) <= self.max_chars:
                     max_ov = self.max_chars - len(para) - 2
-                    if overlap and max_ov > 0:
-                        current = f"{overlap[-max_ov:]}\n\n{para}".strip()
-                    else:
-                        current = para
+                    ov_fit = self._tail_on_word_boundary(overlap, max_ov) if overlap and max_ov > 0 else ""
+                    current = f"{ov_fit}\n\n{para}".strip() if ov_fit else para
                 else:
-                    # Single paragraph exceeds max_chars: slice cleanly within max_chars
-                    for i in range(0, len(para), step):
-                        results.append(para[i : i + self.max_chars])
+                    results.extend(self._slice_long_paragraph(para, effective_overlap))
                     current = ""
 
         if current:

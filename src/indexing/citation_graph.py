@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -7,6 +8,8 @@ import networkx as nx
 
 from src.config import settings
 from src.models.schemas import PaperMetadata
+
+logger = logging.getLogger(__name__)
 
 
 class CitationGraphStore:
@@ -122,12 +125,21 @@ class CitationGraphStore:
         """Load the citation graph from JSON (compatible with both 'links' and 'edges' schemas)."""
         with self._lock:
             if self.graph_path and self.graph_path.exists():
-                raw = json.loads(self.graph_path.read_text(encoding="utf-8"))
-                edge_key = "edges" if "edges" in raw else "links"
                 try:
-                    self.graph = nx.node_link_graph(raw, directed=True, edges=edge_key)
-                except TypeError:
-                    self.graph = nx.node_link_graph(raw, directed=True)
+                    raw = json.loads(self.graph_path.read_text(encoding="utf-8"))
+                    edge_key = "edges" if "edges" in raw else "links"
+                    try:
+                        self.graph = nx.node_link_graph(raw, directed=True, edges=edge_key)
+                    except TypeError:
+                        self.graph = nx.node_link_graph(raw, directed=True)
+                except (ValueError, KeyError, TypeError, AttributeError, nx.NetworkXError) as exc:
+                    corrupt_backup = self.graph_path.with_suffix(".json.corrupt")
+                    logger.warning("Corrupt citation graph at '%s' (%s); backing up to '%s' and resetting.", self.graph_path, exc, corrupt_backup)
+                    try:
+                        self.graph_path.replace(corrupt_backup)
+                    except OSError:
+                        pass
+                    self.graph = nx.DiGraph()
             else:
                 self.graph = nx.DiGraph()
 

@@ -26,6 +26,13 @@ function formatInlineCitations(htmlStr) {
   });
 }
 
+function renderAnswerHtml(text) {
+  const html = formatInlineCitations(marked.parse(String(text ?? '')));
+  return window.DOMPurify
+    ? DOMPurify.sanitize(html, { ADD_ATTR: ['data-paper-id'] })
+    : escapeHtml(html);
+}
+
 function clearConversation() {
   const r = document.getElementById('qa-results'); if (r) r.innerHTML = '';
   document.getElementById('notebook-overview')?.classList.remove('hidden');
@@ -150,7 +157,7 @@ function createStreamingCard(question) {
     renderTimer = setTimeout(() => requestAnimationFrame(() => {
       renderPending = false; lastRenderTime = performance.now();
       const stick = nearBottom();
-      $('answer').innerHTML = formatInlineCitations(renderMarkdown(answerText)) +
+      $('answer').innerHTML = renderAnswerHtml(answerText) +
         '<span class="inline-block w-1.5 h-4 align-middle animate-pulse ml-0.5" style="background: var(--accent)"></span>';
       if (thinkingText) $('thinking').textContent = thinkingText;
       if (stick && scrollArea) scrollArea.scrollTop = scrollArea.scrollHeight;
@@ -224,7 +231,7 @@ function createStreamingCard(question) {
     },
     finish() {
       clearTimeout(renderTimer); renderTimer = null; renderPending = false; // Prevent stale cursor after done (Bug 33)
-      $('answer').innerHTML = answerText ? formatInlineCitations(renderMarkdown(answerText)) : `<div class="text-xs t-faint">${t('Chưa có câu trả lời.')}</div>`;
+      $('answer').innerHTML = answerText ? renderAnswerHtml(answerText) : `<div class="text-xs t-faint">${t('Chưa có câu trả lời.')}</div>`;
       if (thinkingText) {
         const cnt = thinkingText.length.toLocaleString();
         $('thinking').textContent = thinkingText;
@@ -235,4 +242,4 @@ function createStreamingCard(question) {
   };
 }
 
-Object.assign(window, { renderMarkdown, setAskButtonMode, formatInlineCitations, clearConversation, submitQuestion, createStreamingCard });
+Object.assign(window, { renderMarkdown, renderAnswerHtml, setAskButtonMode, formatInlineCitations, clearConversation, submitQuestion, createStreamingCard });

@@ -1,9 +1,11 @@
 from collections import defaultdict
+import contextlib
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import hashlib
 import hmac
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -67,7 +69,17 @@ async def lifespan(_app: FastAPI):
         drive_sync.flush()
 
 
-app = FastAPI(title="MiniNotebook API", description="NotebookLM-Style AI Research Assistant & Markdown Workspace", version="0.3.0", lifespan=lifespan)
+logger = logging.getLogger(__name__)
+_auth_enabled = bool((getattr(settings, "api_auth_token", "") or "").strip())
+app = FastAPI(
+    title="MiniNotebook API",
+    description="NotebookLM-Style AI Research Assistant & Markdown Workspace",
+    version="0.3.0",
+    lifespan=lifespan,
+    docs_url=None if _auth_enabled else "/docs",
+    redoc_url=None,
+    openapi_url=None if _auth_enabled else "/openapi.json",
+)
 @app.middleware("http")
 async def _api_auth_middleware(request: Request, call_next):
     expected = (getattr(settings, "api_auth_token", "") or "").strip()
@@ -245,7 +257,7 @@ def _prepare_ask(req: AskRequest):
     try:
         llm_client = _build_llm_client(req)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     lang = req.language or getattr(settings, "llm_language", "vi")
     return question, lang, llm_client
 
@@ -308,7 +320,7 @@ def ingest_papers(req: IngestRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi tải hoặc lập chỉ mục từ ArXiv: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Lỗi tải hoặc lập chỉ mục từ ArXiv: {str(e)}") from e
 
 
 @app.post("/api/upload")
@@ -344,8 +356,8 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
         if isinstance(exc, HTTPException):
             raise
         if isinstance(exc, ValueError):
-            raise HTTPException(status_code=400, detail=str(exc))
-        raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}")
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}") from exc
     _trigger_drive_sync()
     return info
 
@@ -368,7 +380,7 @@ def delete_paper(paper_id: str):
     try:
         validate_paper_id(paper_id)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not _paper_exists(paper_id):
         raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
     removed_chunks = _active_ingestor().delete_paper(paper_id)
@@ -388,24 +400,36 @@ def sync_push():
 def sync_pull():
     if drive_sync is None:
         raise HTTPException(status_code=400, detail="DriveSync is not enabled (set DRIVE_SYNC_DIR).")
-    if vector_store is not None:
+    reload_errors: List[str] = []
+
+    @contextlib.contextmanager
+    def _vector_store_paused():
         vector_store.close()
-    try:
-        rep = drive_sync.pull()
-    finally:
-        if vector_store is not None:
-            vector_store.reopen()
+        try:
+            yield
+        finally:
+            try:
+                vector_store.reopen()
+            except Exception as exc:
+                logger.exception("Failed to reopen vector_store after sync_pull")
+                reload_errors.append(f"reopen vector_store: {exc}")
+
+    hooks = {"vector_db": _vector_store_paused()} if vector_store is not None else None
+    rep = drive_sync.pull(hooks=hooks)
     if rep.ok:
-        for target, method in (
-            (citation_graph, "load"),
-            (lightrag_engine, "_load_sidecar"),
+        for name, target, method in (
+            ("citation_graph", citation_graph, "load"),
+            ("lightrag_engine", lightrag_engine, "_load_sidecar"),
         ):
             fn = getattr(target, method, None) if target is not None else None
             if callable(fn):
                 try:
                     fn()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.exception("Failed to reload %s after sync_pull", name)
+                    reload_errors.append(f"reload {name}: {exc}")
+    if reload_errors:
+        rep.errors.extend(reload_errors)
     return {"ok": rep.ok, **asdict(rep)}
 
 

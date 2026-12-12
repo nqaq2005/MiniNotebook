@@ -74,7 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ask = sub.add_parser("ask", parents=[common], help="Ask a literature review question")
     p_ask.add_argument("--question", "-q", required=True, help="Research question to ask")
     p_ask.add_argument("--mode", choices=["hybrid", "dense", "sparse", "local", "global", "mix", "naive"], default="hybrid")
-    p_ask.add_argument("--provider", choices=["gemini", "custom"], default=None)
+    p_ask.add_argument("--provider", choices=["gemini", "openai", "deepseek", "groq", "openrouter", "ollama", "together", "mistral", "custom"], default=None)
     p_ask.add_argument("--base-url", default=None)
     p_ask.add_argument("--model", default=None)
     p_ask.add_argument("--reasoning-effort", default=None, choices=["low", "medium", "high", "off"])
@@ -150,12 +150,16 @@ def main():
     elif args.command == "ask":
         lang = getattr(args, "language", "vi")
         llm_kw = dict(provider=args.provider, base_url=args.base_url, model_name=args.model, reasoning_effort=args.reasoning_effort)
-        if engine_choice == "lightrag":
-            with _open_lightrag() as engine:
-                response = engine.run(args.question, language=lang, mode=args.mode, llm_client=LLMClient(**llm_kw))
-        else:
-            _, _, _, agent = build_components(search_mode=args.mode, **llm_kw)
-            response = agent.run(args.question, language=lang)
+        try:
+            if engine_choice == "lightrag":
+                client = LLMClient(**llm_kw)
+                with _open_lightrag() as engine:
+                    response = engine.run(args.question, language=lang, mode=args.mode, llm_client=client)
+            else:
+                _, _, _, agent = build_components(search_mode=args.mode, **llm_kw)
+                response = agent.run(args.question, language=lang)
+        except ValueError as exc:
+            raise SystemExit(f"Error: {exc}") from None
         print("\n=== DECOMPOSED SUB-QUERIES ===")
         for sq in response.sub_queries:
             print(f" - {sq}")

@@ -247,9 +247,15 @@ class LLMClient:
         if host.endswith(".internal") and not allow_private:
             raise ValueError("Access to internal hostnames is forbidden.")
 
+        cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+
         def _check_ip(ip_obj) -> None:
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+                ip_obj = ip_obj.ipv4_mapped
             if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or (ip_obj.is_reserved and not ip_obj.is_loopback):
                 raise ValueError("Access to link-local / metadata IP addresses is forbidden.")
+            if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat_net and not allow_private:
+                raise ValueError("Access to private or loopback IP addresses is forbidden.")
             if not allow_private and (ip_obj.is_private or ip_obj.is_loopback):
                 raise ValueError("Access to private or loopback IP addresses is forbidden.")
 
@@ -272,8 +278,10 @@ class LLMClient:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError:
-            return
+        except OSError as exc:
+            if allow_private:
+                return
+            raise ValueError(f"Cannot resolve LLM base_url host '{host}'.") from exc
         for info in infos:
             addr = info[4][0]
             try:
@@ -487,6 +495,8 @@ class LLMClient:
             return None
         try:
             text = "".join(t for kind, t in self.stream(prompt, temperature, system) if kind == "token").strip()
+            if "</think>" in text:
+                text = text.rsplit("</think>", 1)[-1].strip()
             return text or None
         except Exception:
             return None
@@ -764,6 +774,8 @@ class AgentNodes:
             state["llm_ms"] = round((time.perf_counter() - t0) * 1000)
 
             answer = "".join(answer_parts).strip()
+            if "</think>" in answer:
+                answer = answer.rsplit("</think>", 1)[-1].strip()
             if answer:
                 state["draft_answer"] = answer
                 return

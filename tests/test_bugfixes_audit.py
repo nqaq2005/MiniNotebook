@@ -346,10 +346,12 @@ def test_audit_sync_pull_reloads_graph_and_vector_store_without_attribute_error(
     ])
 
     class _FakeSync:
-        def pull(self):
-            # Simulate Drive pull removing graph file and removing c1 from Qdrant
-            (tmp_path / "graph.json").unlink(missing_ok=True)
-            vs.client.delete(collection_name=vs.collection_name, points_selector=[vs._chunk_id_to_uuid("c1")])
+        def pull(self, hooks=None):
+            import contextlib
+            cm = (hooks or {}).get("vector_db") or contextlib.nullcontext()
+            with cm:
+                (tmp_path / "graph.json").unlink(missing_ok=True)
+                vs.client.delete(collection_name=vs.collection_name, points_selector=[vs._chunk_id_to_uuid("c1")])
             return SyncReport()
 
     monkeypatch.setattr(srv, "drive_sync", _FakeSync())
@@ -706,3 +708,119 @@ def test_poc_v4_docker_internal_vlm_url_cors_on_401_and_exact_page_cleanup(tmp_p
     assert not (parsed_dir / "paper.md").exists()
     assert not (parsed_dir / "paper_page12.md").exists()
     assert (parsed_dir / "paper_page_notes.md").exists()
+
+
+def test_poc_v5_ssrf_cgnat_ipv4_mapped_dns_fail_closed(monkeypatch):
+    """SSRF validator blocks IPv4-mapped IPv6, CGNAT 100.64.0.0/10, and fails closed on DNS errors."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "allow_private_llm_urls", False)
+    monkeypatch.setattr(settings, "llm_base_url", "")
+    monkeypatch.setattr(settings, "vlm_base_url", "")
+
+    for bad_url in (
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]:6333/collections",
+        "http://100.64.0.1:8080/v1",
+        "http://nonexistent-host-xyz.invalid/v1",
+    ):
+        with pytest.raises(ValueError):
+            LLMClient(provider="custom", base_url=bad_url)
+
+
+def test_poc_v5_arxiv_redirect_ssrf_size_cap_and_429(tmp_path: Path):
+    """PDF downloader validates redirect hops, enforces MAX_PDF_BYTES, and reports 429 cleanly."""
+    fetcher = ArxivFetcher(download_dir=tmp_path)
+
+    # 1. Redirect to private IP blocked
+    def redir_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "arxiv.org":
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:6333/secret"})
+        return httpx.Response(200, content=b"%PDF-1.4")
+
+    with httpx.Client(follow_redirects=False, transport=httpx.MockTransport(redir_handler)) as cli:
+        with pytest.raises(ValueError, match="Forbidden"):
+            fetcher._fetch_pdf_bytes(cli, "https://arxiv.org/pdf/2305.14314.pdf")
+
+    # 2. Size cap enforced
+    orig_cap = ArxivFetcher.MAX_PDF_BYTES
+    ArxivFetcher.MAX_PDF_BYTES = 16
+    try:
+        with httpx.Client(
+            follow_redirects=False,
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"%PDF-" + b"x" * 100)),
+        ) as cli:
+            with pytest.raises(ValueError, match="maximum allowed size"):
+                fetcher._fetch_pdf_bytes(cli, "https://arxiv.org/pdf/2305.14314.pdf")
+    finally:
+        ArxivFetcher.MAX_PDF_BYTES = orig_cap
+
+    # 3. 429 returns (429, None) cleanly
+    with httpx.Client(
+        follow_redirects=False,
+        transport=httpx.MockTransport(lambda r: httpx.Response(429)),
+    ) as cli:
+        status, body = fetcher._fetch_pdf_bytes(cli, "https://arxiv.org/pdf/2305.14314.pdf")
+        assert status == 429 and body is None
+
+
+def test_poc_v5_arxiv_collision_corrupt_graph_image_sandbox_and_trust_remote_code(tmp_path: Path, monkeypatch):
+    """Verify arXiv-like upload prefix, corrupt graph backup, image path sandbox, and trust_remote_code default."""
+    from src.config import settings
+    from src.rag_engines.lightrag_engine import _detect_image_mime_and_b64
+
+    # 1. Upload arXiv-ID collision prevention
+    assert sanitize_local_paper_id("2305.14314") == "local_2305.14314"
+    assert sanitize_local_paper_id("2305.14314v2") == "local_2305.14314v2"
+    assert sanitize_local_paper_id("my_notes") == "my_notes"
+
+    # 2. Corrupt graph.json backed up instead of crashing
+    bad_graph = tmp_path / "graph.json"
+    bad_graph.write_text("{corrupt json", encoding="utf-8")
+    cg = CitationGraphStore(graph_path=bad_graph)
+    assert cg.graph.number_of_nodes() == 0
+    assert (tmp_path / "graph.json.corrupt").exists()
+
+    # 3. Image path outside data dirs rejected; inside parsed_md_dir accepted
+    outside_img = tmp_path / "outside.png"
+    outside_img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    inside_dir = tmp_path / "parsed_md"
+    inside_dir.mkdir()
+    inside_img = inside_dir / "fig1.png"
+    inside_img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    monkeypatch.setattr(settings, "parsed_md_dir", inside_dir)
+    monkeypatch.setattr(settings, "raw_pdf_dir", tmp_path / "raw_pdfs")
+    monkeypatch.setattr(settings, "lightrag_working_dir", tmp_path / "lr")
+
+    assert _detect_image_mime_and_b64(str(outside_img)) is None
+    res_in = _detect_image_mime_and_b64(str(inside_img))
+    assert res_in is not None and res_in[0] == "image/png"
+
+    # 4. trust_remote_code defaults to False
+    assert settings.trust_remote_code is False
+
+
+def test_poc_v5_chunker_word_boundaries_and_no_lost_words():
+    """Chunker never cuts words mid-way, never exceeds max_chars, and preserves every word."""
+    import random
+
+    rng = random.Random(42)
+    vocab = ["transformer", "attention", "quantization", "gradient", "LoRA", "benchmark", "neural", "matrix", "layer", "token"]
+    for _ in range(200):
+        max_c = rng.randint(40, 140)
+        ov_c = rng.randint(0, max_c - 10)
+        chunker = SectionAwareChunker(max_chars=max_c, overlap_chars=ov_c)
+        paras = [" ".join(rng.choices(vocab, k=rng.randint(5, 45))) for _ in range(rng.randint(1, 5))]
+        text = "\n\n".join(paras)
+        chunks = chunker._split_text_with_overlap(text)
+        assert chunks
+        all_words = set(text.split())
+        chunk_words = set()
+        for ch in chunks:
+            assert len(ch) <= max_c
+            words = ch.split()
+            for w in words:
+                assert w in all_words, f"Mid-word fragment detected: {w!r}"
+            chunk_words.update(words)
+        assert chunk_words == all_words

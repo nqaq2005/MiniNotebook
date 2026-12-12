@@ -51,7 +51,7 @@ class HashingEmbedder:
         if not tokens:
             return vec
         for tok in tokens:
-            digest = hashlib.md5(tok.encode("utf-8")).digest()
+            digest = hashlib.md5(tok.encode("utf-8"), usedforsecurity=False).digest()
             idx = int.from_bytes(digest[:4], "little") % self._dim
             sign = 1.0 if (digest[4] % 2 == 0) else -1.0
             vec[idx] += sign

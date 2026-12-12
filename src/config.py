@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     cors_allow_origins: str = "http://localhost:8000,http://127.0.0.1:8000"
     # Allow client-supplied private/loopback LLM URLs beyond server-configured LLM_BASE_URL / Ollama
     allow_private_llm_urls: bool = False
+    trust_remote_code: bool = False
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),
