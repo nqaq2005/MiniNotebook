@@ -34,6 +34,27 @@ const Api = {
     return data;
   },
 
+  async getJob(jobId) {
+    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { headers: _authHeaders() });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    return data;
+  },
+
+  async pollJob(jobId, onUpdate, intervalMs = 2000) {
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, intervalMs));
+      const job = await this.getJob(jobId);
+      if (typeof onUpdate === 'function') onUpdate(job);
+      if (job.status === 'completed') return job.result || {};
+      if (job.status === 'failed') {
+        const err = new Error(job.error || 'Tác vụ chạy nền thất bại.');
+        err.status = job.status_code || 500;
+        throw err;
+      }
+    }
+  },
+
   async ingestArxiv(query, maxPapers) {
     const res = await fetch('/api/ingest', {
       method: 'POST',
@@ -45,6 +66,18 @@ const Api = {
     return data;
   },
 
+  async ingestArxivAsync(query, maxPapers, onUpdate) {
+    const res = await fetch('/api/ingest/async', {
+      method: 'POST',
+      headers: _authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ query, max_papers: maxPapers })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    if (typeof onUpdate === 'function') onUpdate(data);
+    return await this.pollJob(data.job_id, onUpdate);
+  },
+
   async uploadPdf(formData) {
     const res = await fetch('/api/upload', {
       method: 'POST',
@@ -54,6 +87,18 @@ const Api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw _apiError(data, res.status);
     return data;
+  },
+
+  async uploadPdfAsync(formData, onUpdate) {
+    const res = await fetch('/api/upload/async', {
+      method: 'POST',
+      headers: _authHeaders(),
+      body: formData
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    if (typeof onUpdate === 'function') onUpdate(data);
+    return await this.pollJob(data.job_id, onUpdate);
   },
 
   async deletePaper(paperId) {

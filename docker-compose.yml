@@ -1,3 +1,17 @@
+# =====================================================================
+# MiniNotebook Local Docker Compose
+#
+# Quick start (Gemini / OpenAI / Host Ollama):
+#   cp .env.example .env   # then set GEMINI_API_KEY (or LLM_PROVIDER=ollama)
+#   docker compose up -d --build
+#
+# Quick start with bundled Ollama inside Docker (100% offline/local):
+#   docker compose --profile ollama up -d --build
+#   docker exec -it mininotebook_ollama ollama pull hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M
+#
+# With NVIDIA GPU (requires nvidia-container-toolkit):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d --build
+# =====================================================================
 services:
   app:
     build:
@@ -6,6 +20,11 @@ services:
     container_name: mininotebook_app
     ports:
       - "${BIND_HOST:-127.0.0.1}:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
     environment:
       - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
       - LLM_MODEL=${LLM_MODEL:-gemini-2.5-flash}
@@ -18,9 +37,11 @@ services:
       - RAG_ENGINE=lightrag
       - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-fastembed}
       - RERANKER_BACKEND=${RERANKER_BACKEND:-fastembed}
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-intfloat/multilingual-e5-large}
       - RERANKER_MODEL=${RERANKER_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
       - LIGHTRAG_QUERY_MODE=${LIGHTRAG_QUERY_MODE:-hybrid}
+      - ARXIV_PREFER_HTML=${ARXIV_PREFER_HTML:-true}
+      - ARXIV_HTML_DOWNLOAD_IMAGES=${ARXIV_HTML_DOWNLOAD_IMAGES:-true}
       - VLM_MODEL=${VLM_MODEL:-}
       - VLM_BASE_URL=${VLM_BASE_URL:-}
       - DRIVE_SYNC_DIR=${DRIVE_SYNC_DIR:-}
@@ -34,3 +55,25 @@ services:
       - ./data/citation_graph:/app/data/citation_graph
       - ./data/lightrag_storage:/app/data/lightrag_storage
     restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: mininotebook_ollama
+    profiles: ["ollama"]
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:11434:11434"
+    environment:
+      - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-16384}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-10m}
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  ollama_models:

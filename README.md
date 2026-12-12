@@ -44,9 +44,19 @@ Docker Compose đóng gói ứng dụng **FastAPI Web App** cùng lưu trữ đ�
 # 1. Tạo tệp cấu hình từ tệp mẫu
 cp .env.example .env
 
-# 2. Build và khởi động dịch vụ
-docker compose up -d
+# 2a. Chạy với Gemini / OpenAI / Ollama cài sẵn trên máy host:
+docker compose up -d --build
+
+# 2b. Chạy 100% cục bộ kèm Ollama đóng gói sẵn trong Docker (context 16384):
+#     Đặt LLM_PROVIDER=ollama và LLM_BASE_URL=http://ollama:11434/v1 trong .env
+docker compose --profile ollama up -d --build
+docker exec -it mininotebook_ollama ollama pull hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M
+
+# 2c. Nếu máy có GPU NVIDIA (đã cài nvidia-container-toolkit):
+docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d --build
 ```
+
+*(Nếu dùng Ollama cài trực tiếp trên máy host, hãy khởi chạy Ollama với `OLLAMA_CONTEXT_LENGTH=16384` và đặt `LLM_BASE_URL=http://host.docker.internal:11434/v1` trong `.env`.)*
 
 Sau khi khởi động, truy cập các địa chỉ sau:
 
@@ -130,7 +140,9 @@ python cli.py eval
 
 ### 2. Phân tích tài liệu đa phương thức & Phân đoạn theo mục
 
-- **RAG-Anything + MinerU + VLM** (có fallback về `PyMuPDF4LLM` + `RapidOCR`): trích xuất văn bản, hình ảnh (kể cả hình không có caption), bảng biểu và công thức toán học.
+- **ArXiv HTML-first (`ArxivHTMLParser`)**: ưu tiên bóc tách trực tiếp HTML LaTeXML tại `https://arxiv.org/html/{id}` (giữ nguyên cấu trúc mục, LaTeX, bảng Markdown và tải hình vẽ cho VLM), tự động fallback sang PDF khi bài báo chưa có bản HTML (`ARXIV_PREFER_HTML=true`).
+- **RAG-Anything + MinerU + VLM** (có fallback về `PyMuPDF4LLM` + `RapidOCR`): trích xuất văn bản, hình ảnh (kể cả hình không có caption), bảng biểu và công thức toán học từ PDF.
+- **Chạy nền bất đồng bộ (Async Job + Polling)**: Web UI nạp bài báo qua `/api/ingest/async`, `/api/upload/async` và theo dõi tiến độ tại `/api/jobs/{job_id}`, loại bỏ lỗi timeout `HTTP 524` khi đi qua reverse proxy / Cloudflare Tunnel.
 - **`SectionAwareChunker`**: phân đoạn theo cấu trúc mục học thuật (`Abstract`, `Introduction`, `Methodology`, `Experiments`, `Conclusion`), tự động loại bỏ nhiễu từ phần `References`/`Bibliography` và lưu đường dẫn ảnh hình vẽ trên metadata của chunk.
 - **Nguồn nạp tài liệu**: nạp từ **ArXiv** theo từ khóa/ID (tự động chuyển sang **OpenAlex** khi gặp giới hạn 429) hoặc tải trực tiếp tệp PDF cục bộ.
 

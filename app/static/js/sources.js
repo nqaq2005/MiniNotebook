@@ -53,7 +53,7 @@ function inspectSourcePaper(paperId) {
   }
   const isArxiv = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})$/i.test(p.paper_id);
   const linksHtml = isArxiv
-    ? `<div class="flex gap-2 pt-1"><a href="https://arxiv.org/abs/${p.paper_id}" target="_blank" class="btn-outline !py-1.5 !text-xs">ArXiv ↗</a><a href="https://arxiv.org/pdf/${p.paper_id}.pdf" target="_blank" class="btn-outline !py-1.5 !text-xs">PDF ↗</a></div>` : '';
+    ? `<div class="flex gap-2 pt-1"><a href="https://arxiv.org/abs/${p.paper_id}" target="_blank" class="btn-outline !py-1.5 !text-xs">ArXiv ↗</a><a href="https://arxiv.org/html/${p.paper_id}" target="_blank" class="btn-outline !py-1.5 !text-xs">HTML ↗</a><a href="https://arxiv.org/pdf/${p.paper_id}.pdf" target="_blank" class="btn-outline !py-1.5 !text-xs">PDF ↗</a></div>` : '';
   const sectionsHtml = (p.sections || []).map(s => `<span class="chip font-mono !text-[11px] mr-1.5 mb-1.5">${escapeHtml(s)}</span>`).join('');
   openDrawer(`${t('Hướng dẫn nguồn')} • ${p.paper_id}`, `
     <div class="space-y-3">
@@ -76,10 +76,17 @@ async function ingestFromArxiv() {
   if (!query) return;
   const isEn = window.currentLanguage === 'en';
   btn.disabled = true; btn.textContent = t('Đang tải & phân tích PDF...');
-  _setIngestStatus(msg, isEn ? `Searching for '${query}' on ArXiv & OpenAlex...` : `Đang tìm '${query}' trên ArXiv & OpenAlex...`);
+  _setIngestStatus(msg, isEn ? `Searching for '${query}' on ArXiv (HTML-first) & OpenAlex...` : `Đang tìm '${query}' trên ArXiv (ưu tiên HTML) & OpenAlex...`);
 
   try {
-    const data = await Api.ingestArxiv(query, maxPapers);
+    const data = await Api.ingestArxivAsync(query, maxPapers, job => {
+      if (job.status === 'queued' || job.status === 'running') {
+        const sec = Math.round(job.elapsed_seconds || 0);
+        _setIngestStatus(msg, isEn
+          ? `Indexing '${query}' in background... (${sec}s)`
+          : `Đang tải & lập chỉ mục '${query}' chạy nền... (${sec}s)`);
+      }
+    });
     if (!data.papers_ingested) {
       const err0 = data.failed?.[0] ? `${data.failed[0].paper_id}: ${data.failed[0].error}` : '';
       _setIngestStatus(msg, isEn
@@ -103,6 +110,7 @@ async function uploadLocalPdf() {
   const fileInput = document.getElementById('pdf-file'), titleInput = document.getElementById('pdf-title');
   const msg = document.getElementById('ingest-msg'), btn = document.getElementById('btn-do-upload');
   if (!fileInput.files.length) return;
+  const isEn = window.currentLanguage === 'en';
   const formData = new FormData();
   formData.append('file', fileInput.files[0]);
   if (titleInput.value.trim()) formData.append('title', titleInput.value.trim());
@@ -110,8 +118,15 @@ async function uploadLocalPdf() {
   btn.disabled = true; btn.textContent = t('Đang phân tích PDF...');
   _setIngestStatus(msg, t('Đang phân tích bố cục PDF & lập chỉ mục...'));
   try {
-    const data = await Api.uploadPdf(formData);
-    _setIngestStatus(msg, window.currentLanguage === 'en' ? `✓ Added '${data.title}' (${data.chunks_indexed} chunks)` : `✓ Đã thêm '${data.title}' (${data.chunks_indexed} phân đoạn)`, 'var(--ok)');
+    const data = await Api.uploadPdfAsync(formData, job => {
+      if (job.status === 'queued' || job.status === 'running') {
+        const sec = Math.round(job.elapsed_seconds || 0);
+        _setIngestStatus(msg, isEn
+          ? `Parsing PDF & indexing in background... (${sec}s)`
+          : `Đang phân tích PDF & lập chỉ mục chạy nền... (${sec}s)`);
+      }
+    });
+    _setIngestStatus(msg, isEn ? `✓ Added '${data.title}' (${data.chunks_indexed} chunks)` : `✓ Đã thêm '${data.title}' (${data.chunks_indexed} phân đoạn)`, 'var(--ok)');
     fileInput.value = ''; titleInput.value = '';
     await loadStats();
     setTimeout(closeAddSourceModal, 900);

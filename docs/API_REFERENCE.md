@@ -208,3 +208,12 @@ Mọi lệnh (trừ `sync`) đều tự động `drive_sync.pull()` lúc mở v�
 | `python cli.py stats` | *(không)* | In JSON thống kê LightRAG, embedder, reranker và Citation Graph. |
 | `python cli.py eval` | *(không)* | Tạo benchmark động từ các bài báo hiện có và chạy ablation study so sánh các chế độ truy xuất LightRAG (`naive`, `local`, `global`, `hybrid`). |
 | `python cli.py sync <action>` | `pull \| push \| status`, `--allow-delete` (cho `push`) | Đồng bộ thủ công hoặc xem trạng thái `DriveSync`. |
+
+### Async Background Ingestion Jobs (v13)
+
+| Method & Path | Status | Description |
+| :--- | :--- | :--- |
+| `POST /api/ingest/async` | `202 Accepted` | Enqueue ArXiv topic/ID ingestion (`IngestRequest`) in background; returns `{job_id, status, stage, ...}`. |
+| `POST /api/upload/async` | `202 Accepted` | Validate & enqueue local PDF upload (`multipart/form-data`) in background; returns `{job_id, status, stage, ...}`. |
+| `GET /api/jobs/{job_id}` | `200 OK` / `404` | Poll job state (`queued` / `running` / `completed` / `failed`), `elapsed_seconds`, `result`, or `error` & `status_code`. |
+| `GET /api/jobs` | `200 OK` | List up to 50 recent background jobs (newest first). |

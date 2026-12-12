@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Optional
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -9,12 +10,12 @@ for _var in ("NO_PROXY", "no_proxy"):
     _cur = os.environ.get(_var, "")
     if _cur:
         tokens = [t.strip() for t in _cur.split(",") if t.strip()]
-        for h in ("localhost", "127.0.0.1", "host.docker.internal"):
+        for h in ("localhost", "127.0.0.1", "host.docker.internal", "ollama"):
             if h not in tokens:
                 tokens.append(h)
         os.environ[_var] = ",".join(tokens)
     else:
-        os.environ[_var] = "localhost,127.0.0.1,host.docker.internal"
+        os.environ[_var] = "localhost,127.0.0.1,host.docker.internal,ollama"
 
 # Suppress TensorFlow/oneDNN stderr info banners that raganything/MinerU misclassifies as errors
 os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
@@ -33,7 +34,7 @@ class Settings(BaseSettings):
     custom_api_key: str = ""
 
     # Model & Custom Endpoint Settings
-    # llm_provider: "gemini" or "custom" (OpenAI-compatible /v1/chat/completions, Ollama, vLLM, OpenRouter, Proxy)
+    # llm_provider: "gemini", "ollama", or "custom" (OpenAI-compatible /v1/chat/completions: Ollama, vLLM, LiteLLM, OpenRouter)
     llm_provider: str = "gemini"
     llm_model: str = "gemini-2.5-flash"
     llm_base_url: str = ""
@@ -50,7 +51,7 @@ class Settings(BaseSettings):
     embedding_model: str = "intfloat/multilingual-e5-large"
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
 
-    # v2 Engine & Model Backends (backward-compatible with v1 defaults)
+    # Engine & Model Backends
     # Active RAG engine (LightRAG + RAG-Anything Multimodal Graph-RAG)
     rag_engine: str = "lightrag"
     # embedding_backend / reranker_backend: "fastembed" (ONNX CPU), "qwen" (Qwen3 text), "qwen_vl" (Qwen3-VL multimodal)
@@ -62,10 +63,15 @@ class Settings(BaseSettings):
     # LightRAG + RAG-Anything Settings
     lightrag_working_dir: Path = BASE_DIR / "data" / "lightrag_storage"
     lightrag_query_mode: str = "hybrid"  # "local", "global", "hybrid", "mix", "naive"
+    # None => auto (0 for local Ollama to avoid 2x LLM calls & context overflow, 1 for cloud APIs)
+    lightrag_max_gleaning: Optional[int] = None
     rag_anything_parser: str = "mineru"  # "mineru" or "docling"
     rag_anything_enable_image: bool = True
     rag_anything_enable_table: bool = True
     rag_anything_enable_equation: bool = True
+    # ArXiv HTML-first ingestion (faster & cleaner LaTeX/tables than PDF OCR; auto-falls back to PDF)
+    arxiv_prefer_html: bool = True
+    arxiv_html_download_images: bool = True
     # Dedicated VLM overrides for image/chart understanding (empty => reuse llm_model / llm_base_url)
     vlm_model: str = ""
     vlm_base_url: str = ""

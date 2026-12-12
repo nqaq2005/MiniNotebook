@@ -61,6 +61,7 @@ def test_old_style_id_ingestion_and_marker_retrieval(tmp_path: Path):
 
         engine.fetcher.enrich_citations_openalex = lambda p: p  # type: ignore[method-assign]
         engine.fetcher.download_pdf = lambda p: dummy_pdf  # type: ignore[method-assign]
+        engine.html_parser.fetch_and_parse = lambda *a, **kw: None  # type: ignore[method-assign]
         engine.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [  # type: ignore[method-assign]
             {
                 "page": 1,

@@ -24,6 +24,7 @@ from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
 from src.indexing.vector_store import EmbedderProtocol, get_default_embedder, tokenize_scientific_text
 from src.ingestion.arxiv_fetcher import ArxivFetcher
+from src.ingestion.arxiv_html_parser import ArxivHTMLParser, is_arxiv_paper_id
 from src.ingestion.chunker import SectionAwareChunker
 from src.ingestion.pdf_parser import AcademicPDFParser
 from src.ingestion.pipeline import cleanup_paper_disk_files, infer_pdf_title, sanitize_local_paper_id
@@ -201,6 +202,7 @@ class LightRAGEngine:
         llm_client: Optional[LLMClient] = None,
         fetcher: Optional[ArxivFetcher] = None,
         parser: Optional[AcademicPDFParser] = None,
+        html_parser: Optional[ArxivHTMLParser] = None,
         chunker: Optional[SectionAwareChunker] = None,
         lightrag_instance: Optional[Any] = None,
         rag_anything_instance: Optional[Any] = None,
@@ -216,6 +218,7 @@ class LightRAGEngine:
         self.llm_client: LLMClient = llm_client or LLMClient(reasoning_effort="off")
         self.fetcher: ArxivFetcher = fetcher or ArxivFetcher()
         self.parser: AcademicPDFParser = parser or AcademicPDFParser()
+        self.html_parser: ArxivHTMLParser = html_parser or ArxivHTMLParser()
         self.chunker: SectionAwareChunker = chunker or SectionAwareChunker()
 
         self._lightrag: Optional[Any] = lightrag_instance or (getattr(rag_anything_instance, "lightrag", None) if rag_anything_instance else None)
@@ -411,7 +414,7 @@ class LightRAGEngine:
         if client.provider == "ollama":
             return True
         url = (client.base_url or "").lower()
-        return ":11434" in url and any(h in url for h in ("localhost", "127.0.0.1", "::1", "host.docker.internal"))
+        return ":11434" in url and any(h in url for h in ("localhost", "127.0.0.1", "::1", "host.docker.internal", "//ollama:"))
 
     @staticmethod
     def _messages_have_images(messages: Optional[List[Dict[str, Any]]]) -> bool:
@@ -567,16 +570,23 @@ class LightRAGEngine:
                 "llm_model_func": llm_proxy,
                 "embedding_func": embedding_func,
             }
-            if self._is_local_ollama(_ACTIVE_LLM_CLIENT.get() or self.llm_client):
-                try:
-                    sig_params = inspect.signature(LightRAG.__init__).parameters
-                    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+            active_llm = _ACTIVE_LLM_CLIENT.get() or self.llm_client
+            is_local_ollama = self._is_local_ollama(active_llm)
+            try:
+                sig_params = inspect.signature(LightRAG.__init__).parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if is_local_ollama:
                     if "llm_model_max_async" in sig_params or accepts_var_kw:
                         lightrag_kwargs["llm_model_max_async"] = 1
                     if "max_parallel_insert" in sig_params or accepts_var_kw:
                         lightrag_kwargs["max_parallel_insert"] = 1
-                except (TypeError, ValueError):
-                    pass
+                desired_gleaning = settings.lightrag_max_gleaning
+                if desired_gleaning is None and is_local_ollama:
+                    desired_gleaning = 0
+                if desired_gleaning is not None and ("entity_extract_max_gleaning" in sig_params or accepts_var_kw):
+                    lightrag_kwargs["entity_extract_max_gleaning"] = max(0, int(desired_gleaning))
+            except (TypeError, ValueError):
+                pass
             inst = LightRAG(**lightrag_kwargs)
             if hasattr(inst, "initialize_storages"):
                 await inst.initialize_storages()
@@ -945,14 +955,81 @@ class LightRAGEngine:
             self.citation_graph.save()
         return {"papers_ingested": success, "chunks_indexed": total_chunks, "failed": failed}
 
+    async def _ingest_content_list_async(
+        self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str
+    ) -> Tuple[List[SectionChunk], List[str]]:
+        await self._ensure_backends_async()
+        chunks, tagged_items = self._content_list_to_chunks_and_tagged_items(paper, content_list, chunker=self.chunker)
+        if not chunks:
+            raise ValueError(f"No usable chunks extracted from '{source_label}'.")
+        ra = self._rag_anything
+        if ra is not None and hasattr(ra, "insert_content_list"):
+            doc_id = f"doc_{_sanitize_id_token(paper.paper_id)}"
+            insert_fn = ra.insert_content_list
+            try:
+                await (
+                    insert_fn(content_list=tagged_items, file_path=source_label, doc_id=doc_id)
+                    if asyncio.iscoroutinefunction(insert_fn)
+                    else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=source_label, doc_id=doc_id)
+                )
+            except TypeError:
+                await (
+                    insert_fn(tagged_items, source_label)
+                    if asyncio.iscoroutinefunction(insert_fn)
+                    else asyncio.to_thread(insert_fn, tagged_items, source_label)
+                )
+            return chunks, [doc_id] + [c.chunk_id for c in chunks]
+        new_doc_ids = await self._insert_chunks_lightrag_async(paper, chunks)
+        return chunks, new_doc_ids
+
+    def _index_content_list_for_paper(
+        self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str, replace_existing: bool = False
+    ) -> int:
+        with self._lock:
+            old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper.paper_id] if replace_existing else []
+            old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
+
+        with self._storage_io_lock:
+            new_chunks, new_doc_ids = self._loop_runner.run(
+                self._ingest_content_list_async(paper, content_list, source_label)
+            )
+            with self._lock:
+                if replace_existing and (old_cids or old_doc_ids):
+                    keep_ids = set(new_doc_ids) | {c.chunk_id for c in new_chunks}
+                    self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
+                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids)
+
     def ingest_single_paper(self, paper: PaperMetadata, force: bool = False) -> int:
         if not force and self.citation_graph.graph.has_node(paper.paper_id) and self.citation_graph.graph.nodes[paper.paper_id].get("ingested", False):
             with self._lock:
                 if any(c.paper_id == paper.paper_id for c in self.chunks_by_id.values()):
                     return 0
         paper = self.fetcher.enrich_citations_openalex(paper)
-        pdf_path = self.fetcher.download_pdf(paper)
-        indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, replace_existing=True)
+
+        indexed: Optional[int] = None
+        if getattr(settings, "arxiv_prefer_html", True) and is_arxiv_paper_id(paper.paper_id):
+            html_out_dir = settings.parsed_md_dir / paper.paper_id.replace("/", "_")
+            html_blocks = self.html_parser.fetch_and_parse(
+                paper.paper_id,
+                output_dir=html_out_dir,
+                download_images=getattr(settings, "arxiv_html_download_images", True),
+            )
+            if html_blocks:
+                try:
+                    indexed = self._index_content_list_for_paper(
+                        paper=paper,
+                        content_list=html_blocks,
+                        source_label=self.html_parser.build_html_url(paper.paper_id),
+                        replace_existing=True,
+                    )
+                except Exception as exc:
+                    logger.warning("ArXiv HTML indexing failed for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
+                    indexed = None
+
+        if indexed is None:
+            pdf_path = self.fetcher.download_pdf(paper)
+            indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, replace_existing=True)
+
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return indexed

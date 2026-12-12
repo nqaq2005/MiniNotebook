@@ -240,7 +240,7 @@ class LLMClient:
         }
         server_bases.discard("")
         is_server_configured = bool(raw_norm and raw_norm in server_bases)
-        is_ollama_local = host in ("localhost", "127.0.0.1", "::1") and parsed.port == 11434
+        is_ollama_local = host in ("localhost", "127.0.0.1", "::1", "ollama", "host.docker.internal") and parsed.port == 11434
         allow_private = bool(getattr(settings, "allow_private_llm_urls", False)) or is_server_configured or is_ollama_local
 
         if host.endswith(".internal") and not allow_private:

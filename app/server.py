@@ -1,4 +1,5 @@
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 import hashlib
@@ -6,8 +7,11 @@ import hmac
 import json
 import logging
 import sys
+import threading
+import time
+import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -44,9 +48,120 @@ if drive_sync is not None:
     drive_sync.register_lock("lightrag_storage", lightrag_engine._storage_io_lock)
 
 
+class _BackgroundJobManager:
+    """Thread-safe in-memory job runner for long-running ingest/upload tasks (avoids proxy timeouts like Cloudflare HTTP 524)."""
+
+    MAX_HISTORY = 200
+
+    def __init__(self, max_workers: int = 2) -> None:
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="mininotebook-job")
+
+    def _prune_locked(self) -> None:
+        if len(self._jobs) <= self.MAX_HISTORY:
+            return
+        finished = sorted(
+            (jid for jid, j in self._jobs.items() if j["status"] in ("completed", "failed")),
+            key=lambda jid: self._jobs[jid]["updated_at"],
+        )
+        for jid in finished[: max(0, len(self._jobs) - self.MAX_HISTORY)]:
+            self._jobs.pop(jid, None)
+
+    def submit(self, kind: str, stage: str, fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+        job_id = uuid.uuid4().hex[:16]
+        now = time.time()
+        record: Dict[str, Any] = {
+            "job_id": job_id,
+            "kind": kind,
+            "status": "queued",
+            "stage": stage,
+            "created_at": now,
+            "updated_at": now,
+            "result": None,
+            "error": None,
+            "status_code": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = record
+            self._prune_locked()
+            snapshot = dict(record)
+
+        def _worker() -> None:
+            with self._lock:
+                self._jobs[job_id]["status"] = "running"
+                self._jobs[job_id]["updated_at"] = time.time()
+            try:
+                res = fn()
+                with self._lock:
+                    self._jobs[job_id]["status"] = "completed"
+                    self._jobs[job_id]["stage"] = "completed"
+                    self._jobs[job_id]["result"] = res
+                    self._jobs[job_id]["updated_at"] = time.time()
+            except HTTPException as exc:
+                with self._lock:
+                    self._jobs[job_id]["status"] = "failed"
+                    self._jobs[job_id]["stage"] = "failed"
+                    self._jobs[job_id]["error"] = str(exc.detail)
+                    self._jobs[job_id]["status_code"] = exc.status_code
+                    self._jobs[job_id]["updated_at"] = time.time()
+            except ImportError as exc:
+                with self._lock:
+                    self._jobs[job_id]["status"] = "failed"
+                    self._jobs[job_id]["stage"] = "failed"
+                    self._jobs[job_id]["error"] = f"Thiếu thư viện Graph-RAG ({exc}). Cài đặt: pip install lightrag-hku raganything numpy"
+                    self._jobs[job_id]["status_code"] = 503
+                    self._jobs[job_id]["updated_at"] = time.time()
+            except ValueError as exc:
+                with self._lock:
+                    self._jobs[job_id]["status"] = "failed"
+                    self._jobs[job_id]["stage"] = "failed"
+                    self._jobs[job_id]["error"] = str(exc)
+                    self._jobs[job_id]["status_code"] = 400
+                    self._jobs[job_id]["updated_at"] = time.time()
+            except Exception as exc:
+                logger.exception("Background job %s (%s) failed", job_id, kind)
+                with self._lock:
+                    self._jobs[job_id]["status"] = "failed"
+                    self._jobs[job_id]["stage"] = "failed"
+                    self._jobs[job_id]["error"] = str(exc)
+                    self._jobs[job_id]["status_code"] = 500
+                    self._jobs[job_id]["updated_at"] = time.time()
+
+        self._executor.submit(_worker)
+        return snapshot
+
+    def get(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            rec = self._jobs.get(job_id)
+            if rec is None:
+                return None
+            out = dict(rec)
+        end_t = out["updated_at"] if out["status"] in ("completed", "failed") else time.time()
+        out["elapsed_seconds"] = round(max(0.0, end_t - out["created_at"]), 1)
+        return out
+
+    def list_recent(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock:
+            ordered = sorted(self._jobs.values(), key=lambda j: j["created_at"], reverse=True)[:limit]
+            items = [dict(j) for j in ordered]
+        now = time.time()
+        for it in items:
+            end_t = it["updated_at"] if it["status"] in ("completed", "failed") else now
+            it["elapsed_seconds"] = round(max(0.0, end_t - it["created_at"]), 1)
+        return items
+
+    def shutdown(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=False)
+
+
+job_manager = _BackgroundJobManager(max_workers=2)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     yield
+    job_manager.shutdown()
     if lightrag_engine is not None:
         lightrag_engine.close()
     if drive_sync is not None:
@@ -58,7 +173,7 @@ _auth_enabled = bool((getattr(settings, "api_auth_token", "") or "").strip())
 app = FastAPI(
     title="MiniNotebook API",
     description="NotebookLM-Style AI Research Assistant & Multimodal Graph-RAG Workspace",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
     docs_url=None if _auth_enabled else "/docs",
     redoc_url=None,
@@ -214,6 +329,36 @@ def _prepare_ask(req: AskRequest):
     return question, lang, llm_client
 
 
+def _save_uploaded_pdf(file: UploadFile) -> tuple[Path, Optional[bytes]]:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Please upload a valid .pdf file.")
+    content = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File size exceeds the maximum limit of 50MB.")
+    if not content.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Invalid PDF file format (missing %PDF- header).")
+
+    settings.raw_pdf_dir.mkdir(parents=True, exist_ok=True)
+    base_stem = sanitize_local_paper_id(Path(file.filename).stem)
+    save_path = settings.raw_pdf_dir / f"{base_stem}.pdf"
+    if save_path.exists() and save_path.read_bytes() != content:
+        short_hash = hashlib.sha256(content).hexdigest()[:6]
+        save_path = settings.raw_pdf_dir / f"{base_stem}_{short_hash}.pdf"
+    backup_bytes = save_path.read_bytes() if save_path.exists() else None
+    save_path.write_bytes(content)
+    return save_path, backup_bytes
+
+
+def _rollback_uploaded_pdf(save_path: Path, backup_bytes: Optional[bytes]) -> None:
+    try:
+        if backup_bytes is not None:
+            save_path.write_bytes(backup_bytes)
+        elif save_path.exists():
+            save_path.unlink()
+    except OSError:
+        pass
+
+
 @app.get("/healthz")
 def healthz():
     return {"status": "ok"}
@@ -242,6 +387,7 @@ def get_stats():
             "embedding_backend": settings.embedding_backend,
             "reranker_backend": settings.reranker_backend,
             "lightrag_query_mode": settings.lightrag_query_mode,
+            "arxiv_prefer_html": getattr(settings, "arxiv_prefer_html", True),
             "drive_sync_enabled": drive_sync is not None,
             "llm_provider": settings.llm_provider,
             "llm_model": settings.llm_model,
@@ -280,35 +426,29 @@ def ingest_papers(req: IngestRequest):
         raise HTTPException(status_code=500, detail=f"Lỗi tải hoặc lập chỉ mục từ ArXiv: {str(e)}") from e
 
 
+@app.post("/api/ingest/async", status_code=202)
+def ingest_papers_async(req: IngestRequest):
+    query = req.query.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Truy vấn tìm kiếm không được để trống.")
+    max_papers = max(1, min(req.max_papers, 10))
+
+    def _run() -> Dict[str, Any]:
+        stats = lightrag_engine.ingest_topic(query=query, max_papers=max_papers)
+        _trigger_drive_sync()
+        return stats
+
+    return job_manager.submit(kind="ingest", stage=f"Đang tải & lập chỉ mục '{query}'...", fn=_run)
+
+
 @app.post("/api/upload")
 def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Please upload a valid .pdf file.")
-    content = file.file.read(MAX_UPLOAD_BYTES + 1)
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File size exceeds the maximum limit of 50MB.")
-    if not content.startswith(b"%PDF-"):
-        raise HTTPException(status_code=400, detail="Invalid PDF file format (missing %PDF- header).")
-
-    settings.raw_pdf_dir.mkdir(parents=True, exist_ok=True)
-    base_stem = sanitize_local_paper_id(Path(file.filename).stem)
-    save_path = settings.raw_pdf_dir / f"{base_stem}.pdf"
-    if save_path.exists() and save_path.read_bytes() != content:
-        short_hash = hashlib.sha256(content).hexdigest()[:6]
-        save_path = settings.raw_pdf_dir / f"{base_stem}_{short_hash}.pdf"
-    backup_bytes = save_path.read_bytes() if save_path.exists() else None
-    save_path.write_bytes(content)
+    save_path, backup_bytes = _save_uploaded_pdf(file)
     clean_title = title.strip() if title and title.strip() else None
     try:
         info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
     except Exception as exc:
-        try:
-            if backup_bytes is not None:
-                save_path.write_bytes(backup_bytes)
-            elif save_path.exists():
-                save_path.unlink()
-        except OSError:
-            pass
+        _rollback_uploaded_pdf(save_path, backup_bytes)
         if isinstance(exc, HTTPException):
             raise
         if isinstance(exc, ImportError):
@@ -321,6 +461,36 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
         raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}") from exc
     _trigger_drive_sync()
     return info
+
+
+@app.post("/api/upload/async", status_code=202)
+def upload_pdf_async(file: UploadFile = File(...), title: Optional[str] = Form(None)):
+    save_path, backup_bytes = _save_uploaded_pdf(file)
+    clean_title = title.strip() if title and title.strip() else None
+
+    def _run() -> Dict[str, Any]:
+        try:
+            info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
+        except Exception:
+            _rollback_uploaded_pdf(save_path, backup_bytes)
+            raise
+        _trigger_drive_sync()
+        return info
+
+    return job_manager.submit(kind="upload", stage=f"Đang phân tích & lập chỉ mục '{save_path.name}'...", fn=_run)
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    return {"jobs": job_manager.list_recent()}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str):
+    job = job_manager.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return job
 
 
 def _paper_exists(paper_id: str) -> bool:
