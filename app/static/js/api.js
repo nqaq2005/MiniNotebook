@@ -2,6 +2,15 @@
  * api.js - Centralized API calls for backend communication
  */
 
+function _getApiAuthToken() {
+  try { return (localStorage.getItem('mininotebook_api_auth_token') || '').trim(); } catch (e) { return ''; }
+}
+
+function _authHeaders(extra = {}) {
+  const token = _getApiAuthToken();
+  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+}
+
 function _formatApiError(data, status) {
   const detail = data?.detail;
   if (typeof detail === 'string' && detail.trim()) return detail;
@@ -11,48 +20,57 @@ function _formatApiError(data, status) {
   return `Server trả về mã lỗi HTTP ${status}`;
 }
 
+function _apiError(data, status) {
+  const err = new Error(_formatApiError(data, status));
+  err.status = status;
+  return err;
+}
+
 const Api = {
   async getStats() {
-    const res = await fetch('/api/stats');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    const res = await fetch('/api/stats', { headers: _authHeaders() });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    return data;
   },
 
   async ingestArxiv(query, maxPapers) {
     const res = await fetch('/api/ingest', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ query, max_papers: maxPapers })
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(_formatApiError(data, res.status));
+    if (!res.ok) throw _apiError(data, res.status);
     return data;
   },
 
   async uploadPdf(formData) {
     const res = await fetch('/api/upload', {
       method: 'POST',
+      headers: _authHeaders(),
       body: formData
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(_formatApiError(data, res.status));
+    if (!res.ok) throw _apiError(data, res.status);
     return data;
   },
 
   async deletePaper(paperId) {
     const encodedPath = String(paperId).split('/').map(encodeURIComponent).join('/');
     const res = await fetch(`/api/papers/${encodedPath}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      headers: _authHeaders()
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(_formatApiError(data, res.status));
+    if (!res.ok) throw _apiError(data, res.status);
     return data;
   },
 
   async askStream(payload, signal) {
     return await fetch('/api/ask/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal
     });

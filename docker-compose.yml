@@ -3,8 +3,8 @@ services:
     image: qdrant/qdrant:v1.12.6
     container_name: mininotebook_qdrant
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - ./data/qdrant_server_storage:/qdrant/storage
     healthcheck:
@@ -23,7 +23,7 @@ services:
       dockerfile: Dockerfile
     container_name: mininotebook_app
     ports:
-      - "8000:8000"
+      - "${BIND_HOST:-127.0.0.1}:8000:8000"
     depends_on:
       qdrant:
         condition: service_healthy
@@ -47,6 +47,9 @@ services:
       - VLM_MODEL=${VLM_MODEL:-}
       - VLM_BASE_URL=${VLM_BASE_URL:-}
       - DRIVE_SYNC_DIR=${DRIVE_SYNC_DIR:-}
+      - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
+      - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
+      - ALLOW_PRIVATE_LLM_URLS=${ALLOW_PRIVATE_LLM_URLS:-false}
     volumes:
       - ./data/raw_pdfs:/app/data/raw_pdfs
       - ./data/parsed_md:/app/data/parsed_md

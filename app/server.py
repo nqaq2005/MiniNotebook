@@ -1,6 +1,7 @@
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+import hashlib
 import hmac
 import json
 import sys
@@ -67,13 +68,6 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="MiniNotebook API", description="NotebookLM-Style AI Research Assistant & Markdown Workspace", version="0.3.0", lifespan=lifespan)
-_cors_origins = [o.strip() for o in (getattr(settings, "cors_allow_origins", "") or "").split(",") if o.strip()] or [
-    "http://localhost:8000",
-    "http://127.0.0.1:8000",
-]
-app.add_middleware(CORSMiddleware, allow_origins=_cors_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
-
-
 @app.middleware("http")
 async def _api_auth_middleware(request: Request, call_next):
     expected = (getattr(settings, "api_auth_token", "") or "").strip()
@@ -84,6 +78,13 @@ async def _api_auth_middleware(request: Request, call_next):
         if not provided or not hmac.compare_digest(provided, expected):
             return JSONResponse(status_code=401, content={"detail": "Unauthorized: missing or invalid API token."})
     return await call_next(request)
+
+
+_cors_origins = [o.strip() for o in (getattr(settings, "cors_allow_origins", "") or "").split(",") if o.strip()] or [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+app.add_middleware(CORSMiddleware, allow_origins=_cors_origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
 _retrievers: Dict[str, HybridGraphRetriever] = {}
 _shared_llm_client: Optional[LLMClient] = None
@@ -321,7 +322,11 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
         raise HTTPException(status_code=400, detail="Invalid PDF file format (missing %PDF- header).")
 
     settings.raw_pdf_dir.mkdir(parents=True, exist_ok=True)
-    save_path = settings.raw_pdf_dir / f"{sanitize_local_paper_id(Path(file.filename).stem)}.pdf"
+    base_stem = sanitize_local_paper_id(Path(file.filename).stem)
+    save_path = settings.raw_pdf_dir / f"{base_stem}.pdf"
+    if save_path.exists() and save_path.read_bytes() != content:
+        short_hash = hashlib.sha256(content).hexdigest()[:6]
+        save_path = settings.raw_pdf_dir / f"{base_stem}_{short_hash}.pdf"
     backup_bytes = save_path.read_bytes() if save_path.exists() else None
     save_path.write_bytes(content)
     clean_title = title.strip() if title and title.strip() else None

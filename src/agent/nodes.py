@@ -231,14 +231,21 @@ class LLMClient:
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"Invalid LLM base_url '{raw_url}': only http:// and https:// URLs are allowed.")
         host = parsed.hostname.lower()
-        if host in ("metadata.google.internal", "metadata") or host.endswith(".internal"):
+        if host in ("metadata.google.internal", "metadata"):
             raise ValueError("Access to cloud metadata endpoints is forbidden.")
 
         raw_norm = raw_url.strip().rstrip("/")
-        server_base = (getattr(settings, "llm_base_url", "") or "").strip().rstrip("/")
-        is_server_configured = bool(server_base and raw_norm == server_base)
+        server_bases = {
+            (getattr(settings, attr, "") or "").strip().rstrip("/")
+            for attr in ("llm_base_url", "vlm_base_url")
+        }
+        server_bases.discard("")
+        is_server_configured = bool(raw_norm and raw_norm in server_bases)
         is_ollama_local = host in ("localhost", "127.0.0.1", "::1") and parsed.port == 11434
         allow_private = bool(getattr(settings, "allow_private_llm_urls", False)) or is_server_configured or is_ollama_local
+
+        if host.endswith(".internal") and not allow_private:
+            raise ValueError("Access to internal hostnames is forbidden.")
 
         def _check_ip(ip_obj) -> None:
             if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or (ip_obj.is_reserved and not ip_obj.is_loopback):

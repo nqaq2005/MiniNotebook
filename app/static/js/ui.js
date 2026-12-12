@@ -18,12 +18,25 @@ function openAddSourceModal() {
   setTimeout(() => { const q = _el('arxiv-query'); if (q && window.currentIngestTab === 'arxiv') q.focus(); }, 50);
 }
 function closeAddSourceModal() { _el('modal-add-source')?.classList.add('hidden'); }
+let _authTokenDirty = false;
+function saveApiAuthToken(val) {
+  _authTokenDirty = true;
+  try { localStorage.setItem('mininotebook_api_auth_token', (val || '').trim()); } catch (e) {}
+}
 function openSettingsModal() {
+  const tokEl = _el('cfg-api-auth-token');
+  if (tokEl) { try { tokEl.value = localStorage.getItem('mininotebook_api_auth_token') || ''; } catch (e) {} }
   _el('modal-settings')?.classList.remove('hidden');
   onProviderChange(true); // Preserve configured model name (Bug 1)
   renderSettingsControls();
 }
-function closeSettingsModal() { _el('modal-settings')?.classList.add('hidden'); }
+function closeSettingsModal() {
+  _el('modal-settings')?.classList.add('hidden');
+  if (_authTokenDirty) {
+    _authTokenDirty = false;
+    if (typeof loadStats === 'function') loadStats();
+  }
+}
 function toggleSettingsModal() {
   const m = _el('modal-settings');
   if (m) m.classList.contains('hidden') ? openSettingsModal() : closeSettingsModal();
@@ -255,6 +268,6 @@ Object.assign(window, {
   escapeHtml, escapeAttr, fmtMs, openAddSourceModal, closeAddSourceModal, openSettingsModal,
   closeSettingsModal, toggleSettingsModal, closeSourceDrawer, openDrawer, saveNotebookTitle,
   toggleSourcesSidebar, styleIngestTabs, switchIngestTab, onProviderChange, renderSettingsControls,
-  setRetrieval, setLightragMode, setReasoning, toggleApiKey, pickPreset, stepPapers,
+  setRetrieval, setLightragMode, setReasoning, toggleApiKey, saveApiAuthToken, pickPreset, stepPapers,
   updateFileName, initDropZone, initCustomSelects, syncCustomSelects, initSourceTooltips
 });

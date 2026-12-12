@@ -12,6 +12,9 @@ async function loadStats() {
     data = await Api.getStats();
   } catch (err) {
     console.error('Không thể kết nối đến server /api/stats:', err);
+    if (err && err.status === 401 && typeof openSettingsModal === 'function') {
+      openSettingsModal();
+    }
     return;
   }
   window.globalState.papers = data.papers || [];

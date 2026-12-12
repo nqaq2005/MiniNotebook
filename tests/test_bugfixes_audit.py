@@ -658,3 +658,51 @@ def test_poc_lightrag_content_list_list_code_and_oversized_split():
     assert "Item alpha" in combined
     assert "def attn(q, k, v)" in combined
     assert len(chunks) >= 4
+
+
+def test_poc_v4_docker_internal_vlm_url_cors_on_401_and_exact_page_cleanup(tmp_path: Path, monkeypatch):
+    """Verify host.docker.internal & VLM_BASE_URL whitelist, CORS headers on 401, and exact _page<N>.md cleanup."""
+    import app.server as server
+    from src.config import settings
+    from src.ingestion.pipeline import cleanup_paper_disk_files
+
+    # 1. Server-configured host.docker.internal & VLM_BASE_URL are allowed; arbitrary .internal & metadata blocked
+    monkeypatch.setattr(settings, "allow_private_llm_urls", False)
+    monkeypatch.setattr(settings, "llm_base_url", "http://host.docker.internal:11434/v1")
+    monkeypatch.setattr(settings, "vlm_base_url", "http://127.0.0.1:8001/v1")
+
+    c_docker = LLMClient(provider="custom", base_url="http://host.docker.internal:11434/v1")
+    assert c_docker.is_configured is True
+
+    c_vlm = LLMClient(provider="custom", base_url="http://127.0.0.1:8001/v1")
+    assert c_vlm.is_configured is True
+
+    with pytest.raises(ValueError, match="forbidden"):
+        LLMClient(provider="custom", base_url="http://other.internal:9000/v1")
+
+    monkeypatch.setattr(settings, "allow_private_llm_urls", True)
+    with pytest.raises(ValueError, match="forbidden"):
+        LLMClient(provider="custom", base_url="http://metadata.google.internal/computeMetadata/v1/")
+
+    # 2. 401 Unauthorized response still carries Access-Control-Allow-Origin for allowed origins
+    monkeypatch.setattr(settings, "api_auth_token", "tok-cors-test")
+    client = TestClient(server.app)
+    r401 = client.get("/api/stats", headers={"Origin": "http://localhost:8000"})
+    assert r401.status_code == 401
+    assert r401.headers.get("access-control-allow-origin") == "http://localhost:8000"
+
+    # 3. Exact _page<N>.md cleanup does not delete paper_page_notes.md
+    raw_dir = tmp_path / "raw_pdfs"
+    parsed_dir = tmp_path / "parsed_md"
+    raw_dir.mkdir()
+    parsed_dir.mkdir()
+    (parsed_dir / "paper.md").write_text("main", encoding="utf-8")
+    (parsed_dir / "paper_page12.md").write_text("page12", encoding="utf-8")
+    (parsed_dir / "paper_page_notes.md").write_text("unrelated", encoding="utf-8")
+    monkeypatch.setattr(settings, "raw_pdf_dir", raw_dir)
+    monkeypatch.setattr(settings, "parsed_md_dir", parsed_dir)
+
+    cleanup_paper_disk_files("paper")
+    assert not (parsed_dir / "paper.md").exists()
+    assert not (parsed_dir / "paper_page12.md").exists()
+    assert (parsed_dir / "paper_page_notes.md").exists()

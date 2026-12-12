@@ -62,15 +62,16 @@ def cleanup_paper_disk_files(paper_id: str) -> None:
     safe_id = pid.replace("/", "_")
     if safe_id in ("", ".", ".."):
         return
-    escaped_id = glob.escape(safe_id)
-    targets = [
-        (f"{escaped_id}.pdf", settings.raw_pdf_dir),
-        (f"{escaped_id}.md", settings.parsed_md_dir),
-        (f"{escaped_id}_page*.md", settings.parsed_md_dir),
-    ]
-    for pattern, directory in targets:
-        for fpath in directory.glob(pattern):
-            if _is_within_dir(fpath, directory):
+    pdf_file = settings.raw_pdf_dir / f"{safe_id}.pdf"
+    if pdf_file.exists() and _is_within_dir(pdf_file, settings.raw_pdf_dir):
+        try:
+            pdf_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+    md_re = re.compile(rf"^{re.escape(safe_id)}(?:_page\d+)?\.md$")
+    if settings.parsed_md_dir.is_dir():
+        for fpath in settings.parsed_md_dir.iterdir():
+            if fpath.is_file() and md_re.match(fpath.name) and _is_within_dir(fpath, settings.parsed_md_dir):
                 try:
                     fpath.unlink(missing_ok=True)
                 except Exception:

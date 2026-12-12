@@ -465,6 +465,10 @@
               </button>
             </div>
           </div>
+          <div class="mt-3">
+            <label class="field-label" for="cfg-api-auth-token">Server Auth Token <span class="t-faint font-normal">(nếu server bật API_AUTH_TOKEN)</span></label>
+            <input id="cfg-api-auth-token" type="password" placeholder="Để trống nếu server không yêu cầu token" autocomplete="off" oninput="saveApiAuthToken(this.value)" class="field-lg font-mono" />
+          </div>
         </section>
 
         <section>

@@ -240,3 +240,9 @@ node -c app/static/js/*.js
 - **Giấy phép phần mềm**: dự án được phát hành theo [MIT License](./LICENSE), cho phép sử dụng, chỉnh sửa, phân phối và tích hợp vào các dự án học tập, nghiên cứu hoặc thương mại.
 - **Phát triển độc lập (clean-room)**: dự án được xây dựng từ đầu bằng Python/FastAPI và HTML/Tailwind/JavaScript thuần, không sao chép mã nguồn đóng từ bất kỳ dịch vụ thương mại nào.
 - **Font chữ**: giao diện sử dụng **Plus Jakarta Sans** và **Inter**, được cấp phép theo **SIL Open Font License (OFL)**, miễn phí cho mọi mục đích sử dụng.
+
+## Security & Local Endpoints
+
+- **`API_AUTH_TOKEN`**: Optional bearer token protecting all `/api/*` routes. When enabled (including auto-generated tokens on Colab public tunnels), paste the token into **Settings -> Server Auth Token** in the Web UI.
+- **`CORS_ALLOW_ORIGINS`**: Comma-separated list of allowed browser origins (defaults to `http://localhost:8000,http://127.0.0.1:8000`).
+- **`ALLOW_PRIVATE_LLM_URLS`**: Set to `true` in `.env` if you want clients to specify local/private OpenAI-compatible endpoints (such as a local vLLM server on `http://localhost:8000/v1`) from the Web UI. Server-configured `LLM_BASE_URL` (e.g. `http://host.docker.internal:11434/v1`) and `VLM_BASE_URL` (e.g. `http://127.0.0.1:8001/v1`) are automatically allowed.
