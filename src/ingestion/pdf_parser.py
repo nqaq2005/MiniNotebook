@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from src.config import settings
 
@@ -8,8 +8,14 @@ class AcademicPDFParser:
     """Parses multi-column scientific PDFs into structured Markdown preserving headings and tables."""
 
     def __init__(self, output_dir: Optional[Path] = None):
-        self.output_dir = output_dir or settings.parsed_md_dir
+        self._explicit_output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def output_dir(self) -> Path:
+        p = self._explicit_output_dir or settings.parsed_md_dir
+        p.mkdir(parents=True, exist_ok=True)
+        return p
 
     def parse_pdf_to_pages(self, pdf_path: Path, paper_id: str) -> List[Dict]:
         """
@@ -18,24 +24,50 @@ class AcademicPDFParser:
         """
         import importlib.util
         import inspect
+        import logging
         import pymupdf4llm
 
-        kwargs = {"page_chunks": True}
+        kwargs: Dict[str, Any] = {"page_chunks": True}
         # Avoid noisy RapidOCR warnings on Python 3.13+ when rapidocr-onnxruntime is not installed
         if importlib.util.find_spec("rapidocr_onnxruntime") is None:
             sig = inspect.signature(pymupdf4llm.to_markdown)
             if "use_ocr" in sig.parameters:
                 kwargs["use_ocr"] = False
 
-        page_chunks = pymupdf4llm.to_markdown(str(pdf_path), **kwargs)
-        pages_data: List[Dict] = []
+        pages_data: List[Dict[str, Any]] = []
         full_md_parts: List[str] = []
+        try:
+            page_chunks = pymupdf4llm.to_markdown(str(pdf_path), **kwargs)
+            if isinstance(page_chunks, str):
+                text = page_chunks.strip()
+                pages_data.append({"page": 1, "text": text})
+                full_md_parts.append(f"<!-- PAGE 1 -->\n{text}")
+            else:
+                for idx, page in enumerate(page_chunks):
+                    if isinstance(page, dict):
+                        meta = page.get("metadata") or {}
+                        page_num = int(meta.get("page", idx + 1)) if isinstance(meta, dict) else idx + 1
+                        text = str(page.get("text") or "").strip()
+                    else:
+                        page_num = idx + 1
+                        text = str(page or "").strip()
+                    pages_data.append({"page": page_num, "text": text})
+                    full_md_parts.append(f"<!-- PAGE {page_num} -->\n{text}")
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "pymupdf4llm failed for '%s' (%s); falling back to plain PyMuPDF text extraction.",
+                pdf_path.name,
+                exc,
+            )
+            import pymupdf
 
-        for idx, page in enumerate(page_chunks):
-            page_num = page.get("metadata", {}).get("page", idx + 1)
-            text = page.get("text", "").strip()
-            pages_data.append({"page": page_num, "text": text})
-            full_md_parts.append(f"<!-- PAGE {page_num} -->\n{text}")
+            with pymupdf.open(str(pdf_path)) as doc:
+                for idx in range(len(doc)):
+                    page = doc[idx]
+                    page_num = idx + 1
+                    text = str(page.get_text("text") or "").strip()
+                    pages_data.append({"page": page_num, "text": text})
+                    full_md_parts.append(f"<!-- PAGE {page_num} -->\n{text}")
 
         safe_id = paper_id.replace("/", "_")
         md_output_path = self.output_dir / f"{safe_id}.md"

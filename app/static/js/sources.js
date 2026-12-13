@@ -1,6 +1,10 @@
 /**
  * sources.js - Sources list rendering, ArXiv ingest, PDF upload, inspection drawer, and deletion
  */
+import { Api } from './api.js';
+import { t } from './i18n.js';
+import { closeAddSourceModal, escapeAttr, escapeHtml, getActiveLlmConfig, openDrawer } from './ui.js';
+
 function _setIngestStatus(msg, text, color = '') {
   msg.className = 'mt-4 text-xs font-mono rounded-xl px-4 py-3 surface' + (color ? '' : ' t-muted');
   msg.style.color = color;
@@ -14,7 +18,7 @@ function _formatFetchError(err) {
     : t('Không thể kết nối đến server. Vui lòng kiểm tra terminal chạy server!');
 }
 
-function renderSourcesList() {
+export function renderSourcesList() {
   const container = document.getElementById('sources-list-container');
   if (!container) return;
   const kw = (document.getElementById('paper-filter').value || '').toLowerCase();
@@ -45,7 +49,7 @@ function renderSourcesList() {
   container.querySelectorAll('[data-src-delete]').forEach(btn => btn.addEventListener('click', ev => { ev.stopPropagation(); deletePaper(btn.dataset.srcDelete); }));
 }
 
-function inspectSourcePaper(paperId) {
+export function inspectSourcePaper(paperId) {
   const p = (window.globalState?.papers || []).find(x => x.paper_id === paperId);
   if (!p) {
     openDrawer(`${t('Hướng dẫn nguồn')} • ${paperId}`, `<div class="surface p-4 text-xs t-muted leading-relaxed">${t('Nguồn này không còn trong thư viện (có thể đã bị xóa).')}</div>`);
@@ -69,7 +73,7 @@ function inspectSourcePaper(paperId) {
     <div class="space-y-2"><div class="text-[11px] font-semibold uppercase tracking-wider t-muted">${t('Cấu trúc tài liệu')} (${(p.sections || []).length} ${t('mục')})</div><div>${sectionsHtml}</div></div>`);
 }
 
-async function ingestFromArxiv() {
+export async function ingestFromArxiv() {
   const query = document.getElementById('arxiv-query').value.trim();
   const maxPapers = parseInt(document.getElementById('arxiv-max').value || '2', 10);
   const msg = document.getElementById('ingest-msg'), btn = document.getElementById('btn-do-ingest');
@@ -78,6 +82,7 @@ async function ingestFromArxiv() {
   btn.disabled = true; btn.textContent = t('Đang tải & phân tích PDF...');
   _setIngestStatus(msg, isEn ? `Searching for '${query}' on ArXiv (HTML-first) & OpenAlex...` : `Đang tìm '${query}' trên ArXiv (ưu tiên HTML) & OpenAlex...`);
 
+  const llmCfg = typeof getActiveLlmConfig === 'function' ? getActiveLlmConfig() : {};
   try {
     const data = await Api.ingestArxivAsync(query, maxPapers, job => {
       if (job.status === 'queued' || job.status === 'running') {
@@ -86,7 +91,7 @@ async function ingestFromArxiv() {
           ? `Indexing '${query}' in background... (${sec}s)`
           : `Đang tải & lập chỉ mục '${query}' chạy nền... (${sec}s)`);
       }
-    });
+    }, llmCfg);
     if (!data.papers_ingested) {
       const err0 = data.failed?.[0] ? `${data.failed[0].paper_id}: ${data.failed[0].error}` : '';
       _setIngestStatus(msg, isEn
@@ -96,8 +101,11 @@ async function ingestFromArxiv() {
       return;
     }
     const warn = data.failed?.length ? (isEn ? ` (${data.failed.length} failed)` : ` (${data.failed.length} bài lỗi)`) : '';
-    _setIngestStatus(msg, isEn ? `✓ Added ${data.papers_ingested} papers (${data.chunks_indexed} chunks)${warn}` : `✓ Đã thêm ${data.papers_ingested} bài (${data.chunks_indexed} phân đoạn)${warn}`, 'var(--ok)');
-    await loadStats();
+    const statusMsg = data.chunks_indexed === 0
+      ? (isEn ? `✓ ${data.papers_ingested} paper(s) already in library (skipped duplicate)${warn}` : `✓ ${data.papers_ingested} bài đã có sẵn trong thư viện (bỏ qua nạp trùng)${warn}`)
+      : (isEn ? `✓ Added ${data.papers_ingested} papers (${data.chunks_indexed} chunks)${warn}` : `✓ Đã thêm ${data.papers_ingested} bài (${data.chunks_indexed} phân đoạn)${warn}`);
+    _setIngestStatus(msg, statusMsg, 'var(--ok)');
+    await window.loadStats();
     setTimeout(closeAddSourceModal, 900);
   } catch (err) {
     _setIngestStatus(msg, `${t('Lỗi')}: ${_formatFetchError(err)}`, 'var(--danger)');
@@ -106,7 +114,7 @@ async function ingestFromArxiv() {
   }
 }
 
-async function uploadLocalPdf() {
+export async function uploadLocalPdf() {
   const fileInput = document.getElementById('pdf-file'), titleInput = document.getElementById('pdf-title');
   const msg = document.getElementById('ingest-msg'), btn = document.getElementById('btn-do-upload');
   if (!fileInput.files.length) return;
@@ -114,6 +122,10 @@ async function uploadLocalPdf() {
   const formData = new FormData();
   formData.append('file', fileInput.files[0]);
   if (titleInput.value.trim()) formData.append('title', titleInput.value.trim());
+  const llmCfg = typeof getActiveLlmConfig === 'function' ? getActiveLlmConfig() : {};
+  Object.entries(llmCfg).forEach(([k, v]) => {
+    if (v !== null && v !== undefined) formData.append(k, String(v));
+  });
 
   btn.disabled = true; btn.textContent = t('Đang phân tích PDF...');
   _setIngestStatus(msg, t('Đang phân tích bố cục PDF & lập chỉ mục...'));
@@ -126,9 +138,12 @@ async function uploadLocalPdf() {
           : `Đang phân tích PDF & lập chỉ mục chạy nền... (${sec}s)`);
       }
     });
-    _setIngestStatus(msg, isEn ? `✓ Added '${data.title}' (${data.chunks_indexed} chunks)` : `✓ Đã thêm '${data.title}' (${data.chunks_indexed} phân đoạn)`, 'var(--ok)');
+    const statusMsg = (data.skipped || data.chunks_indexed === 0)
+      ? (isEn ? `✓ Already indexed '${data.title}' (skipped duplicate)` : `✓ Nguồn '${data.title}' đã có sẵn trong thư viện (bỏ qua nạp trùng)`)
+      : (isEn ? `✓ Added '${data.title}' (${data.chunks_indexed} chunks)` : `✓ Đã thêm '${data.title}' (${data.chunks_indexed} phân đoạn)`);
+    _setIngestStatus(msg, statusMsg, 'var(--ok)');
     fileInput.value = ''; titleInput.value = '';
-    await loadStats();
+    await window.loadStats();
     setTimeout(closeAddSourceModal, 900);
   } catch (err) {
     _setIngestStatus(msg, `${t('Lỗi')}: ${_formatFetchError(err)}`, 'var(--danger)');
@@ -137,7 +152,7 @@ async function uploadLocalPdf() {
   }
 }
 
-async function deletePaper(paperId) {
+export async function deletePaper(paperId) {
   const promptMsg = window.currentLanguage === 'en'
     ? `Delete source "${paperId}" and its indexed chunks?`
     : `Bạn có chắc muốn xóa nguồn "${paperId}" và toàn bộ dữ liệu đã lập chỉ mục?`;
@@ -148,7 +163,7 @@ async function deletePaper(paperId) {
     console.error('Lỗi khi xóa bài báo:', e);
     alert(`${t('Lỗi')}: ${_formatFetchError(e)}`);
   }
-  await loadStats();
+  await window.loadStats();
 }
 
 Object.assign(window, { renderSourcesList, inspectSourcePaper, ingestFromArxiv, uploadLocalPdf, deletePaper });

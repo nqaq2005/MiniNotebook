@@ -2,6 +2,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence
 from pydantic import BaseModel, Field
 
+from src.agent.nodes import extract_citation_ids, extract_citation_spans
 from src.indexing.vector_store import tokenize_scientific_text
 from src.models.schemas import SynthesisResponse
 
@@ -140,17 +141,54 @@ class RAGEvaluator:
 
         # 3. Citation Faithfulness & Evidence Grounding (COR-11)
         valid_ids = set(retrieved_paper_ids)
-        cited_ids = [m.strip() for m in re.findall(r"\[([^\[\]:\n]+):", response.answer) if m.strip()]
+        valid_norm = {re.sub(r"v\d+$", "", pid, flags=re.IGNORECASE) for pid in valid_ids} | valid_ids
+        cited_ids = extract_citation_ids(response.answer)
         if cited_ids:
-            id_validity = sum(1 for cid in cited_ids if cid in valid_ids) / len(cited_ids)
-            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", response.answer) if "[" in s]
+            id_validity = sum(
+                1 for cid in cited_ids
+                if cid in valid_ids or re.sub(r"v\d+$", "", cid, flags=re.IGNORECASE) in valid_norm
+            ) / len(cited_ids)
+            # Split into sentences/table rows outside `[...]` brackets so `[id: 3. Method]` stays intact
+            segments: List[str] = []
+            for line in response.answer.splitlines():
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                spans = extract_citation_spans(line_s)
+                if not spans:
+                    continue
+                if line_s.startswith("|"):
+                    segments.append(line_s)
+                    continue
+                cut = 0
+                depth = 0
+                for idx, ch in enumerate(line_s):
+                    if ch == "[":
+                        depth += 1
+                    elif ch == "]" and depth > 0:
+                        depth -= 1
+                    elif depth == 0 and ch in ".!?" and (idx + 1 == len(line_s) or line_s[idx + 1].isspace()):
+                        seg = line_s[cut : idx + 1].strip()
+                        if seg:
+                            segments.append(seg)
+                        cut = idx + 1
+                tail = line_s[cut:].strip()
+                if tail:
+                    segments.append(tail)
+
             overlaps = []
-            for s in sentences:
-                s_cids = [m.strip() for m in re.findall(r"\[([^\[\]:\n]+):", s) if m.strip()]
+            for s in segments:
+                s_cids = extract_citation_ids(s)
                 if not s_cids:
                     continue
+                s_cids_norm = {re.sub(r"v\d+$", "", c, flags=re.IGNORECASE) for c in s_cids} | set(s_cids)
                 s_tokens = set(tokenize_scientific_text(s.lower()))
-                target_content = " ".join(p.chunk.content.lower() for p in response.citations if p.chunk.paper_id in s_cids)
+                target_content = " ".join(
+                    p.chunk.content.lower()
+                    for p in response.citations
+                    if p.chunk.paper_id in s_cids_norm
+                    or re.sub(r"v\d+$", "", p.chunk.paper_id, flags=re.IGNORECASE) in s_cids_norm
+                )
                 target_tokens = set(tokenize_scientific_text(target_content))
                 shared = len(s_tokens & target_tokens)
                 overlaps.append(min(1.0, (shared / max(len(s_tokens), 1)) * 1.5))

@@ -92,7 +92,8 @@ class FastEmbedder:
         self.model_name = model_name
         self._is_e5 = self._is_e5_model(model_name)
         cache_dir = settings.models_cache_dir
-        has_cached = any(cache_dir.glob("models--*"))
+        slug_part = model_name.split("/")[-1].lower()
+        has_cached = any(slug_part in p.name.lower() for p in cache_dir.glob("models--*"))
         try:
             self.model = TextEmbedding(
                 model_name=model_name,
@@ -108,7 +109,7 @@ class FastEmbedder:
                 cache_dir=str(cache_dir),
                 local_files_only=False,
             )
-        sample_vec = next(self.model.embed([self._format_passage("dimension check")]))
+        sample_vec = next(iter(self.model.embed([self._format_passage("dimension check")])))
         self._dim = len(sample_vec)
 
     @property
@@ -122,7 +123,7 @@ class FastEmbedder:
         return [vec.tolist() for vec in self.model.embed(formatted)]
 
     def embed_query(self, text: str) -> List[float]:
-        vec = next(self.model.query_embed(self._format_query(text)))
+        vec = next(iter(self.model.query_embed(self._format_query(text))))
         return vec.tolist()
 
 
@@ -167,19 +168,24 @@ def get_default_embedder(
     try:
         return FastEmbedder(model_name=fastembed_model)
     except ValueError as exc:
-        raise ValueError(
-            f"Unsupported FastEmbed model '{fastembed_model}': {exc}. "
-            "Use a model from fastembed.TextEmbedding.list_supported_models() "
-            "(e.g., 'intfloat/multilingual-e5-large' or 'BAAI/bge-small-en-v1.5') "
-            "or set EMBEDDING_BACKEND=qwen."
-        ) from exc
-    except ImportError as exc:
-        import warnings
-        warnings.warn(
-            f"[MiniNotebook Warning] Failed to initialize FastEmbedder ({exc}). "
-            "Falling back to HashingEmbedder for offline/test mode. "
-            "Embeddings will not be semantically meaningful until fastembed is installed and model downloaded.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return HashingEmbedder()
+        msg = str(exc).lower()
+        if "could not load model" not in msg and "from any source" not in msg:
+            raise ValueError(
+                f"Unsupported FastEmbed model '{fastembed_model}': {exc}. "
+                "Use a model from fastembed.TextEmbedding.list_supported_models() "
+                "(e.g., 'intfloat/multilingual-e5-large' or 'BAAI/bge-small-en-v1.5') "
+                "or set EMBEDDING_BACKEND=qwen."
+            ) from exc
+        fallback_exc: Exception = exc
+    except Exception as exc:
+        fallback_exc = exc
+
+    import warnings
+    warnings.warn(
+        f"[MiniNotebook Warning] Failed to initialize FastEmbedder ({fallback_exc}). "
+        "Falling back to HashingEmbedder for offline/test mode. "
+        "Embeddings will not be semantically meaningful until fastembed is installed and model downloaded.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return HashingEmbedder()

@@ -26,22 +26,36 @@ class ArxivFetcher:
     OPENALEX_MAILTO = "research-assistant@example.org"
     SEMANTIC_SCHOLAR_API_URL = "https://api.semanticscholar.org/graph/v1/paper"
     ARXIV_ID_REGEX = re.compile(
-        r"^(?:(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/)|(?:arxiv:))?((?:\d{4}\.\d{4,5})|(?:[a-zA-Z\-]+(?:\.[a-zA-Z]{2})?/\d{7}))(?:v\d+)?(?:\.pdf)?$",
+        r"^(?:(?:https?://(?:(?:export|ar5iv(?:\.labs)?)\.)?arxiv\.org/(?:abs|pdf|html)/)|(?:https?://ar5iv\.org/(?:abs|pdf|html)/)|(?:arxiv:))?((?:\d{4}\.\d{4,5})|(?:[a-zA-Z\-]+(?:\.[a-zA-Z]{2})?/\d{7}))(?:v\d+)?(?:\.pdf|\.html)?$",
         re.IGNORECASE,
     )
     USER_AGENT = "MiniNotebook/0.3 (mailto:research-assistant@example.org)"
 
     def __init__(self, download_dir: Optional[Path] = None):
-        self.download_dir = download_dir or settings.raw_pdf_dir
+        self._explicit_download_dir = download_dir
         self.download_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def download_dir(self) -> Path:
+        p = self._explicit_download_dir or settings.raw_pdf_dir
+        p.mkdir(parents=True, exist_ok=True)
+        return p
 
     @staticmethod
     def normalize_arxiv_id(raw_id: str) -> str:
         """Strip URL prefix and version suffix (e.g., 'https://arxiv.org/abs/2305.14314v2' -> '2305.14314', 'hep-th/9901001v1' -> 'hep-th/9901001')."""
         cleaned = raw_id.strip()
-        cleaned = re.sub(r"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/|arxiv:)", "", cleaned, flags=re.IGNORECASE)
-        if cleaned.lower().endswith(".pdf"):
+        cleaned = re.sub(
+            r"^(?:https?://(?:(?:export|ar5iv(?:\.labs)?)\.)?arxiv\.org/(?:abs|pdf|html)/|https?://ar5iv\.org/(?:abs|pdf|html)/|arxiv:)",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        lower = cleaned.lower()
+        if lower.endswith(".pdf"):
             cleaned = cleaned[:-4]
+        elif lower.endswith(".html"):
+            cleaned = cleaned[:-5]
         cleaned = re.sub(r"v\d+$", "", cleaned)
         return cleaned.strip()
 
@@ -153,6 +167,8 @@ class ArxivFetcher:
         ]
         abstract = cls.reconstruct_openalex_abstract(work.get("abstract_inverted_index"))
         referenced_works = work.get("referenced_works") or []
+        wid = (work.get("id") or "").split("/")[-1]
+        openalex_id = wid if wid.startswith("W") else None
 
         return PaperMetadata(
             paper_id=arxiv_id,
@@ -164,6 +180,7 @@ class ArxivFetcher:
             pdf_url=f"https://arxiv.org/pdf/{arxiv_id}.pdf",
             citation_count=work.get("cited_by_count", 0),
             references=[w.split("/")[-1] for w in referenced_works[:50]],
+            openalex_id=openalex_id,
         )
 
     def search_papers_openalex_fallback(self, query: str, max_results: int = 5) -> List[PaperMetadata]:
@@ -434,16 +451,19 @@ class ArxivFetcher:
 
     def enrich_citations_openalex(self, paper: PaperMetadata) -> PaperMetadata:
         """Enrich paper metadata with citation count and referenced works from OpenAlex."""
-        if paper.references and paper.citation_count > 0:
+        if paper.references and paper.citation_count > 0 and getattr(paper, "openalex_id", None):
             return paper
 
         url = f"{self.OPENALEX_API_URL}/https://doi.org/10.48550/arXiv.{paper.paper_id}"
         headers = {"User-Agent": self.USER_AGENT}
         try:
             with httpx.Client(timeout=15.0, headers=headers) as client:
-                resp = client.get(url)
+                resp = client.get(url, params={"mailto": self.OPENALEX_MAILTO})
                 if resp.status_code == 200:
                     data = resp.json()
+                    wid = (data.get("id") or "").split("/")[-1]
+                    if wid.startswith("W"):
+                        paper.openalex_id = wid
                     paper.citation_count = data.get("cited_by_count", 0)
                     referenced_works = data.get("referenced_works", [])
                     paper.references = [w.split("/")[-1] for w in referenced_works[:50]]

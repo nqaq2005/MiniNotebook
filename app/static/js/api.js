@@ -1,14 +1,19 @@
 /**
- * api.js - Centralized API calls for backend communication
+ * api.js - Centralized API calls for backend communication (with X-Notebook-Id support)
  */
 
 function _getApiAuthToken() {
   try { return (localStorage.getItem('mininotebook_api_auth_token') || '').trim(); } catch (e) { return ''; }
 }
 
+function _getNotebookId() {
+  return window.globalState?.currentNotebookId || 'default';
+}
+
 function _authHeaders(extra = {}) {
   const token = _getApiAuthToken();
-  return token ? { ...extra, Authorization: `Bearer ${token}` } : { ...extra };
+  const headers = { 'X-Notebook-Id': _getNotebookId(), ...extra };
+  return token ? { ...headers, Authorization: `Bearer ${token}` } : headers;
 }
 
 function _formatApiError(data, status) {
@@ -26,9 +31,48 @@ function _apiError(data, status) {
   return err;
 }
 
-const Api = {
+export const Api = {
   async getStats() {
     const res = await fetch('/api/stats', { headers: _authHeaders() });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    return data;
+  },
+
+  async listNotebooks() {
+    const res = await fetch('/api/notebooks', { headers: _authHeaders() });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    return data;
+  },
+
+  async createNotebook(title, notebookId = null) {
+    const res = await fetch('/api/notebooks', {
+      method: 'POST',
+      headers: _authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ title, notebook_id: notebookId })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    return data;
+  },
+
+  async renameNotebook(notebookId, title) {
+    const res = await fetch(`/api/notebooks/${encodeURIComponent(notebookId)}`, {
+      method: 'PATCH',
+      headers: _authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ title })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw _apiError(data, res.status);
+    return data;
+  },
+
+  async deleteNotebook(notebookId) {
+    const res = await fetch(`/api/notebooks/${encodeURIComponent(notebookId)}`, {
+      method: 'DELETE',
+      headers: _authHeaders()
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw _apiError(data, res.status);
     return data;
@@ -55,22 +99,22 @@ const Api = {
     }
   },
 
-  async ingestArxiv(query, maxPapers) {
+  async ingestArxiv(query, maxPapers, llmConfig = {}) {
     const res = await fetch('/api/ingest', {
       method: 'POST',
       headers: _authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ query, max_papers: maxPapers })
+      body: JSON.stringify({ query, max_papers: maxPapers, ...(llmConfig || {}) })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw _apiError(data, res.status);
     return data;
   },
 
-  async ingestArxivAsync(query, maxPapers, onUpdate) {
+  async ingestArxivAsync(query, maxPapers, onUpdate, llmConfig = {}) {
     const res = await fetch('/api/ingest/async', {
       method: 'POST',
       headers: _authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ query, max_papers: maxPapers })
+      body: JSON.stringify({ query, max_papers: maxPapers, ...(llmConfig || {}) })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw _apiError(data, res.status);

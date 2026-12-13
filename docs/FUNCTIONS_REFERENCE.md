@@ -64,9 +64,14 @@ Cross-encoder chấm điểm cặp `(query, document)` cho `Qwen3-Reranker` và 
 ### `src/ingestion/pdf_parser.py` — `class AcademicPDFParser`
 - `parse_pdf_to_pages(pdf_path: Path, paper_id: str) -> List[Dict]`: Chuyển đổi PDF nhiều cột sang danh sách `{"page": int, "text": str}` bằng `PyMuPDF4LLM` (fallback sang `PyMuPDF` thuần nếu lỗi), đồng thời lưu bản Markdown vào `data/parsed_md/`.
 
+### `src/ingestion/arxiv_html_parser.py` — `class ArxivHTMLParser`
+- `fetch_and_parse(paper_id, output_dir=None, download_images=True) -> Optional[List[Dict]]`: Ưu tiên tải và bóc tách HTML LaTeXML (`https://arxiv.org/html/{id}`), giữ nguyên công thức LaTeX (`<math alttext="...">`), bảng Markdown và ảnh hình vẽ; trả về `None` để fallback sang PDF khi không có HTML.
+- `parse_html(html_text, base_url="", image_dir=None, client=None, download_images=True) -> List[Dict]`: Bộ phân tích `_LatexmlContentParser` chuyển DOM LaTeXML thành `content_list` chuẩn RAG-Anything.
+
 ### `src/ingestion/chunker.py` — `class SectionAwareChunker`
-- `__init__(max_chars=1800, overlap_chars=200, skip_references=True)`
-- `chunk_paper(paper: PaperMetadata, pages_data: List[Dict]) -> List[SectionChunk]`: Tách bài báo thành các chunk theo tiêu đề mục chuẩn, giữ `Abstract` riêng, tự bỏ phần `References`/`Bibliography` và theo dõi danh sách số trang.
+- `__init__(max_chars=1800, overlap_chars=200, skip_references=True, chunking_mode=None, parent_max_chars=3000, child_max_chars=900)`
+- `chunk_paper_with_parents(paper: PaperMetadata, pages_data: List[Dict]) -> Tuple[List[SectionChunk], Dict[str, str]]`: Tạo phân đoạn phân cấp (`Section > Subsection`) theo chế độ Parent-Child (Small-to-Big), theo dõi số trang từng chunk và tự bỏ `References`/`Bibliography`.
+- `chunk_paper(paper: PaperMetadata, pages_data: List[Dict]) -> List[SectionChunk]`: Wrapper trả về danh sách `SectionChunk`.
 - `_should_skip_section(section_title: str) -> bool`: Kiểm tra mục cần loại bỏ.
 - `_split_text_with_overlap(text: str) -> List[str]`: Chia đoạn dài theo biên từ (`_tail_on_word_boundary`) và cắt đoạn quá khổ (`_slice_long_paragraph`) mà không làm đứt giữa từ.
 
@@ -94,7 +99,7 @@ Quản lý đồ thị trích dẫn có hướng bằng `NetworkX DiGraph` (thre
 - `get_related_papers(paper_ids: List[str], limit: int = 10) -> List[str]`: Tìm bài báo liên quan qua quan hệ trích dẫn trực tiếp và đồng trích dẫn (co-citation).
 - `save() -> None` & `load() -> None`: Lưu atomic (`.tmp` → `replace`) và nạp đồ thị JSON (tương thích cả khóa `links` và `edges`, tự sao lưu khi tệp hỏng).
 - `get_stats() -> Dict[str, int]`: Trả về `total_nodes`, `ingested_papers`, `total_citation_edges`.
-- `resolve_reference_titles(max_nodes: int = 40) -> int`: Giải mã hàng loạt OpenAlex ID (`W...`) thành tiêu đề bài báo đọc được.
+- `resolve_reference_titles(max_nodes: int = 40) -> int`: Giải mã hàng loạt OpenAlex ID (`W...`) thành tiêu đề bài báo đọc được và tự động hợp nhất (`_reconcile_alias_locked`) các nút `W...` trùng với bài báo ArXiv đã nạp trong kho.
 
 ---
 
@@ -108,7 +113,12 @@ Quản lý đồ thị trích dẫn có hướng bằng `NetworkX DiGraph` (thre
 
 ---
 
-## 6. LightRAG + RAG-Anything Engine (`src/rag_engines/lightrag_engine.py`)
+## 6. LightRAG + RAG-Anything Engine (`src/rag_engines/`)
+
+Kiến trúc tách thành 3 deep modules:
+- `src/rag_engines/vlm_client.py`: Chuẩn hóa ảnh (`detect_image_mime_and_b64`), nhận diện Ollama local (`is_local_ollama`), cấu hình VLM (`build_vlm_llm_client`) và thực thi gọi VLM đa phương thức (`execute_vision_call`).
+- `src/rag_engines/sidecar_store.py`: `ChunkSidecarStore` quản lý atomic `mininotebook_chunks.json` và chuyển đổi `content_list` sang Parent-Child `SectionChunk` (`content_list_to_parent_child_items`).
+- `src/rag_engines/lightrag_engine.py`: Điều phối `LightRAGEngine` (hỗ trợ đa lượt `history`, cô lập theo từng `NotebookWorkspace`).
 
 ### Helpers nội bộ
 - `_EngineMethodProxy`: Proxy async an toàn với `deepcopy`/`pickle` cho callback truyền vào LightRAG.
@@ -128,7 +138,8 @@ Engine Graph-RAG đa phương thức cốt lõi (kết hợp LightRAG + RAG-Anyt
   - `_vision_model_func(prompt, ..., image_data, messages, **kwargs)`: Gọi VLM (OpenAI-compatible hoặc Gemini native) để mô tả hình ảnh/biểu đồ; tự bật `think: False` cho Ollama khi `reasoning_effort` là `off`.
   - `_ensure_backends_async()`: Lazy-init `LightRAG` (tự giới hạn `llm_model_max_async=1`, `max_parallel_insert=1` khi chạy Ollama local) và `RAGAnything`.
 - **Lập chỉ mục & quản lý bài báo**:
-  - `_content_list_to_chunks_and_tagged_items(paper, content_list, chunker, max_chars)`: Chuyển kết quả MinerU thành `SectionChunk` (kèm `image_path`) và `tagged_items` gắn `[SOURCE_TAG: ...]`; **giữ lại cả hình vẽ không có caption** để VLM mô tả.
+  - `_prune_stuck_doc_status_async() -> int`: Dọn các mục `PENDING`/`PROCESSING`/`FAILED` mồ côi trong `kv_store_doc_status.json` trước khi nạp bài mới để tránh LightRAG replay dây chuyền.
+  - `_content_list_to_parent_child_items(paper, content_list, chunker, max_chars)`: Chuyển kết quả HTML/MinerU thành `SectionChunk` phân cấp (kèm `image_path` và `parents_by_id`) và `tagged_items` gắn `[SOURCE_TAG: ...]`.
   - `_try_ingest_multimodal_async(paper, pdf_path)` & `_insert_chunks_lightrag_async(paper, chunks)`: Nhánh nạp đa phương thức qua RAG-Anything và nhánh fallback thuần văn bản.
   - `_index_pdf_for_paper(paper, pdf_path, preparsed_pages=None, replace_existing=False) -> int`: Giữ `_storage_io_lock` xuyên suốt quá trình ghi LightRAG, dọn ID cũ và cập nhật sidecar.
   - `ingest_topic(query, max_papers=3) -> Dict`: Tìm và nạp hàng loạt bài báo theo chủ đề.

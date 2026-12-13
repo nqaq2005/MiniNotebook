@@ -2,29 +2,64 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import asdict
 import json
+from pathlib import Path
+from typing import Iterator, Optional
 
 from src.agent.nodes import LLMClient
 from src.config import settings
 from src.evaluation.eval_pipeline import RAGEvaluator, build_dynamic_benchmark
 from src.indexing.citation_graph import CitationGraphStore
 from src.ingestion.pipeline import sanitize_local_paper_id
+from src.models.schemas import PaperMetadata
 from src.rag_engines.lightrag_engine import VALID_LIGHTRAG_MODES, LightRAGEngine
 from src.storage.drive_sync import DriveSync
+from src.storage.notebook_manager import DEFAULT_NOTEBOOK_ID, NotebookManager, validate_notebook_id
 
 
 @contextmanager
-def _open_lightrag():
-    engine = LightRAGEngine()
+def _open_lightrag(notebook_id: str = DEFAULT_NOTEBOOK_ID) -> Iterator[LightRAGEngine]:
+    nb_id = validate_notebook_id(notebook_id)
+    if nb_id == DEFAULT_NOTEBOOK_ID:
+        engine = LightRAGEngine()
+        try:
+            yield engine
+        finally:
+            engine.close()
+        return
+
+    nm = NotebookManager()
     try:
-        yield engine
+        ws = nm.get_workspace(nb_id)
+    except KeyError as exc:
+        raise SystemExit(f"Error: {exc}") from None
+    try:
+        yield ws.engine
     finally:
-        engine.close()
+        nm.close_all()
+
+
+def _resolve_existing_arxiv_id_for_pdf(pdf_path: Path, citation_graph: CitationGraphStore) -> Optional[str]:
+    """Match a downloaded PDF filename (e.g. '2305.14314.pdf' or 'hep-th_9901001.pdf') to an ingested ArXiv ID."""
+    stem = pdf_path.stem
+    ingested_ids = citation_graph.get_ingested_paper_ids()
+    if stem in ingested_ids:
+        return stem
+    if "_" in stem:
+        slash_cand = stem.replace("_", "/", 1)
+        if slash_cand in ingested_ids:
+            return slash_cand
+    return None
 
 
 def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore) -> None:
-    pdf_dir = settings.raw_pdf_dir
-    ingested_ids = {n for n, attr in citation_graph.graph.nodes(data=True) if attr.get("ingested")}
-    candidates = [p for p in sorted(pdf_dir.glob("*.pdf")) if sanitize_local_paper_id(p.stem) not in ingested_ids]
+    pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
+    ingested_ids = citation_graph.get_ingested_paper_ids()
+    candidates = [
+        p
+        for p in sorted(pdf_dir.glob("*.pdf"))
+        if _resolve_existing_arxiv_id_for_pdf(p, citation_graph) is None
+        and sanitize_local_paper_id(p.stem) not in ingested_ids
+    ]
     if not candidates:
         print(f"[*] All local PDFs in {pdf_dir} are already indexed in LightRAG!")
         return
@@ -34,7 +69,7 @@ def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore)
         print(f"  -> Indexing '{pdf.name}'...")
         try:
             res = engine.ingest_local_pdf(pdf)
-            n_chunks = int(res.get("chunks_indexed", 0))
+            n_chunks = int(res.get("chunks_indexed", 0) or 0)
             total_chunks += n_chunks
             ok_count += 1
             print(f"     ✓ Added {res['paper_id']} ({n_chunks} chunks)")
@@ -53,9 +88,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing = sub.add_parser("ingest", help="Search ArXiv, download, parse, and index papers")
     p_ing.add_argument("--query", "-q", required=True, help="ArXiv search query or ID")
     p_ing.add_argument("--max-papers", "-n", type=int, default=2, help="Number of papers to ingest")
+    p_ing.add_argument("--notebook", "-N", default=DEFAULT_NOTEBOOK_ID, help="Target notebook ID")
 
-    sub.add_parser("reindex", help="Re-ingest all local PDFs into LightRAG")
-    sub.add_parser("sync-local", help="Scan data/raw_pdfs and ingest all unindexed PDF files")
+    p_re = sub.add_parser("reindex", help="Re-ingest all local PDFs into LightRAG")
+    p_re.add_argument("--notebook", "-N", default=DEFAULT_NOTEBOOK_ID, help="Target notebook ID")
+
+    p_sl = sub.add_parser("sync-local", help="Scan raw_pdfs and ingest all unindexed PDF files")
+    p_sl.add_argument("--notebook", "-N", default=DEFAULT_NOTEBOOK_ID, help="Target notebook ID")
 
     p_ask = sub.add_parser("ask", help="Ask a literature review question")
     p_ask.add_argument("--question", "-q", required=True, help="Research question to ask")
@@ -65,9 +104,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--model", default=None)
     p_ask.add_argument("--reasoning-effort", default=None, choices=["low", "medium", "high", "off"])
     p_ask.add_argument("--language", default="vi", choices=["vi", "en"])
+    p_ask.add_argument("--notebook", "-N", default=DEFAULT_NOTEBOOK_ID, help="Target notebook ID")
 
-    sub.add_parser("stats", help="Show LightRAG and Citation Graph statistics")
-    sub.add_parser("eval", help="Run LightRAG retrieval mode evaluation & ablation benchmark")
+    p_st = sub.add_parser("stats", help="Show LightRAG and Citation Graph statistics")
+    p_st.add_argument("--notebook", "-N", default=DEFAULT_NOTEBOOK_ID, help="Target notebook ID")
+
+    p_ev = sub.add_parser("eval", help="Run LightRAG retrieval mode evaluation & ablation benchmark")
+    p_ev.add_argument("--notebook", "-N", default=DEFAULT_NOTEBOOK_ID, help="Target notebook ID")
+
+    p_nb = sub.add_parser("notebooks", help="Manage isolated research notebooks")
+    nb_sub = p_nb.add_subparsers(dest="nb_action", required=True)
+    nb_sub.add_parser("list", help="List all notebooks")
+    nb_create = nb_sub.add_parser("create", help="Create a new notebook")
+    nb_create.add_argument("--title", "-t", required=True, help="Notebook title")
+    nb_create.add_argument("--id", default=None, help="Optional notebook slug ID")
+    nb_rename = nb_sub.add_parser("rename", help="Rename a notebook")
+    nb_rename.add_argument("--id", required=True, help="Notebook ID")
+    nb_rename.add_argument("--title", "-t", required=True, help="New notebook title")
+    nb_del = nb_sub.add_parser("delete", help="Delete a non-default notebook")
+    nb_del.add_argument("--id", required=True, help="Notebook ID")
 
     p_sync = sub.add_parser("sync", help="Sync local storage with Google Drive")
     p_sync.add_argument("sync_action", choices=["pull", "push", "status"])
@@ -95,22 +150,70 @@ def main():
     if drive_sync is not None:
         drive_sync.pull()
 
+    if args.command == "notebooks":
+        nm = NotebookManager()
+        try:
+            if args.nb_action == "list":
+                print(json.dumps({"notebooks": nm.list_notebooks()}, ensure_ascii=False, indent=2))
+                return
+            if args.nb_action == "create":
+                res = nm.create_notebook(title=args.title, notebook_id=args.id)
+            elif args.nb_action == "rename":
+                res = nm.rename_notebook(notebook_id=args.id, title=args.title)
+            else:
+                res = nm.delete_notebook(notebook_id=args.id)
+        except (ValueError, KeyError) as exc:
+            raise SystemExit(f"Error: {exc}") from None
+        if drive_sync is not None:
+            drive_sync.flush()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    notebook_id = getattr(args, "notebook", DEFAULT_NOTEBOOK_ID)
+
     if args.command == "ingest":
-        print(f"[*] Ingesting up to {args.max_papers} papers for query: '{args.query}' (LightRAG)...")
-        with _open_lightrag() as engine:
+        print(f"[*] Ingesting up to {args.max_papers} papers for query: '{args.query}' (notebook={notebook_id})...")
+        with _open_lightrag(notebook_id) as engine:
             res = engine.ingest_topic(query=args.query, max_papers=args.max_papers)
         if drive_sync is not None:
             drive_sync.flush()
         print(json.dumps(res, indent=2))
 
     elif args.command == "reindex":
-        print("[*] Re-ingesting local PDFs into LightRAG...")
-        with _open_lightrag() as engine:
-            pdfs = sorted(settings.raw_pdf_dir.glob("*.pdf"))
+        print(f"[*] Re-ingesting local PDFs into LightRAG (notebook={notebook_id})...")
+        with _open_lightrag(notebook_id) as engine:
+            pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
+            pdfs = sorted(pdf_dir.glob("*.pdf"))
             total_chunks, ok_count, failed = 0, 0, []
             for pdf in pdfs:
                 try:
-                    total_chunks += int(engine.ingest_local_pdf(pdf).get("chunks_indexed", 0))
+                    existing_aid = _resolve_existing_arxiv_id_for_pdf(pdf, engine.citation_graph)
+                    if existing_aid is not None:
+                        node = engine.citation_graph.get_paper_node(existing_aid) or {}
+                        with engine.citation_graph._lock:
+                            refs = (
+                                [str(v) for _, v in engine.citation_graph.graph.out_edges(existing_aid)]
+                                if engine.citation_graph.graph.has_node(existing_aid)
+                                else []
+                            )
+                        paper = PaperMetadata(
+                            paper_id=existing_aid,
+                            title=str(node.get("title") or existing_aid),
+                            authors=list(node.get("authors") or []),
+                            published_date=None,
+                            abstract="",
+                            pdf_url=None,
+                            categories=list(node.get("categories") or ["arXiv"]),
+                            citation_count=int(node.get("citation_count") or 0),
+                            references=refs,
+                            local_pdf_path=str(pdf),
+                            openalex_id=node.get("openalex_id"),
+                        )
+                        total_chunks += int(engine._index_pdf_for_paper(paper=paper, pdf_path=pdf, replace_existing=True))
+                        engine.citation_graph.add_paper(paper)
+                        engine.citation_graph.save()
+                    else:
+                        total_chunks += int(engine.ingest_local_pdf(pdf, force=True).get("chunks_indexed", 0) or 0)
                     ok_count += 1
                 except Exception as exc:
                     failed.append((pdf.name, str(exc)))
@@ -122,7 +225,7 @@ def main():
             drive_sync.flush()
 
     elif args.command == "sync-local":
-        with _open_lightrag() as engine:
+        with _open_lightrag(notebook_id) as engine:
             _sync_local_pdfs(engine, engine.citation_graph)
         if drive_sync is not None:
             drive_sync.flush()
@@ -132,7 +235,7 @@ def main():
         llm_kw = dict(provider=args.provider, base_url=args.base_url, model_name=args.model, reasoning_effort=args.reasoning_effort)
         try:
             client = LLMClient(**llm_kw)
-            with _open_lightrag() as engine:
+            with _open_lightrag(notebook_id) as engine:
                 response = engine.run(args.question, language=lang, mode=args.mode, llm_client=client)
         except ValueError as exc:
             raise SystemExit(f"Error: {exc}") from None
@@ -144,20 +247,24 @@ def main():
         print(f"\nGrounded Check: {response.is_grounded} | Citations used: {len(response.citations)}")
 
     elif args.command == "stats":
-        with _open_lightrag() as engine:
+        with _open_lightrag(notebook_id) as engine:
             print(json.dumps(engine.get_stats(), indent=2))
 
     elif args.command == "eval":
         evaluator = RAGEvaluator()
-        with _open_lightrag() as engine:
+        with _open_lightrag(notebook_id) as engine:
             samples = build_dynamic_benchmark(engine)
-            print(f"[*] Running LightRAG ablation across {len(samples)} questions...")
+            print(f"[*] Running LightRAG ablation across {len(samples)} questions (notebook={notebook_id})...")
             ablation = evaluator.run_ablation_study(engine=engine, samples=samples)
         print("\n=== LIGHTRAG ABLATION BENCHMARK SUMMARY ===")
         header = f"{'Mode':<10} | {'Ctx Precision':<14} | {'Ctx Recall':<12} | {'Faithfulness':<14} | {'Ans Relevance':<14}"
         print(header + "\n" + "-" * len(header))
         for m_name, m in ablation.items():
-            print(f"{m_name:<10} | {m['mean_context_precision']:<14.3f} | {m['mean_context_recall']:<12.3f} | {m['mean_citation_faithfulness']:<14.3f} | {m['mean_answer_relevance']:<14.3f}")
+            mean_cp = float(m["mean_context_precision"])  # type: ignore[arg-type]
+            mean_cr = float(m["mean_context_recall"])  # type: ignore[arg-type]
+            mean_cf = float(m["mean_citation_faithfulness"])  # type: ignore[arg-type]
+            mean_ar = float(m["mean_answer_relevance"])  # type: ignore[arg-type]
+            print(f"{m_name:<10} | {mean_cp:<14.3f} | {mean_cr:<12.3f} | {mean_cf:<14.3f} | {mean_ar:<14.3f}")
 
 
 if __name__ == "__main__":

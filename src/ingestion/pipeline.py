@@ -56,26 +56,32 @@ def _is_within_dir(target: Path, base_dir: Path) -> bool:
         return False
 
 
-def cleanup_paper_disk_files(paper_id: str) -> None:
+def cleanup_paper_disk_files(
+    paper_id: str,
+    raw_pdf_dir: Optional[Path] = None,
+    parsed_md_dir: Optional[Path] = None,
+) -> None:
     """Delete cached raw PDF, parsed Markdown, and multimodal output directory safely within data dirs."""
     pid = validate_paper_id(paper_id)
     safe_id = pid.replace("/", "_")
     if safe_id in ("", ".", ".."):
         return
-    pdf_file = settings.raw_pdf_dir / f"{safe_id}.pdf"
-    if pdf_file.exists() and _is_within_dir(pdf_file, settings.raw_pdf_dir):
+    target_raw_dir = raw_pdf_dir or settings.raw_pdf_dir
+    target_parsed_dir = parsed_md_dir or settings.parsed_md_dir
+    pdf_file = target_raw_dir / f"{safe_id}.pdf"
+    if pdf_file.exists() and _is_within_dir(pdf_file, target_raw_dir):
         try:
             pdf_file.unlink(missing_ok=True)
         except Exception:
             pass
-    md_re = re.compile(rf"^{re.escape(safe_id)}(?:_page\d+)?\.md$")
-    if settings.parsed_md_dir.is_dir():
-        for fpath in settings.parsed_md_dir.iterdir():
-            if fpath.is_file() and md_re.match(fpath.name) and _is_within_dir(fpath, settings.parsed_md_dir):
+    md_re = re.compile(rf"^{re.escape(safe_id)}(?:_page\d+|_html)?\.md$")
+    if target_parsed_dir.is_dir():
+        for fpath in target_parsed_dir.iterdir():
+            if fpath.is_file() and md_re.match(fpath.name) and _is_within_dir(fpath, target_parsed_dir):
                 try:
                     fpath.unlink(missing_ok=True)
                 except Exception:
                     pass
-    parsed_subdir = settings.parsed_md_dir / safe_id
-    if parsed_subdir.is_dir() and _is_within_dir(parsed_subdir, settings.parsed_md_dir):
+    parsed_subdir = target_parsed_dir / safe_id
+    if parsed_subdir.is_dir() and _is_within_dir(parsed_subdir, target_parsed_dir):
         shutil.rmtree(parsed_subdir, ignore_errors=True)

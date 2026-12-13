@@ -122,6 +122,7 @@ class CrossEncoderReranker:
                     raw_scores = self._qwen_reranker.score_pairs(query=query, documents=docs)
                 probs = [float(s) for s in raw_scores]
             else:
+                assert self._cross_encoder is not None
                 probs = [self._sigmoid(float(s)) for s in self._cross_encoder.rerank(query=query, documents=docs)]
             for passage, ce_prob in zip(passages, probs):
                 passage.rerank_score = float(ce_prob)
@@ -143,11 +144,16 @@ class CrossEncoderReranker:
                 title_overlap = len(q_set & title_tokens) / max(len(q_set), 1)
                 bigram_overlap = len(q_bigrams & d_bigrams) / max(len(q_bigrams), 1) if q_bigrams else 0.0
 
-                passage.rerank_score = (
-                    0.45 * token_overlap
-                    + 0.35 * title_overlap
-                    + 0.25 * bigram_overlap
-                    + 0.20 * float(passage.retrieval_score)
+                ret_score = min(1.0, max(0.0, float(passage.retrieval_score)))
+                passage.rerank_score = min(
+                    1.0,
+                    max(
+                        0.0,
+                        0.40 * token_overlap
+                        + 0.25 * title_overlap
+                        + 0.20 * bigram_overlap
+                        + 0.15 * ret_score,
+                    ),
                 )
 
         ranked = sorted(passages, key=lambda p: p.rerank_score, reverse=True)

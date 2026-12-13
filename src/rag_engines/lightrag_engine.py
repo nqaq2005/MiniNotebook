@@ -1,9 +1,7 @@
 import asyncio
-import base64
 import contextvars
 import importlib.util
 import inspect
-import json
 import logging
 import os
 import re
@@ -13,11 +11,9 @@ import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
+from typing import Any, Callable, Coroutine, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar, cast
 
-import httpx
-
-from src.agent.nodes import AgentNodes, LLMClient
+from src.agent.nodes import AgentNodes, LLMClient, normalize_chat_history
 from src.agent.state import ResearchAgentState
 from src.agent.workflow import passage_to_dict
 from src.config import settings
@@ -28,7 +24,22 @@ from src.ingestion.arxiv_html_parser import ArxivHTMLParser, is_arxiv_paper_id
 from src.ingestion.chunker import SectionAwareChunker
 from src.ingestion.pdf_parser import AcademicPDFParser
 from src.ingestion.pipeline import cleanup_paper_disk_files, infer_pdf_title, sanitize_local_paper_id
-from src.models.schemas import PaperMetadata, RetrievedPassage, SectionChunk, SynthesisResponse
+from src.models.schemas import ChatTurn, PaperMetadata, RetrievedPassage, SectionChunk, SynthesisResponse
+from src.rag_engines.sidecar_store import (
+    ChunkSidecarStore,
+    content_list_to_chunks_and_tagged_items,
+    content_list_to_parent_child_items,
+    format_provenance_chunk,
+    sanitize_id_token,
+)
+from src.rag_engines.vlm_client import (
+    build_vlm_llm_client,
+    detect_image_mime_and_b64,
+    execute_vision_call,
+    fold_history_into_prompt,
+    is_local_ollama,
+    messages_have_images,
+)
 from src.retrieval.reranker import CrossEncoderReranker
 
 logger = logging.getLogger(__name__)
@@ -37,7 +48,7 @@ T = TypeVar("T")
 VALID_LIGHTRAG_MODES = ("local", "global", "hybrid", "mix", "naive")
 _EMPTY_KEYWORDS_JSON = '{"high_level_keywords": [], "low_level_keywords": []}'
 _CHUNK_ID_MARKER_RE = re.compile(r"chunk_id:\s*([^\]|\n]+)")
-_SOURCE_TAG_LINE_RE = re.compile(r"\[SOURCE_TAG:[^\]]*\]")
+_SOURCE_TAG_LINE_RE = re.compile(r"\[SOURCE_TAG:\s*(?:\[[^\]]*\]|[^\]])*\]")
 _CHUNK_SECTION_SPLIT_RE = re.compile(r"-{3,}\s*(?:Document Chunks|Sources|Text Chunks)[^-]*-{3,}", re.IGNORECASE)
 
 _ACTIVE_LLM_CLIENT: contextvars.ContextVar[Optional[LLMClient]] = contextvars.ContextVar(
@@ -47,6 +58,10 @@ _EMBED_IS_QUERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_mininotebook_embed_is_query", default=False
 )
 _ENGINE_REGISTRY: Dict[str, "weakref.ref[LightRAGEngine]"] = {}
+
+# Backward-compatible re-exports
+_detect_image_mime_and_b64 = detect_image_mime_and_b64
+_sanitize_id_token = sanitize_id_token
 
 
 class _LightRAGIndexingError(RuntimeError):
@@ -152,48 +167,8 @@ class _AsyncLoopRunner:
             thread.join(timeout=3.0)
 
 
-def _sanitize_id_token(raw: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.\-]+", "_", raw.strip()) or "doc"
-
-
-def _detect_image_mime_and_b64(image_data: Any) -> Optional[Tuple[str, str]]:
-    if image_data is None:
-        return None
-    if isinstance(image_data, (bytes, bytearray)):
-        if not image_data:
-            return None
-        mime = "image/png" if bytes(image_data).startswith(b"\x89PNG") else "image/jpeg"
-        return mime, base64.b64encode(bytes(image_data)).decode("ascii")
-    if isinstance(image_data, Path) or (
-        isinstance(image_data, str) and len(image_data) < 1024 and not image_data.startswith("data:") and "\n" not in image_data
-    ):
-        try:
-            p = Path(image_data).expanduser().resolve()
-            allowed_roots = (settings.parsed_md_dir, settings.raw_pdf_dir, settings.lightrag_working_dir)
-            if p.is_file():
-                if not any(p.is_relative_to(Path(r).resolve()) for r in allowed_roots):
-                    logger.warning("Refusing to read image outside data directories: %s", p)
-                    return None
-                raw = p.read_bytes()
-                if not raw:
-                    return None
-                ext = p.suffix.lower()
-                mime = "image/png" if (ext == ".png" or raw.startswith(b"\x89PNG")) else ("image/webp" if ext == ".webp" else "image/jpeg")
-                return mime, base64.b64encode(raw).decode("ascii")
-        except OSError:
-            pass
-    if isinstance(image_data, str) and image_data.strip():
-        s = image_data.strip()
-        if s.startswith("data:"):
-            m = re.match(r"^data:([^;]+);base64,(.+)$", s, re.DOTALL)
-            if m:
-                return m.group(1).strip(), re.sub(r"\s+", "", m.group(2))
-        return "image/jpeg", re.sub(r"\s+", "", s)
-    return None
-
-
 class LightRAGEngine:
-    """Pluggable Multimodal Graph-RAG engine wrapping LightRAG and optional RAG-Anything."""
+    """Pluggable Multimodal Graph-RAG orchestrator wrapping LightRAG, RAG-Anything, VLM, and ChunkSidecarStore."""
 
     SIDECAR_FILENAME = "mininotebook_chunks.json"
 
@@ -214,7 +189,7 @@ class LightRAGEngine:
         self.embedder: EmbedderProtocol = embedder or get_default_embedder()
         self.base_working_dir = Path(working_dir or settings.lightrag_working_dir)
         model_tag = getattr(self.embedder, "model_name", None) or type(self.embedder).__name__
-        self.working_dir = self.base_working_dir / f"{_sanitize_id_token(str(model_tag))}_{self.embedder.dimension}"
+        self.working_dir = self.base_working_dir / f"{sanitize_id_token(str(model_tag))}_{self.embedder.dimension}"
         self.working_dir.mkdir(parents=True, exist_ok=True)
 
         self._reranker: Optional[CrossEncoderReranker] = reranker
@@ -225,20 +200,52 @@ class LightRAGEngine:
         self.html_parser: ArxivHTMLParser = html_parser or ArxivHTMLParser()
         self.chunker: SectionAwareChunker = chunker or SectionAwareChunker()
 
-        self._lightrag: Optional[Any] = lightrag_instance or (getattr(rag_anything_instance, "lightrag", None) if rag_anything_instance else None)
+        self._lightrag: Optional[Any] = lightrag_instance or (
+            getattr(rag_anything_instance, "lightrag", None) if rag_anything_instance else None
+        )
         self._rag_anything: Optional[Any] = rag_anything_instance
         self._lock = threading.RLock()
         self._storage_io_lock = threading.RLock()
         self._async_init_lock: Optional[asyncio.Lock] = None
+        self._ollama_sem: Optional[asyncio.Semaphore] = None
         self._loop_runner = _AsyncLoopRunner()
         self._engine_id = uuid.uuid4().hex
         _ENGINE_REGISTRY[self._engine_id] = weakref.ref(self)
 
-        self.sidecar_path = self.working_dir / self.SIDECAR_FILENAME
-        self.chunks_by_id: Dict[str, SectionChunk] = {}
-        self.parents_by_id: Dict[str, str] = {}
-        self.doc_ids_by_paper: Dict[str, List[str]] = {}
-        self._load_sidecar()
+        self._sidecar = ChunkSidecarStore(self.working_dir / self.SIDECAR_FILENAME, lock=self._lock)
+        self._sidecar.load()
+
+    @property
+    def sidecar_path(self) -> Path:
+        return self._sidecar.sidecar_path
+
+    @sidecar_path.setter
+    def sidecar_path(self, value: Path) -> None:
+        self._sidecar.sidecar_path = Path(value)
+
+    @property
+    def chunks_by_id(self) -> Dict[str, SectionChunk]:
+        return self._sidecar.chunks_by_id
+
+    @chunks_by_id.setter
+    def chunks_by_id(self, value: Dict[str, SectionChunk]) -> None:
+        self._sidecar.chunks_by_id = value
+
+    @property
+    def parents_by_id(self) -> Dict[str, str]:
+        return self._sidecar.parents_by_id
+
+    @parents_by_id.setter
+    def parents_by_id(self, value: Dict[str, str]) -> None:
+        self._sidecar.parents_by_id = value
+
+    @property
+    def doc_ids_by_paper(self) -> Dict[str, List[str]]:
+        return self._sidecar.doc_ids_by_paper
+
+    @doc_ids_by_paper.setter
+    def doc_ids_by_paper(self, value: Dict[str, List[str]]) -> None:
+        self._sidecar.doc_ids_by_paper = value
 
     @property
     def reranker(self) -> CrossEncoderReranker:
@@ -260,11 +267,7 @@ class LightRAGEngine:
         self._loop_runner.close()
 
     def reload_storage(self, flush_existing: bool = False) -> None:
-        """Reset in-memory LightRAG/RAG-Anything instances and reload sidecar after external disk updates (e.g., DriveSync pull).
-
-        By default (`flush_existing=False`), stale in-memory storage handles are dropped without calling
-        `finalize_storages()` so they cannot overwrite files that were just pulled from Google Drive.
-        """
+        """Reset in-memory LightRAG/RAG-Anything instances and reload sidecar after external disk updates."""
         with self._storage_io_lock:
             if flush_existing and self._lightrag is not None and hasattr(self._lightrag, "finalize_storages"):
                 try:
@@ -273,52 +276,30 @@ class LightRAGEngine:
                     logger.debug("LightRAG finalize_storages() skipped during reload_storage: %s", exc)
             self._lightrag = None
             self._rag_anything = None
-            self._load_sidecar()
+            self._sidecar.load()
 
     def _load_sidecar(self) -> None:
-        with self._lock:
-            if not self.sidecar_path.exists():
-                self.chunks_by_id = {}
-                self.parents_by_id = {}
-                self.doc_ids_by_paper = {}
-                return
-            try:
-                raw = json.loads(self.sidecar_path.read_text(encoding="utf-8"))
-                loaded_chunks: Dict[str, SectionChunk] = {}
-                for payload in (raw.get("chunks_by_id") or {}).values():
-                    if isinstance(payload, dict):
-                        chunk = SectionChunk(**payload)
-                        loaded_chunks[chunk.chunk_id] = chunk
-                self.chunks_by_id = loaded_chunks
-                self.parents_by_id = {
-                    str(pid): str(txt)
-                    for pid, txt in (raw.get("parents_by_id") or {}).items()
-                    if isinstance(txt, str) and txt.strip()
-                }
-                doc_ids: Dict[str, List[str]] = {
-                    str(pid): [str(x) for x in ids]
-                    for pid, ids in (raw.get("doc_ids_by_paper") or {}).items()
-                    if isinstance(ids, list)
-                }
-                for cid, chunk in self.chunks_by_id.items():
-                    bucket = doc_ids.setdefault(chunk.paper_id, [])
-                    if cid not in bucket:
-                        bucket.append(cid)
-                self.doc_ids_by_paper = doc_ids
-            except Exception as exc:
-                logger.warning("Failed to load LightRAG chunk sidecar '%s': %s", self.sidecar_path, exc)
+        self._sidecar.load()
 
     def _save_sidecar(self) -> None:
-        with self._lock:
-            self.working_dir.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "chunks_by_id": {cid: c.model_dump() for cid, c in self.chunks_by_id.items()},
-                "parents_by_id": self.parents_by_id,
-                "doc_ids_by_paper": self.doc_ids_by_paper,
-            }
-            tmp = self.sidecar_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self.sidecar_path)
+        self._sidecar.save()
+
+    def _get_ollama_sem(self) -> asyncio.Semaphore:
+        if self._ollama_sem is None:
+            self._ollama_sem = asyncio.Semaphore(1)
+        return self._ollama_sem
+
+    def _run_with_llm(self, coro_factory: Callable[[], Coroutine[Any, Any, T]], llm_client: Optional[LLMClient] = None) -> T:
+        active = llm_client or self.llm_client
+
+        async def _wrapped() -> T:
+            tok = _ACTIVE_LLM_CLIENT.set(active)
+            try:
+                return await coro_factory()
+            finally:
+                _ACTIVE_LLM_CLIENT.reset(tok)
+
+        return self._loop_runner.run(_wrapped())
 
     async def _async_embed(self, texts: List[str]) -> Any:
         try:
@@ -347,21 +328,19 @@ class LightRAGEngine:
 
     @staticmethod
     def _fold_history_into_prompt(prompt: str, history_messages: Optional[List[Dict[str, Any]]]) -> str:
-        if not history_messages:
-            return prompt
-        lines: List[str] = []
-        for msg in history_messages:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            text = (
-                "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict) and p.get("type") == "text")
-                if isinstance(content, list)
-                else str(content or "")
-            ).strip()
-            if text:
-                lines.append(f"{str(msg.get('role') or 'user').strip().upper()}: {text}")
-        return f"Conversation History:\n" + "\n".join(lines) + f"\n\nCurrent Input:\n{prompt}" if lines else prompt
+        return fold_history_into_prompt(prompt, history_messages)
+
+    @staticmethod
+    def _build_vlm_llm_client(active_llm: LLMClient) -> LLMClient:
+        return build_vlm_llm_client(active_llm)
+
+    @staticmethod
+    def _is_local_ollama(client: Optional[LLMClient]) -> bool:
+        return is_local_ollama(client)
+
+    @staticmethod
+    def _messages_have_images(messages: Optional[List[Dict[str, Any]]]) -> bool:
+        return messages_have_images(messages)
 
     async def _llm_model_func(
         self,
@@ -377,14 +356,22 @@ class LightRAGEngine:
                 return _EMPTY_KEYWORDS_JSON
             raise RuntimeError("LightRAG graph indexing requires a configured LLM (set LLM_PROVIDER/LLM_MODEL/API key or LLM_BASE_URL).")
 
-        full_prompt = self._fold_history_into_prompt(prompt, history_messages)
+        full_prompt = fold_history_into_prompt(prompt, history_messages)
         temperature = float(kwargs.get("temperature", 0.1))
         call_exc: Optional[Exception] = None
         generated = ""
-        try:
-            generated = await asyncio.to_thread(
+
+        async def _invoke() -> str:
+            return await asyncio.to_thread(
                 lambda: "".join(t for k, t in client.stream(full_prompt, temperature, system_prompt) if k == "token").strip()
             )
+
+        try:
+            if is_local_ollama(client):
+                async with self._get_ollama_sem():
+                    generated = await _invoke()
+            else:
+                generated = await _invoke()
         except Exception as exc:
             call_exc = exc
             logger.warning("LightRAG LLM callback failed: %s", exc)
@@ -395,47 +382,6 @@ class LightRAGEngine:
             raise RuntimeError(f"LightRAG LLM call failed: {client.last_error or call_exc or 'empty response'}")
         return generated
 
-    def _build_vlm_llm_client(self, active_llm: LLMClient) -> LLMClient:
-        vlm_model = settings.vlm_model.strip() or active_llm.model_name
-        override_url = settings.vlm_base_url.strip()
-        vlm_base_url = override_url or active_llm.base_url
-        low = vlm_base_url.lower()
-        is_gemini_url = any(tok in low for tok in ("generativelanguage.googleapis.com", "/v1beta/models", ":generatecontent", ":streamgeneratecontent"))
-
-        if override_url and override_url != active_llm.base_url:
-            if is_gemini_url:
-                vlm_provider = "gemini"
-                api_key = LLMClient._pick_valid_key(settings.gemini_api_key, settings.custom_api_key, active_llm.api_key)
-            else:
-                vlm_provider = "custom"
-                api_key = LLMClient._pick_valid_key(settings.custom_api_key, settings.openai_api_key, active_llm.api_key)
-        else:
-            vlm_provider = "gemini" if is_gemini_url else active_llm.provider
-            api_key = active_llm.api_key
-
-        return LLMClient(
-            api_key=api_key, model_name=vlm_model, provider=vlm_provider, base_url=vlm_base_url,
-            timeout=active_llm.timeout, max_tokens=active_llm.max_tokens,
-            reasoning_effort=active_llm.reasoning_effort, transport=active_llm.transport,
-        )
-
-    @staticmethod
-    def _is_local_ollama(client: Optional[LLMClient]) -> bool:
-        if client is None:
-            return False
-        if client.provider == "ollama":
-            return True
-        url = (client.base_url or "").lower()
-        return ":11434" in url and any(h in url for h in ("localhost", "127.0.0.1", "::1", "host.docker.internal", "//ollama:"))
-
-    @staticmethod
-    def _messages_have_images(messages: Optional[List[Dict[str, Any]]]) -> bool:
-        return any(
-            isinstance(part, dict) and part.get("type") in ("image_url", "image", "input_image")
-            for msg in (messages or []) if isinstance(msg, dict) and isinstance(msg.get("content"), list)
-            for part in msg["content"]
-        )
-
     async def _vision_model_func(
         self,
         prompt: str,
@@ -445,124 +391,29 @@ class LightRAGEngine:
         messages: Optional[List[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> str:
-        norm_img = _detect_image_mime_and_b64(image_data)
-        if norm_img is None and not self._messages_have_images(messages):
-            if messages and not prompt:
-                texts, sys_p = [], system_prompt
-                for m in messages:
-                    if not isinstance(m, dict):
-                        continue
-                    c = m.get("content", "")
-                    val = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text") if isinstance(c, list) else str(c)
-                    if m.get("role") == "system" and not sys_p:
-                        sys_p = val
-                    elif val.strip():
-                        texts.append(val.strip())
-                return await self._llm_model_func("\n\n".join(texts), system_prompt=sys_p, history_messages=history_messages, **kwargs)
-            return await self._llm_model_func(prompt, system_prompt=system_prompt, history_messages=history_messages, **kwargs)
+        active_llm = _ACTIVE_LLM_CLIENT.get() or self.llm_client
+        return await execute_vision_call(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            history_messages=history_messages,
+            image_data=image_data,
+            messages=messages,
+            active_llm=active_llm,
+            text_fallback=self._llm_model_func,
+            ollama_sem=self._get_ollama_sem(),
+            **kwargs,
+        )
 
-        try:
-            vlm = self._build_vlm_llm_client(_ACTIVE_LLM_CLIENT.get() or self.llm_client)
-        except Exception as exc:
-            logger.warning("Invalid VLM configuration: %s", exc)
-            return ""
-        if not vlm.is_configured:
-            return ""
-
-        temperature = float(kwargs.get("temperature", 0.1))
-        timeout_cfg = httpx.Timeout(vlm.timeout, connect=20.0, write=30.0, pool=30.0)
-        url = vlm.resolve_endpoint_url(stream=False)
-        headers = {"Content-Type": "application/json"}
-
-        def _post_sync(req_url: str, payload: Dict[str, Any], hdrs: Dict[str, str]) -> httpx.Response:
-            with httpx.Client(timeout=timeout_cfg, transport=vlm.transport) as cli:
-                return cli.post(req_url, json=payload, headers=hdrs)
-
-        try:
-            if vlm.is_openai_compatible:
-                if LLMClient._is_valid_key(vlm.api_key):
-                    headers["Authorization"] = f"Bearer {vlm.api_key}"
-                if messages:
-                    req_messages = messages
-                else:
-                    req_messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
-                        {"role": hm["role"], "content": hm["content"]}
-                        for hm in (history_messages or []) if isinstance(hm, dict) and hm.get("role") and hm.get("content")
-                    ]
-                    assert norm_img is not None
-                    user_content: List[Dict[str, Any]] = ([{"type": "text", "text": prompt}] if prompt else []) + [
-                        {"type": "image_url", "image_url": {"url": f"data:{norm_img[0]};base64,{norm_img[1]}"}}
-                    ]
-                    req_messages.append({"role": "user", "content": user_content})
-                payload: Dict[str, Any] = {"model": vlm.model_name, "messages": req_messages, "temperature": temperature, "stream": False}
-                if vlm.max_tokens and vlm.max_tokens > 0:
-                    payload["max_tokens"] = vlm.max_tokens
-                if self._is_local_ollama(vlm) and (vlm.reasoning_effort or "").lower() in ("off", "none"):
-                    payload["think"] = False
-                resp = await asyncio.to_thread(_post_sync, url, payload, headers)
-                if resp.status_code >= 400:
-                    logger.warning("OpenAI-compatible VLM HTTP %s: %s", resp.status_code, resp.text[:250])
-                    return ""
-                choice = (resp.json().get("choices") or [{}])[0]
-                content = (choice.get("message") or {}).get("content") or choice.get("text") or ""
-                return re.sub(r"<think>.*?</think>", "", str(content), flags=re.DOTALL).strip()
-
-            # Native Gemini multimodal endpoint
-            if LLMClient._is_valid_key(vlm.api_key):
-                headers["x-goog-api-key"] = vlm.api_key
-            parts: List[Dict[str, Any]] = []
-            eff_sys = system_prompt
-            if messages:
-                for m in messages:
-                    if not isinstance(m, dict):
-                        continue
-                    c = m.get("content", "")
-                    if m.get("role") == "system" and isinstance(c, str) and not eff_sys:
-                        eff_sys = c
-                    elif isinstance(c, str) and c.strip():
-                        parts.append({"text": c})
-                    elif isinstance(c, list):
-                        for it in c:
-                            if not isinstance(it, dict):
-                                continue
-                            if it.get("type") == "text" and it.get("text"):
-                                parts.append({"text": str(it["text"])})
-                            elif it.get("type") == "image_url":
-                                parsed = _detect_image_mime_and_b64((it.get("image_url") or {}).get("url"))
-                                if parsed:
-                                    parts.append({"inline_data": {"mime_type": parsed[0], "data": parsed[1]}})
-            else:
-                full_text = self._fold_history_into_prompt(prompt, history_messages)
-                if full_text:
-                    parts.append({"text": full_text})
-                if norm_img is not None:
-                    parts.append({"inline_data": {"mime_type": norm_img[0], "data": norm_img[1]}})
-            if not parts:
-                return ""
-            gen_cfg: Dict[str, Any] = {"temperature": temperature}
-            if vlm.max_tokens and vlm.max_tokens > 0:
-                gen_cfg["maxOutputTokens"] = vlm.max_tokens
-            payload = {"contents": [{"role": "user", "parts": parts}], "generationConfig": gen_cfg}
-            if eff_sys:
-                payload["systemInstruction"] = {"parts": [{"text": eff_sys}]}
-            resp = await asyncio.to_thread(_post_sync, url, payload, headers)
-            if resp.status_code >= 400:
-                logger.warning("Gemini VLM HTTP %s: %s", resp.status_code, resp.text[:250])
-                return ""
-            out = [p.get("text", "") for cand in resp.json().get("candidates") or [] for p in (cand.get("content") or {}).get("parts") or [] if not p.get("thought") and p.get("text")]
-            return "".join(out).strip()
-        except Exception as exc:
-            logger.warning("VLM multimodal call failed: %s", exc)
-            return ""
-
-    async def _ensure_backends_async(self) -> None:
-        if self._lightrag is not None:
-            return
+    async def _ensure_backends_async(self) -> Any:
+        lr = self._lightrag
+        if lr is not None:
+            return lr
         if self._async_init_lock is None:
             self._async_init_lock = asyncio.Lock()
         async with self._async_init_lock:
-            if self._lightrag is not None:
-                return
+            lr = self._lightrag
+            if lr is not None:
+                return lr
             try:
                 from lightrag import LightRAG
             except ImportError as exc:
@@ -583,17 +434,17 @@ class LightRAGEngine:
                 "embedding_func": embedding_func,
             }
             active_llm = _ACTIVE_LLM_CLIENT.get() or self.llm_client
-            is_local_ollama = self._is_local_ollama(active_llm)
+            local_ollama = is_local_ollama(active_llm)
             try:
                 sig_params = inspect.signature(LightRAG.__init__).parameters
                 accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
-                if is_local_ollama:
+                if local_ollama:
                     if "llm_model_max_async" in sig_params or accepts_var_kw:
                         lightrag_kwargs["llm_model_max_async"] = 1
                     if "max_parallel_insert" in sig_params or accepts_var_kw:
                         lightrag_kwargs["max_parallel_insert"] = 1
                 desired_gleaning = settings.lightrag_max_gleaning
-                if desired_gleaning is None and is_local_ollama:
+                if desired_gleaning is None and local_ollama:
                     desired_gleaning = 0
                 if desired_gleaning is not None and ("entity_extract_max_gleaning" in sig_params or accepts_var_kw):
                     lightrag_kwargs["entity_extract_max_gleaning"] = max(0, int(desired_gleaning))
@@ -613,24 +464,28 @@ class LightRAGEngine:
                 try:
                     from raganything import RAGAnything, RAGAnythingConfig
                     ra_cfg = RAGAnythingConfig(
-                        working_dir=str(self.working_dir), parser=settings.rag_anything_parser,
+                        working_dir=str(self.working_dir),
+                        parser=settings.rag_anything_parser,
                         enable_image_processing=settings.rag_anything_enable_image,
                         enable_table_processing=settings.rag_anything_enable_table,
                         enable_equation_processing=settings.rag_anything_enable_equation,
                     )
                     self._rag_anything = RAGAnything(
-                        config=ra_cfg, lightrag=self._lightrag, llm_model_func=llm_proxy,
-                        vision_model_func=vision_proxy, embedding_func=embedding_func,
+                        config=ra_cfg,
+                        lightrag=self._lightrag,
+                        llm_model_func=llm_proxy,
+                        vision_model_func=vision_proxy,
+                        embedding_func=embedding_func,
                     )
                 except Exception as exc:
                     if not isinstance(exc, ImportError):
                         logger.warning("Failed to initialize optional RAGAnything (%s); using LightRAG directly.", exc)
                     self._rag_anything = None
+            return self._lightrag
 
     @staticmethod
     def _format_provenance_chunk(chunk: SectionChunk, paper_title: Optional[str] = None) -> str:
-        tag = RetrievedPassage(chunk=chunk).citation_tag
-        return f"[SOURCE_TAG: {tag} | Title: {paper_title or chunk.paper_title} | chunk_id: {chunk.chunk_id}]\n{chunk.content}"
+        return format_provenance_chunk(chunk, paper_title=paper_title)
 
     @staticmethod
     def _content_list_to_chunks_and_tagged_items(
@@ -639,10 +494,9 @@ class LightRAGEngine:
         chunker: Optional[SectionAwareChunker] = None,
         max_chars: Optional[int] = None,
     ) -> Tuple[List[SectionChunk], List[Dict[str, Any]]]:
-        chunks, tagged_items, _ = LightRAGEngine._content_list_to_parent_child_items(
+        return content_list_to_chunks_and_tagged_items(
             paper=paper, content_list=content_list, chunker=chunker, max_chars=max_chars
         )
-        return chunks, tagged_items
 
     @staticmethod
     def _content_list_to_parent_child_items(
@@ -651,213 +505,12 @@ class LightRAGEngine:
         chunker: Optional[SectionAwareChunker] = None,
         max_chars: Optional[int] = None,
     ) -> Tuple[List[SectionChunk], List[Dict[str, Any]], Dict[str, str]]:
-        chunks: List[SectionChunk] = []
-        tagged_items: List[Dict[str, Any]] = []
-        parents_by_id: Dict[str, str] = {}
-        heading_stack: List[Tuple[int, str]] = []
-        current_path: List[str] = ["Introduction / Overview"]
-        pending_path: List[str] = ["Introduction / Overview"]
-        current_section = pending_section = "Introduction / Overview"
-        safe_pid = _sanitize_id_token(paper.paper_id)
-        active_chunker = chunker or SectionAwareChunker()
-        use_parent_child = (max_chars is None) and (getattr(active_chunker, "chunking_mode", "parent_child") == "parent_child")
-        char_limit = max(200, max_chars or (active_chunker.parent_max_chars if use_parent_child else settings.chunk_max_chars))
-        child_limit = max(200, getattr(active_chunker, "child_max_chars", 900))
-        child_overlap = min(getattr(active_chunker, "overlap_chars", 200), max(0, child_limit // 4))
-        counter, parent_counter, pending_parts, pending_pages = 0, 0, [], []
-
-        def _make_chunk(
-            cid: str,
-            section: str,
-            section_path: List[str],
-            pages: List[int],
-            body: str,
-            image_path: Optional[str] = None,
-            parent_id: Optional[str] = None,
-        ) -> SectionChunk:
-            return SectionChunk(
-                chunk_id=cid,
-                paper_id=paper.paper_id,
-                paper_title=paper.title,
-                section_title=section,
-                section_path=list(section_path),
-                parent_id=parent_id,
-                page_numbers=pages,
-                content=body,
-                token_estimate=max(1, len(body) // 4),
-                image_path=image_path,
-            )
-
-        def _flush_pending() -> None:
-            nonlocal counter, parent_counter, pending_parts, pending_pages
-            if not pending_parts:
-                return
-            body = "\n\n".join(pending_parts).strip()
-            pages = sorted(set(pending_pages)) or [1]
-            sec_title = pending_section
-            sec_path = list(pending_path)
-            pending_parts, pending_pages = [], []
-            if not body:
-                return
-
-            if use_parent_child and len(body) > child_limit and hasattr(active_chunker, "_split_text_with_overlap"):
-                child_texts = active_chunker._split_text_with_overlap(body, limit=child_limit, overlap=child_overlap)
-                if len(child_texts) > 1:
-                    pid = f"{safe_pid}_mm_p{parent_counter}"
-                    parent_counter += 1
-                    parents_by_id[pid] = body
-                    for ct in child_texts:
-                        ct = ct.strip()
-                        if not ct:
-                            continue
-                        chunks.append(_make_chunk(f"{safe_pid}_mm_{counter}", sec_title, sec_path, pages, ct, parent_id=pid))
-                        counter += 1
-                    parent_stub = _make_chunk(pid, sec_title, sec_path, pages, body)
-                    tagged_items.append({
-                        "type": "text",
-                        "text": LightRAGEngine._format_provenance_chunk(parent_stub, paper.title),
-                        "page_idx": max(0, pages[0] - 1),
-                    })
-                    return
-
-            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_title, sec_path, pages, body)
-            counter += 1
-            chunks.append(chunk)
-            tagged_items.append({
-                "type": "text",
-                "text": LightRAGEngine._format_provenance_chunk(chunk, paper.title),
-                "page_idx": max(0, pages[0] - 1),
-            })
-
-        if paper.abstract:
-            abs_c = _make_chunk(f"{safe_pid}_abstract_0", "Abstract", ["Abstract"], [1], paper.abstract.strip())
-            chunks.append(abs_c)
-            tagged_items.append({"type": "text", "text": LightRAGEngine._format_provenance_chunk(abs_c, paper.title), "page_idx": 0})
-
-        for raw in content_list:
-            if not isinstance(raw, dict):
-                continue
-            item = dict(raw)
-            btype = str(item.get("type") or "text").lower()
-            if btype == "discarded":
-                continue
-            try:
-                page_num = max(1, int(item["page_idx"]) + 1) if item.get("page_idx") is not None else max(1, int(item.get("page") or item.get("page_number") or 1))
-            except (TypeError, ValueError):
-                page_num = 1
-
-            text_val = str(item.get("text") or "").strip()
-            if btype == "text" and item.get("text_level") and text_val:
-                cand = text_val.lstrip("#* ").rstrip("* ").strip()
-                if 1 < len(cand) <= 100:
-                    _flush_pending()
-                    try:
-                        lvl = max(1, int(item.get("text_level") or 1))
-                    except (TypeError, ValueError):
-                        lvl = 1
-                    current_path = SectionAwareChunker.update_heading_stack(heading_stack, lvl, cand)
-                    pending_path = list(current_path)
-                    current_section = pending_section = " > ".join(current_path)
-                    continue
-            if active_chunker._should_skip_section(current_section, current_path):
-                continue
-
-            if btype not in ("image", "table", "equation"):
-                if not text_val:
-                    if btype == "list":
-                        items_raw = item.get("list_items") or []
-                        if isinstance(items_raw, list):
-                            text_val = "\n".join(f"- {str(it).strip()}" for it in items_raw if str(it).strip())
-                        else:
-                            text_val = str(items_raw).strip()
-                    elif btype == "code":
-                        cap = item.get("code_caption") or []
-                        cap_s = (" ".join(cap) if isinstance(cap, list) else str(cap or "")).strip()
-                        cbody = str(item.get("code_body") or "").strip()
-                        parts = ([f"Code: {cap_s}"] if cap_s else []) + ([f"```\n{cbody}\n```"] if cbody else [])
-                        text_val = "\n".join(parts).strip()
-                if not text_val:
-                    continue
-                text_pieces = (
-                    active_chunker._split_text_with_overlap(text_val, limit=char_limit)
-                    if len(text_val) > char_limit and hasattr(active_chunker, "_split_text_with_overlap")
-                    else [text_val]
-                )
-                for piece in text_pieces:
-                    piece = piece.strip()
-                    if not piece:
-                        continue
-                    if pending_parts and (pending_section != current_section or sum(len(p) for p in pending_parts) + len(piece) + 2 * len(pending_parts) > char_limit):
-                        _flush_pending()
-                    pending_section = current_section
-                    pending_path = list(current_path)
-                    pending_parts.append(piece)
-                    pending_pages.append(page_num)
-                continue
-
-            _flush_pending()
-            sec_label, body_parts = current_section, []
-            img_path_val: Optional[str] = None
-            if btype == "image":
-                sec_label = f"{current_section} (Figure)"
-                img_path_val = str(item.get("img_path") or item.get("image_path") or "").strip() or None
-                caps = item.get("image_caption") or item.get("img_caption") or []
-                foots = item.get("image_footnote") or item.get("img_footnote") or []
-                cap_s = (" ".join(caps) if isinstance(caps, list) else str(caps or "")).strip()
-                foot_s = (" ".join(foots) if isinstance(foots, list) else str(foots or "")).strip()
-                if cap_s:
-                    body_parts.append(f"Figure Caption: {cap_s}")
-                if foot_s:
-                    body_parts.append(f"Figure Note: {foot_s}")
-                if text_val:
-                    body_parts.append(text_val)
-                if not body_parts and img_path_val:
-                    body_parts.append(f"Figure on page {page_num} ({Path(img_path_val).name})")
-            elif btype == "table":
-                sec_label = f"{current_section} (Table)"
-                caps, foots = item.get("table_caption") or [], item.get("table_footnote") or []
-                cap_s = (" ".join(caps) if isinstance(caps, list) else str(caps or "")).strip()
-                foot_s = (" ".join(foots) if isinstance(foots, list) else str(foots or "")).strip()
-                tbody = str(item.get("table_body") or text_val or "").strip()
-                if cap_s:
-                    body_parts.append(f"Table Caption: {cap_s}")
-                if tbody:
-                    body_parts.append(tbody)
-                if foot_s:
-                    body_parts.append(f"Table Note: {foot_s}")
-            else:
-                sec_label = f"{current_section} (Equation)"
-                eq = str(item.get("latex") or text_val or "").strip()
-                if eq:
-                    body_parts.append(eq)
-
-            body = "\n".join(p for p in body_parts if p).strip()
-            if not body:
-                continue
-            chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, current_path, [page_num], body, image_path=img_path_val)
-            counter += 1
-            chunks.append(chunk)
-            header = f"[SOURCE_TAG: {RetrievedPassage(chunk=chunk).citation_tag} | Title: {paper.title} | chunk_id: {chunk.chunk_id}]"
-            if btype == "image":
-                ex = item.get("image_caption") or item.get("img_caption") or []
-                item["image_caption"] = [header] + [c for c in (list(ex) if isinstance(ex, list) else [str(ex)]) if c]
-            elif btype == "table":
-                ex = item.get("table_caption") or []
-                item["table_caption"] = [header] + [c for c in (list(ex) if isinstance(ex, list) else [str(ex)]) if c]
-            else:
-                item["text"] = f"{header}\n{body}"
-            tagged_items.append(item)
-
-        _flush_pending()
-        return chunks, tagged_items, parents_by_id
+        return content_list_to_parent_child_items(
+            paper=paper, content_list=content_list, chunker=chunker, max_chars=max_chars
+        )
 
     async def _prune_stuck_doc_status_async(self) -> int:
-        """Purge orphaned PENDING/PROCESSING/FAILED doc_status entries left by crashed runs.
-
-        LightRAG automatically replays every non-processed entry in `kv_store_doc_status.json`
-        on the next `ainsert()`/`insert_content_list()`. Pruning stale entries before ingesting
-        a new paper prevents single-file ingests from re-processing dozens of zombie documents.
-        """
+        """Purge orphaned PENDING/PROCESSING/FAILED doc_status entries left by crashed runs."""
         lr = self._lightrag
         if lr is None:
             return 0
@@ -936,9 +589,8 @@ class LightRAGEngine:
     async def _insert_chunks_lightrag_async(
         self, paper: PaperMetadata, chunks: List[SectionChunk], parents_by_id: Optional[Dict[str, str]] = None
     ) -> List[str]:
-        await self._ensure_backends_async()
-        assert self._lightrag is not None
-        if not chunks:
+        lr = await self._ensure_backends_async()
+        if lr is None or not chunks:
             return []
         await self._prune_stuck_doc_status_async()
         parents_map = parents_by_id or {}
@@ -953,32 +605,32 @@ class LightRAGEngine:
                 siblings = [sc for sc in chunks if sc.parent_id == c.parent_id]
                 all_pages = sorted({p for sc in siblings for p in sc.page_numbers}) or c.page_numbers
                 parent_stub = c.model_copy(update={"chunk_id": c.parent_id, "content": parents_map[c.parent_id], "page_numbers": all_pages})
-                tagged_texts.append(self._format_provenance_chunk(parent_stub, paper.title))
+                tagged_texts.append(format_provenance_chunk(parent_stub, paper.title))
                 chunk_ids.append(c.parent_id)
             else:
-                tagged_texts.append(self._format_provenance_chunk(c, paper.title))
+                tagged_texts.append(format_provenance_chunk(c, paper.title))
                 chunk_ids.append(c.chunk_id)
 
-        if hasattr(self._lightrag, "ainsert"):
+        if hasattr(lr, "ainsert"):
             try:
-                await self._lightrag.ainsert(tagged_texts, ids=chunk_ids)
+                await lr.ainsert(tagged_texts, ids=chunk_ids)
             except TypeError:
                 try:
-                    await self._lightrag.ainsert(tagged_texts)
+                    await lr.ainsert(tagged_texts)
                 except TypeError:
                     for txt in tagged_texts:
-                        await self._lightrag.ainsert(txt)
-        elif hasattr(self._lightrag, "insert"):
+                        await lr.ainsert(txt)
+        elif hasattr(lr, "insert"):
             try:
-                await asyncio.to_thread(self._lightrag.insert, tagged_texts, ids=chunk_ids)
+                await asyncio.to_thread(lr.insert, tagged_texts, ids=chunk_ids)
             except TypeError:
-                await asyncio.to_thread(self._lightrag.insert, tagged_texts)
+                await asyncio.to_thread(lr.insert, tagged_texts)
         else:
             raise RuntimeError("Configured LightRAG instance does not expose 'ainsert' or 'insert'.")
 
         statuses: Any = None
         try:
-            doc_status = getattr(self._lightrag, "doc_status", None)
+            doc_status = getattr(lr, "doc_status", None)
             if doc_status is not None and hasattr(doc_status, "get_by_ids"):
                 statuses = await doc_status.get_by_ids(chunk_ids)
         except Exception:
@@ -986,10 +638,10 @@ class LightRAGEngine:
         items = list(statuses.values()) if isinstance(statuses, dict) else (statuses if isinstance(statuses, list) else [])
         failed = sum(1 for it in items if "failed" in str(it.get("status") if isinstance(it, dict) else getattr(it, "status", "")).lower())
         if failed > 0:
-            if hasattr(self._lightrag, "adelete_by_doc_id"):
+            if hasattr(lr, "adelete_by_doc_id"):
                 for cid in chunk_ids:
                     try:
-                        await self._lightrag.adelete_by_doc_id(cid)
+                        await lr.adelete_by_doc_id(cid)
                     except Exception:
                         pass
             raise RuntimeError(f"LightRAG failed to index {failed}/{len(chunk_ids)} chunks for '{paper.paper_id}'. Check LLM/VLM configuration.")
@@ -1003,22 +655,21 @@ class LightRAGEngine:
         if ra is None or not (hasattr(ra, "parse_document") and hasattr(ra, "insert_content_list")):
             return None
 
-        output_dir = settings.parsed_md_dir / paper.paper_id.replace("/", "_")
-        doc_id = f"doc_{_sanitize_id_token(paper.paper_id)}"
+        output_dir = (getattr(self.parser, "output_dir", None) or settings.parsed_md_dir) / paper.paper_id.replace("/", "_")
+        doc_id = f"doc_{sanitize_id_token(paper.paper_id)}"
 
-        # Stage 1: Parse PDF with RAG-Anything (safe to fall back to PyMuPDF4LLM if parsing fails)
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
             parse_fn = ra.parse_document
             parsed_res = await (
                 parse_fn(file_path=str(pdf_path), output_dir=str(output_dir))
-                if asyncio.iscoroutinefunction(parse_fn)
+                if inspect.iscoroutinefunction(parse_fn)
                 else asyncio.to_thread(parse_fn, file_path=str(pdf_path), output_dir=str(output_dir))
             )
             content_list = parsed_res[0] if isinstance(parsed_res, tuple) else parsed_res
             if not isinstance(content_list, list) or not content_list:
                 raise RuntimeError("RAG-Anything parse_document returned an empty content_list.")
-            chunks, tagged_items, parents_map = self._content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
+            chunks, tagged_items, parents_map = content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
             if not chunks:
                 raise RuntimeError("No usable chunks extracted from multimodal content_list.")
         except Exception as exc:
@@ -1030,28 +681,28 @@ class LightRAGEngine:
                     pass
             return None
 
-        # Stage 2: Index parsed chunks into LightRAG (do NOT fall back and re-ingest on LLM/index errors)
         await self._prune_stuck_doc_status_async()
         try:
             insert_fn = ra.insert_content_list
             try:
                 await (
                     insert_fn(content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id)
-                    if asyncio.iscoroutinefunction(insert_fn)
+                    if inspect.iscoroutinefunction(insert_fn)
                     else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=str(pdf_path), doc_id=doc_id)
                 )
             except TypeError:
                 await (
                     insert_fn(tagged_items, str(pdf_path))
-                    if asyncio.iscoroutinefunction(insert_fn)
+                    if inspect.iscoroutinefunction(insert_fn)
                     else asyncio.to_thread(insert_fn, tagged_items, str(pdf_path))
                 )
             return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
         except Exception as exc:
             logger.warning("RAG-Anything indexing failed for '%s' after parsing succeeded (%s); aborting without re-parsing.", paper.paper_id, exc)
-            if self._lightrag and hasattr(self._lightrag, "adelete_by_doc_id"):
+            lr = self._lightrag
+            if lr is not None and hasattr(lr, "adelete_by_doc_id"):
                 try:
-                    await self._lightrag.adelete_by_doc_id(doc_id)
+                    await lr.adelete_by_doc_id(doc_id)
                 except Exception:
                     pass
             raise _LightRAGIndexingError(f"LightRAG multimodal indexing failed for '{paper.paper_id}': {exc}") from exc
@@ -1059,79 +710,59 @@ class LightRAGEngine:
     def _register_paper_chunks(
         self, paper_id: str, chunks: List[SectionChunk], doc_ids: List[str], parents_by_id: Optional[Dict[str, str]] = None
     ) -> int:
-        with self._lock:
-            for c in chunks:
-                self.chunks_by_id[c.chunk_id] = c
-            if parents_by_id:
-                self.parents_by_id.update(parents_by_id)
-            self.doc_ids_by_paper[paper_id] = list(dict.fromkeys(doc_ids + [c.chunk_id for c in chunks]))
-            self._save_sidecar()
-        return len(chunks)
+        return self._sidecar.register_paper_chunks(paper_id, chunks, doc_ids, parents_by_id=parents_by_id)
 
     def _remove_paper_from_registry_and_lightrag(self, paper_id: str) -> int:
         with self._storage_io_lock, self._lock:
-            target_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
-            stored_doc_ids = list(self.doc_ids_by_paper.get(paper_id, []))
-            all_doc_ids = list(dict.fromkeys(stored_doc_ids + target_cids))
+            all_doc_ids, removed_count = self._sidecar.pop_paper(paper_id)
 
             if all_doc_ids and (self._lightrag is not None or importlib.util.find_spec("lightrag") is not None):
                 async def _del() -> None:
                     try:
-                        await self._ensure_backends_async()
+                        lr = await self._ensure_backends_async()
                     except ImportError:
                         return
-                    if self._lightrag is None or not hasattr(self._lightrag, "adelete_by_doc_id"):
+                    if lr is None or not hasattr(lr, "adelete_by_doc_id"):
                         return
                     for did in all_doc_ids:
                         try:
-                            await self._lightrag.adelete_by_doc_id(did)
+                            await lr.adelete_by_doc_id(did)
                         except Exception as exc:
                             logger.warning("LightRAG adelete_by_doc_id('%s') failed: %s", did, exc)
                 try:
                     self._loop_runner.run(_del())
                 except Exception as exc:
                     logger.warning("LightRAG deletion error for '%s': %s", paper_id, exc)
-
-            stale_pids = {self.chunks_by_id[cid].parent_id for cid in target_cids if self.chunks_by_id[cid].parent_id}
-            self.doc_ids_by_paper.pop(paper_id, None)
-            for cid in target_cids:
-                self.chunks_by_id.pop(cid, None)
-            for pid in stale_pids:
-                self.parents_by_id.pop(pid, None)
-            if target_cids or stored_doc_ids:
-                self._save_sidecar()
-        return len(target_cids)
+        return removed_count
 
     def _cleanup_stale_paper_ids(self, paper_id: str, old_cids: List[str], old_doc_ids: List[str], keep_ids: set) -> None:
-        stale_cids = [cid for cid in old_cids if cid not in keep_ids]
-        stale_doc_ids = [did for did in dict.fromkeys(old_doc_ids + stale_cids) if did not in keep_ids]
-        if stale_doc_ids and self._lightrag is not None and hasattr(self._lightrag, "adelete_by_doc_id"):
+        stale_doc_ids = self._sidecar.collect_stale_doc_ids(old_cids, old_doc_ids, keep_ids)
+        lr = self._lightrag
+        if stale_doc_ids and lr is not None and hasattr(lr, "adelete_by_doc_id"):
             async def _del_stale() -> None:
                 for did in stale_doc_ids:
                     try:
-                        await self._lightrag.adelete_by_doc_id(did)
+                        await lr.adelete_by_doc_id(did)
                     except Exception:
                         pass
             try:
                 self._loop_runner.run(_del_stale())
             except Exception:
                 pass
-        stale_pids = {self.chunks_by_id[cid].parent_id for cid in stale_cids if cid in self.chunks_by_id and self.chunks_by_id[cid].parent_id}
-        for cid in stale_cids:
-            self.chunks_by_id.pop(cid, None)
-        for pid in stale_pids:
-            if pid not in keep_ids:
-                self.parents_by_id.pop(pid, None)
+        self._sidecar.drop_stale_entries(old_cids, keep_ids)
 
     def _index_pdf_for_paper(
-        self, paper: PaperMetadata, pdf_path: Path, preparsed_pages: Optional[List[Dict[str, Any]]] = None, replace_existing: bool = False
+        self,
+        paper: PaperMetadata,
+        pdf_path: Path,
+        preparsed_pages: Optional[List[Dict[str, Any]]] = None,
+        replace_existing: bool = False,
+        llm_client: Optional[LLMClient] = None,
     ) -> int:
-        with self._lock:
-            old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper.paper_id] if replace_existing else []
-            old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
+        old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
 
         with self._storage_io_lock:
-            mm_res = self._loop_runner.run(self._try_ingest_multimodal_async(paper, pdf_path))
+            mm_res = self._run_with_llm(lambda: self._try_ingest_multimodal_async(paper, pdf_path), llm_client=llm_client)
             new_parents: Dict[str, str] = {}
             if mm_res is not None:
                 new_chunks, new_doc_ids, new_parents = mm_res
@@ -1143,7 +774,10 @@ class LightRAGEngine:
                     new_chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages)
                 if not new_chunks:
                     raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
-                new_doc_ids = self._loop_runner.run(self._insert_chunks_lightrag_async(paper, new_chunks, parents_by_id=new_parents))
+                new_doc_ids = self._run_with_llm(
+                    lambda: self._insert_chunks_lightrag_async(paper, new_chunks, parents_by_id=new_parents),
+                    llm_client=llm_client,
+                )
 
             if not new_chunks:
                 raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
@@ -1154,12 +788,12 @@ class LightRAGEngine:
                     self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
                 return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents)
 
-    def ingest_topic(self, query: str, max_papers: int = 3) -> Dict[str, object]:
+    def ingest_topic(self, query: str, max_papers: int = 3, llm_client: Optional[LLMClient] = None) -> Dict[str, Any]:
         papers = self.fetcher.search_papers(query=query, max_results=max_papers)
         total_chunks, success, failed = 0, 0, []
         for paper in papers:
             try:
-                total_chunks += self.ingest_single_paper(paper)
+                total_chunks += self.ingest_single_paper(paper, llm_client=llm_client)
                 success += 1
             except Exception as exc:
                 failed.append({"paper_id": paper.paper_id, "error": str(exc)})
@@ -1172,32 +806,33 @@ class LightRAGEngine:
         self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str
     ) -> Tuple[List[SectionChunk], List[str], Dict[str, str]]:
         await self._ensure_backends_async()
-        chunks, tagged_items, parents_map = self._content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
+        chunks, tagged_items, parents_map = content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
         if not chunks:
             raise ValueError(f"No usable chunks extracted from '{source_label}'.")
         ra = self._rag_anything
         if ra is not None and hasattr(ra, "insert_content_list"):
             await self._prune_stuck_doc_status_async()
-            doc_id = f"doc_{_sanitize_id_token(paper.paper_id)}"
+            doc_id = f"doc_{sanitize_id_token(paper.paper_id)}"
             insert_fn = ra.insert_content_list
             try:
                 try:
                     await (
                         insert_fn(content_list=tagged_items, file_path=source_label, doc_id=doc_id)
-                        if asyncio.iscoroutinefunction(insert_fn)
+                        if inspect.iscoroutinefunction(insert_fn)
                         else asyncio.to_thread(insert_fn, content_list=tagged_items, file_path=source_label, doc_id=doc_id)
                     )
                 except TypeError:
                     await (
                         insert_fn(tagged_items, source_label)
-                        if asyncio.iscoroutinefunction(insert_fn)
+                        if inspect.iscoroutinefunction(insert_fn)
                         else asyncio.to_thread(insert_fn, tagged_items, source_label)
                     )
                 return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
             except Exception as exc:
-                if self._lightrag and hasattr(self._lightrag, "adelete_by_doc_id"):
+                lr = self._lightrag
+                if lr is not None and hasattr(lr, "adelete_by_doc_id"):
                     try:
-                        await self._lightrag.adelete_by_doc_id(doc_id)
+                        await lr.adelete_by_doc_id(doc_id)
                     except Exception:
                         pass
                 raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
@@ -1208,15 +843,19 @@ class LightRAGEngine:
         return chunks, new_doc_ids, parents_map
 
     def _index_content_list_for_paper(
-        self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str, replace_existing: bool = False
+        self,
+        paper: PaperMetadata,
+        content_list: List[Dict[str, Any]],
+        source_label: str,
+        replace_existing: bool = False,
+        llm_client: Optional[LLMClient] = None,
     ) -> int:
-        with self._lock:
-            old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper.paper_id] if replace_existing else []
-            old_doc_ids = list(self.doc_ids_by_paper.get(paper.paper_id, [])) if replace_existing else []
+        old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
 
         with self._storage_io_lock:
-            new_chunks, new_doc_ids, new_parents = self._loop_runner.run(
-                self._ingest_content_list_async(paper, content_list, source_label)
+            new_chunks, new_doc_ids, new_parents = self._run_with_llm(
+                lambda: self._ingest_content_list_async(paper, content_list, source_label),
+                llm_client=llm_client,
             )
             with self._lock:
                 if replace_existing and (old_cids or old_doc_ids):
@@ -1224,8 +863,8 @@ class LightRAGEngine:
                     self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
                 return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents)
 
-    def ingest_single_paper(self, paper: PaperMetadata, force: bool = False) -> int:
-        if not force and self.citation_graph.graph.has_node(paper.paper_id) and self.citation_graph.graph.nodes[paper.paper_id].get("ingested", False):
+    def ingest_single_paper(self, paper: PaperMetadata, force: bool = False, llm_client: Optional[LLMClient] = None) -> int:
+        if not force and self.citation_graph.has_ingested_paper(paper.paper_id):
             with self._lock:
                 if any(c.paper_id == paper.paper_id for c in self.chunks_by_id.values()):
                     return 0
@@ -1233,7 +872,7 @@ class LightRAGEngine:
 
         indexed: Optional[int] = None
         if getattr(settings, "arxiv_prefer_html", True) and is_arxiv_paper_id(paper.paper_id):
-            html_out_dir = settings.parsed_md_dir / paper.paper_id.replace("/", "_")
+            html_out_dir = (getattr(self.parser, "output_dir", None) or settings.parsed_md_dir) / paper.paper_id.replace("/", "_")
             html_blocks = None
             try:
                 html_blocks = self.html_parser.fetch_and_parse(
@@ -1251,33 +890,51 @@ class LightRAGEngine:
                         content_list=html_blocks,
                         source_label=self.html_parser.build_html_url(paper.paper_id),
                         replace_existing=True,
+                        llm_client=llm_client,
                     )
                 except ValueError as exc:
-                    # Only fall back to PDF if HTML yielded no usable chunks; do NOT cascade on LLM/indexing errors
                     logger.warning("ArXiv HTML yielded no usable chunks for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
                     indexed = None
 
         if indexed is None:
             pdf_path = self.fetcher.download_pdf(paper)
-            indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, replace_existing=True)
+            indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, replace_existing=True, llm_client=llm_client)
 
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return indexed
 
-    def ingest_local_pdf(self, pdf_path: Path, title: Optional[str] = None, force: bool = False) -> Dict[str, object]:
+    def ingest_local_pdf(
+        self,
+        pdf_path: Path,
+        title: Optional[str] = None,
+        force: bool = False,
+        llm_client: Optional[LLMClient] = None,
+    ) -> Dict[str, Any]:
         pdf_path = Path(pdf_path)
         paper_id = sanitize_local_paper_id(pdf_path.stem)
-        if not force and self.citation_graph.graph.has_node(paper_id) and self.citation_graph.graph.nodes[paper_id].get("ingested", False):
+        if not force and self.citation_graph.has_ingested_paper(paper_id):
             with self._lock:
                 if any(c.paper_id == paper_id for c in self.chunks_by_id.values()):
-                    existing_title = str(self.citation_graph.graph.nodes[paper_id].get("title") or title or pdf_path.stem)
+                    node = self.citation_graph.get_paper_node(paper_id) or {}
+                    existing_title = str(node.get("title") or title or pdf_path.stem)
                     logger.info("Skipping already-indexed local PDF '%s' (pass force=True to re-index).", paper_id)
                     return {"paper_id": paper_id, "title": existing_title, "chunks_indexed": 0, "skipped": True}
         pages = None if title else self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper_id)
         inferred_title = infer_pdf_title(pdf_path, pages, explicit_title=title)
-        paper = PaperMetadata(paper_id=paper_id, title=inferred_title, authors=["Local Upload"], local_pdf_path=str(pdf_path), categories=["local-pdf"])
-        indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, preparsed_pages=pages, replace_existing=True)
+        paper = PaperMetadata(
+            paper_id=paper_id,
+            title=inferred_title,
+            authors=["Local Upload"],
+            published_date=None,
+            abstract="",
+            pdf_url=None,
+            local_pdf_path=str(pdf_path),
+            categories=["local-pdf"],
+            citation_count=0,
+            openalex_id=None,
+        )
+        indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, preparsed_pages=pages, replace_existing=True, llm_client=llm_client)
         self.citation_graph.add_paper(paper)
         self.citation_graph.save()
         return {"paper_id": paper_id, "title": inferred_title, "chunks_indexed": indexed}
@@ -1285,7 +942,11 @@ class LightRAGEngine:
     def delete_paper(self, paper_id: str) -> int:
         removed = self._remove_paper_from_registry_and_lightrag(paper_id)
         self.citation_graph.remove_paper(paper_id)
-        cleanup_paper_disk_files(paper_id)
+        cleanup_paper_disk_files(
+            paper_id,
+            raw_pdf_dir=getattr(self.fetcher, "download_dir", None) or settings.raw_pdf_dir,
+            parsed_md_dir=getattr(self.parser, "output_dir", None) or settings.parsed_md_dir,
+        )
         return removed
 
     def get_stats(self) -> Dict[str, Any]:
@@ -1294,11 +955,17 @@ class LightRAGEngine:
             indexed_chunks = len(self.chunks_by_id)
             distinct_papers = len({c.paper_id for c in self.chunks_by_id.values()})
         return {
-            "engine": "lightrag", "working_dir": str(self.working_dir), "query_mode": settings.lightrag_query_mode,
-            "embedder": type(self.embedder).__name__, "embedding_model": getattr(self.embedder, "model_name", settings.embedding_model),
-            "embedding_dim": self.embedder.dimension, "reranker_model": getattr(self.reranker, "model_name", settings.reranker_model),
-            "rag_anything_enabled": self._rag_anything is not None, "indexed_chunks": indexed_chunks,
-            "indexed_papers": distinct_papers, **g_stats,
+            "engine": "lightrag",
+            "working_dir": str(self.working_dir),
+            "query_mode": settings.lightrag_query_mode,
+            "embedder": type(self.embedder).__name__,
+            "embedding_model": getattr(self.embedder, "model_name", settings.embedding_model),
+            "embedding_dim": self.embedder.dimension,
+            "reranker_model": getattr(self.reranker, "model_name", settings.reranker_model),
+            "rag_anything_enabled": self._rag_anything is not None,
+            "indexed_chunks": indexed_chunks,
+            "indexed_papers": distinct_papers,
+            **g_stats,
         }
 
     @staticmethod
@@ -1321,17 +988,18 @@ class LightRAGEngine:
             return _QueryParamShim(mode=mode, only_need_context=True, top_k=top_k)
 
     async def _query_raw_contexts_async(self, sub_queries: List[str], active_mode: str) -> List[str]:
-        await self._ensure_backends_async()
-        assert self._lightrag is not None
+        lr = await self._ensure_backends_async()
+        if lr is None:
+            raise RuntimeError("Configured LightRAG instance is unavailable.")
         param = self._build_query_param(active_mode, top_k=settings.initial_top_k)
         raw_contexts: List[str] = []
         for sq in sub_queries:
             q_tok = _EMBED_IS_QUERY.set(True)
             try:
-                if hasattr(self._lightrag, "aquery"):
-                    res = await self._lightrag.aquery(sq, param=param)
-                elif hasattr(self._lightrag, "query"):
-                    res = await asyncio.to_thread(self._lightrag.query, sq, param=param)
+                if hasattr(lr, "aquery"):
+                    res = await lr.aquery(sq, param=param)
+                elif hasattr(lr, "query"):
+                    res = await asyncio.to_thread(lr.query, sq, param=param)
                 else:
                     raise RuntimeError("Configured LightRAG instance does not expose 'aquery' or 'query'.")
                 if isinstance(res, str) and res.strip():
@@ -1356,13 +1024,16 @@ class LightRAGEngine:
         return AgentNodes._compact(merged, max_chars) if merged else ""
 
     def _reconstruct_passages_and_kg(
-        self, question: str, sub_queries: List[str], raw_contexts: List[str], paper_id_filter: Optional[str] = None
+        self,
+        question: str,
+        sub_queries: List[str],
+        raw_contexts: List[str],
+        paper_id_filter: Optional[str] = None,
+        rerank_query: Optional[str] = None,
     ) -> Tuple[List[RetrievedPassage], List[str], str]:
         combined_raw = "\n\n".join(raw_contexts)
         kg_context = "" if paper_id_filter else self._distill_kg_context(raw_contexts)
-        with self._lock:
-            chunks_snapshot = dict(self.chunks_by_id)
-            parents_snapshot = dict(self.parents_by_id)
+        chunks_snapshot, parents_snapshot = self._sidecar.snapshot()
         if not chunks_snapshot:
             return [], [], kg_context
 
@@ -1383,32 +1054,33 @@ class LightRAGEngine:
                     seen.add(cid)
                     matched_ids.append(cid)
 
+        active_rerank_query = rerank_query or question
         explicit = [
             RetrievedPassage(chunk=chunks_snapshot[cid], retrieval_score=0.0, rerank_score=0.0)
             for cid in matched_ids
         ]
         if explicit:
-            explicit = self.reranker.rerank(query=question, passages=explicit, top_k=max(len(explicit), settings.rerank_top_k))
+            explicit = self.reranker.rerank(query=active_rerank_query, passages=explicit, top_k=max(len(explicit), settings.rerank_top_k))
             for p in explicit:
-                p.rerank_score = float(p.rerank_score) + 0.15
+                base_s = min(1.0, max(0.0, float(p.rerank_score)))
+                p.rerank_score = min(1.0, base_s + 0.15 * (1.0 - base_s))
 
         target_k = min(max(1, settings.llm_max_context_passages), max(settings.rerank_top_k, len(explicit)))
         merged: Dict[str, RetrievedPassage] = {p.chunk.chunk_id: p for p in explicit}
         if len(merged) < settings.rerank_top_k:
             remaining = [c for cid, c in chunks_snapshot.items() if cid not in merged and (not paper_id_filter or c.paper_id == paper_id_filter)]
             if remaining:
-                q_toks = set(tokenize_scientific_text(" ".join([question] + sub_queries[1:] + ([kg_context[:600]] if kg_context else []))))
+                q_toks = set(tokenize_scientific_text(" ".join([active_rerank_query] + sub_queries + ([kg_context[:600]] if kg_context else []))))
                 scored = sorted(
                     ((len(q_toks & set(tokenize_scientific_text(f"{c.paper_title} {c.section_title} {c.content}"))) / max(1, len(q_toks)), c) for c in remaining),
                     key=lambda pair: pair[0], reverse=True,
                 )
                 shortlist = [RetrievedPassage(chunk=c, retrieval_score=ov, rerank_score=ov) for ov, c in scored[: max(settings.initial_top_k * 2, 30)]]
-                for p in self.reranker.rerank(query=question, passages=shortlist, top_k=settings.rerank_top_k):
+                for p in self.reranker.rerank(query=active_rerank_query, passages=shortlist, top_k=settings.rerank_top_k):
                     if len(merged) >= target_k:
                         break
                     merged[p.chunk.chunk_id] = p
 
-        # Promote winning child chunks to their broader parent context and deduplicate siblings sharing a parent
         ranked = sorted(merged.values(), key=lambda p: p.rerank_score, reverse=True)
         final: List[RetrievedPassage] = []
         seen_parents = set()
@@ -1422,8 +1094,20 @@ class LightRAGEngine:
                     continue
                 seen_parents.add(pid)
                 parent_txt = parents_snapshot[pid]
+                sibling_pages = sorted(
+                    {
+                        pg
+                        for scid in children_by_parent.get(pid, [])
+                        if scid in chunks_snapshot
+                        for pg in chunks_snapshot[scid].page_numbers
+                    }
+                ) or p.chunk.page_numbers
                 expanded_chunk = p.chunk.model_copy(
-                    update={"content": parent_txt, "token_estimate": max(1, len(parent_txt) // 4)}
+                    update={
+                        "content": parent_txt,
+                        "page_numbers": sibling_pages,
+                        "token_estimate": max(1, len(parent_txt) // 4),
+                    }
                 )
                 final.append(RetrievedPassage(chunk=expanded_chunk, retrieval_score=p.retrieval_score, rerank_score=p.rerank_score))
             else:
@@ -1434,6 +1118,7 @@ class LightRAGEngine:
         nodes = AgentNodes(retriever=cast(Any, None), llm_client=active_llm)
         state = nodes.decompose_query(state)
         sub_queries = state.get("sub_queries") or [state["question"]]
+        rerank_query = state.get("contextual_query") or state["question"]
 
         async def _query_with_llm() -> List[str]:
             tok = _ACTIVE_LLM_CLIENT.set(active_llm)
@@ -1444,14 +1129,23 @@ class LightRAGEngine:
 
         raw_contexts = self._loop_runner.run(_query_with_llm())
         passages, related, kg_context = self._reconstruct_passages_and_kg(
-            question=state["question"], sub_queries=sub_queries, raw_contexts=raw_contexts, paper_id_filter=state.get("paper_id_filter")
+            question=state["question"],
+            sub_queries=sub_queries,
+            raw_contexts=raw_contexts,
+            paper_id_filter=state.get("paper_id_filter"),
+            rerank_query=rerank_query,
         )
         state["retrieved_passages"] = passages
         state["related_papers_from_graph"] = related
         return state, kg_context
 
     @staticmethod
-    def _build_lightrag_synthesis_prompt(question: str, passages: List[RetrievedPassage], kg_context: str) -> str:
+    def _build_lightrag_synthesis_prompt(
+        question: str,
+        passages: List[RetrievedPassage],
+        kg_context: str,
+        history: Optional[Sequence[ChatTurn]] = None,
+    ) -> str:
         limit = settings.llm_context_chars_per_passage
         ctx_str = "\n\n---\n\n".join(
             f"Source {i} {p.citation_tag} (Title: {p.chunk.paper_title}):\n{AgentNodes._compact(p.chunk.content, limit)}"
@@ -1462,35 +1156,62 @@ class LightRAGEngine:
             f"and ALWAYS cite the exact [paper_id: Section, p.X] tags from Context Passages above):\n{kg_context}"
             if kg_context else ""
         )
-        return f"Context Passages:\n{ctx_str}{kg_sec}\n\nUser Question: {question}\n\nSynthesized Literature Review Answer:"
+        history_block = AgentNodes.format_history_block(history)
+        history_sec = f"\n\n{history_block}" if history_block else ""
+        return f"Context Passages:\n{ctx_str}{kg_sec}{history_sec}\n\nUser Question: {question}\n\nSynthesized Literature Review Answer:"
 
     def run(
-        self, question: str, language: str = "vi", paper_id_filter: Optional[str] = None,
-        mode: Optional[str] = None, llm_client: Optional[LLMClient] = None,
+        self,
+        question: str,
+        language: str = "vi",
+        paper_id_filter: Optional[str] = None,
+        mode: Optional[str] = None,
+        llm_client: Optional[LLMClient] = None,
+        history: Optional[Sequence[Any]] = None,
     ) -> SynthesisResponse:
         active_llm = llm_client or self.llm_client
         lang = language or getattr(settings, "llm_language", "vi")
-        state: ResearchAgentState = {"question": question, "language": lang, "paper_id_filter": paper_id_filter}
+        norm_history = normalize_chat_history(history)
+        state: ResearchAgentState = {
+            "question": question,
+            "language": lang,
+            "paper_id_filter": paper_id_filter,
+            "history": norm_history,
+        }
         state, kg_context = self._retrieve_stage1(state, active_mode=self._resolve_query_mode(mode), active_llm=active_llm)
         nodes = AgentNodes(retriever=cast(Any, None), llm_client=active_llm)
-        prompt = self._build_lightrag_synthesis_prompt(question, state.get("retrieved_passages", []), kg_context)
+        prompt = self._build_lightrag_synthesis_prompt(question, state.get("retrieved_passages", []), kg_context, history=norm_history)
         state = nodes.synthesize_answer(state, prompt_override=prompt)
         state = nodes.verify_grounding(state)
         return SynthesisResponse(
-            question=question, sub_queries=state.get("sub_queries", [question]),
-            answer=state.get("draft_answer", ""), citations=state.get("retrieved_passages", []),
-            related_papers_from_graph=state.get("related_papers_from_graph", []), is_grounded=state.get("is_grounded", False),
+            question=question,
+            sub_queries=state.get("sub_queries", [question]),
+            answer=state.get("draft_answer", ""),
+            citations=state.get("retrieved_passages", []),
+            related_papers_from_graph=state.get("related_papers_from_graph", []),
+            is_grounded=state.get("is_grounded", False),
         )
 
     def run_stream(
-        self, question: str, language: str = "vi", paper_id_filter: Optional[str] = None,
-        mode: Optional[str] = None, llm_client: Optional[LLMClient] = None,
+        self,
+        question: str,
+        language: str = "vi",
+        paper_id_filter: Optional[str] = None,
+        mode: Optional[str] = None,
+        llm_client: Optional[LLMClient] = None,
+        history: Optional[Sequence[Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
         t_start = time.perf_counter()
         active_llm = llm_client or self.llm_client
         active_mode = self._resolve_query_mode(mode)
         lang = language or getattr(settings, "llm_language", "vi")
-        state: ResearchAgentState = {"question": question, "language": lang, "paper_id_filter": paper_id_filter}
+        norm_history = normalize_chat_history(history)
+        state: ResearchAgentState = {
+            "question": question,
+            "language": lang,
+            "paper_id_filter": paper_id_filter,
+            "history": norm_history,
+        }
 
         yield {"type": "status", "stage": "retrieval", "message": f"Searching Knowledge Graph & sources (LightRAG {active_mode})..."}
         state, kg_context = self._retrieve_stage1(state, active_mode=active_mode, active_llm=active_llm)
@@ -1498,21 +1219,28 @@ class LightRAGEngine:
         passages = state.get("retrieved_passages", [])
 
         yield {
-            "type": "sources", "sub_queries": state.get("sub_queries", [question]),
+            "type": "sources",
+            "sub_queries": state.get("sub_queries", [question]),
             "citations": [passage_to_dict(p) for p in passages],
-            "related_papers_from_graph": state.get("related_papers_from_graph", []), "retrieval_ms": retrieval_ms,
+            "related_papers_from_graph": state.get("related_papers_from_graph", []),
+            "retrieval_ms": retrieval_ms,
         }
         yield {"type": "status", "stage": "generation", "message": "Waiting for the model's first token..."}
 
         nodes = AgentNodes(retriever=cast(Any, None), llm_client=active_llm)
-        prompt = self._build_lightrag_synthesis_prompt(question, passages, kg_context)
+        prompt = self._build_lightrag_synthesis_prompt(question, passages, kg_context, history=norm_history)
         yield from nodes.synthesize_answer_stream(state, prompt_override=prompt)
         state = nodes.verify_grounding(state)
         yield {
-            "type": "done", "answer": state.get("draft_answer", ""), "is_grounded": state.get("is_grounded", False),
-            "grounding_score": state.get("grounding_score", 0.0), "is_partial": state.get("is_partial", False),
+            "type": "done",
+            "answer": state.get("draft_answer", ""),
+            "is_grounded": state.get("is_grounded", False),
+            "grounding_score": state.get("grounding_score", 0.0),
+            "is_partial": state.get("is_partial", False),
             "timings": {
-                "retrieval_ms": retrieval_ms, "ttft_ms": state.get("ttft_ms"),
-                "llm_ms": state.get("llm_ms"), "total_ms": round((time.perf_counter() - t_start) * 1000),
+                "retrieval_ms": retrieval_ms,
+                "ttft_ms": state.get("ttft_ms"),
+                "llm_ms": state.get("llm_ms"),
+                "total_ms": round((time.perf_counter() - t_start) * 1000),
             },
         }

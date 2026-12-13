@@ -65,9 +65,17 @@ data/raw_pdfs/*
 data/parsed_md/*
 !data/parsed_md/.gitkeep
 
-# Vector DB & Citation Graph persistence
+# Vector DB, LightRAG & Citation Graph persistence
 data/vector_db/*
 !data/vector_db/.gitkeep
+
+data/lightrag_storage/*
+!data/lightrag_storage/.gitkeep
+
+data/notebooks/
+data/notebooks_registry.json
+
+data/qdrant_server_storage/
 
 data/citation_graph/*.json
 data/citation_graph/*.gpickle

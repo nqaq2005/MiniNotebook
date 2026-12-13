@@ -28,20 +28,23 @@ from src.agent.workflow import passage_to_dict
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
 from src.ingestion.pipeline import sanitize_local_paper_id, validate_paper_id
+from src.models.schemas import ChatTurn, PaperMetadata
 from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.reranker import CrossEncoderReranker
 from src.storage.drive_sync import DriveSync
+from src.storage.notebook_manager import NotebookManager, NotebookWorkspace, validate_notebook_id
 
 drive_sync: Optional[DriveSync] = DriveSync.from_settings()
-if drive_sync is not None:
-    pull_rep = drive_sync.pull()
-    if not pull_rep.ok:
-        print(f"[MiniNotebook] DriveSync pull warnings: {pull_rep.errors}")
-
 active_engine: str = "lightrag"
 citation_graph = CitationGraphStore()
 shared_reranker = CrossEncoderReranker()
 lightrag_engine = LightRAGEngine(reranker=shared_reranker, citation_graph=citation_graph)
+notebook_manager = NotebookManager(
+    default_engine_getter=lambda: (citation_graph, lightrag_engine),
+    shared_embedder=lightrag_engine.embedder,
+    shared_reranker=shared_reranker,
+)
+_upload_file_lock = threading.Lock()
 
 if drive_sync is not None:
     drive_sync.register_lock("citation_graph", citation_graph._lock)
@@ -160,8 +163,17 @@ job_manager = _BackgroundJobManager(max_workers=2)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if drive_sync is not None and not getattr(drive_sync, "_pulled", False):
+        pull_rep = drive_sync.pull()
+        if not pull_rep.ok:
+            print(f"[MiniNotebook] DriveSync pull warnings: {pull_rep.errors}")
+        if pull_rep.ok or pull_rep.copied > 0:
+            citation_graph.load()
+            lightrag_engine.reload_storage()
+            notebook_manager.reload_all()
     yield
     job_manager.shutdown()
+    notebook_manager.close_all()
     if lightrag_engine is not None:
         lightrag_engine.close()
     if drive_sync is not None:
@@ -207,9 +219,10 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
-def _get_chunks_snapshot():
-    with lightrag_engine._lock:
-        return list(lightrag_engine.chunks_by_id.values())
+def _get_chunks_snapshot(engine: Optional[LightRAGEngine] = None):
+    eng = engine or lightrag_engine
+    with eng._lock:
+        return list(eng.chunks_by_id.values())
 
 
 def _get_embedder_name() -> str:
@@ -218,6 +231,22 @@ def _get_embedder_name() -> str:
 
 def _get_active_embedding_model() -> str:
     return getattr(lightrag_engine.embedder, "model_name", settings.embedding_model)
+
+
+def _resolve_notebook(request: Optional[Request] = None, explicit_id: Optional[str] = None) -> NotebookWorkspace:
+    raw_id = (
+        explicit_id
+        or (request.headers.get("x-notebook-id") if request is not None else None)
+        or (request.query_params.get("notebook_id") if request is not None else None)
+        or "default"
+    )
+    try:
+        nb_id = validate_notebook_id(raw_id)
+        return notebook_manager.get_workspace(nb_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 def _trigger_drive_sync() -> None:
@@ -232,9 +261,24 @@ def get_shared_llm_client() -> LLMClient:
     return _shared_llm_client
 
 
+class CreateNotebookRequest(BaseModel):
+    title: str
+    notebook_id: Optional[str] = None
+
+
+class RenameNotebookRequest(BaseModel):
+    title: str
+
+
 class IngestRequest(BaseModel):
     query: str
     max_papers: int = 2
+    notebook_id: Optional[str] = None
+    llm_provider: Optional[str] = None
+    llm_model: Optional[str] = None
+    llm_base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    reasoning_effort: Optional[str] = None
 
 
 class AskRequest(BaseModel):
@@ -242,6 +286,8 @@ class AskRequest(BaseModel):
     search_mode: str = "hybrid"
     lightrag_mode: Optional[str] = None
     paper_id_filter: Optional[str] = None
+    notebook_id: Optional[str] = None
+    history: List[ChatTurn] = []
     llm_provider: Optional[str] = None
     llm_model: Optional[str] = None
     llm_base_url: Optional[str] = None
@@ -255,12 +301,17 @@ def _truncate_title(title: str, max_len: int = 38) -> str:
     return cleaned if len(cleaned) <= max_len else cleaned[: max_len - 1].rstrip() + "…"
 
 
-def _build_papers_list() -> List[dict]:
+def _build_papers_list(
+    engine: Optional[LightRAGEngine] = None,
+    graph_store: Optional[CitationGraphStore] = None,
+) -> List[dict]:
+    eng = engine or lightrag_engine
+    cg = graph_store or citation_graph
     chunks_by_paper = defaultdict(list)
-    for c in _get_chunks_snapshot():
+    for c in _get_chunks_snapshot(eng):
         chunks_by_paper[c.paper_id].append(c)
-    with citation_graph._lock:
-        nodes = [(nid, dict(attr), citation_graph.graph.out_degree(nid)) for nid, attr in citation_graph.graph.nodes(data=True)]
+    with cg._lock:
+        nodes = [(nid, dict(attr), cg.graph.out_degree(nid)) for nid, attr in cg.graph.nodes(data=True)]
     items = []
     for node_id, attr, out_deg in nodes:
         if not attr.get("ingested", False):
@@ -317,6 +368,27 @@ def _build_llm_client(req: AskRequest) -> LLMClient:
     )
 
 
+def _build_optional_llm_client(
+    llm_provider: Optional[str] = None,
+    llm_model: Optional[str] = None,
+    llm_base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+) -> Optional[LLMClient]:
+    if not any(v is not None and str(v).strip() for v in (llm_provider, llm_model, llm_base_url, api_key, reasoning_effort)):
+        return None
+    try:
+        return LLMClient(
+            api_key=api_key or None,
+            model_name=llm_model or None,
+            provider=llm_provider or None,
+            base_url=llm_base_url if llm_base_url is not None else None,
+            reasoning_effort=reasoning_effort or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _prepare_ask(req: AskRequest):
     question = req.question.strip()
     if not question:
@@ -329,7 +401,19 @@ def _prepare_ask(req: AskRequest):
     return question, lang, llm_client
 
 
-def _save_uploaded_pdf(file: UploadFile) -> tuple[Path, Optional[bytes]]:
+def _file_sha256_matches(path: Path, expected_size: int, expected_digest: str) -> bool:
+    if not path.exists() or not path.is_file():
+        return False
+    if path.stat().st_size != expected_size:
+        return False
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest() == expected_digest
+
+
+def _save_uploaded_pdf(file: UploadFile, raw_pdf_dir: Optional[Path] = None) -> tuple[Path, bool]:
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a valid .pdf file.")
     content = file.file.read(MAX_UPLOAD_BYTES + 1)
@@ -338,23 +422,29 @@ def _save_uploaded_pdf(file: UploadFile) -> tuple[Path, Optional[bytes]]:
     if not content.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Invalid PDF file format (missing %PDF- header).")
 
-    settings.raw_pdf_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(content).hexdigest()
+    target_dir = raw_pdf_dir or settings.raw_pdf_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
     base_stem = sanitize_local_paper_id(Path(file.filename).stem)
-    save_path = settings.raw_pdf_dir / f"{base_stem}.pdf"
-    if save_path.exists() and save_path.read_bytes() != content:
-        short_hash = hashlib.sha256(content).hexdigest()[:6]
-        save_path = settings.raw_pdf_dir / f"{base_stem}_{short_hash}.pdf"
-    backup_bytes = save_path.read_bytes() if save_path.exists() else None
-    save_path.write_bytes(content)
-    return save_path, backup_bytes
+    with _upload_file_lock:
+        save_path = target_dir / f"{base_stem}.pdf"
+        if save_path.exists():
+            if _file_sha256_matches(save_path, len(content), digest):
+                return save_path, False
+            save_path = target_dir / f"{base_stem}_{digest[:6]}.pdf"
+            if save_path.exists() and _file_sha256_matches(save_path, len(content), digest):
+                return save_path, False
+        save_path.write_bytes(content)
+        return save_path, True
 
 
-def _rollback_uploaded_pdf(save_path: Path, backup_bytes: Optional[bytes]) -> None:
+def _rollback_uploaded_pdf(save_path: Path, created_new: bool) -> None:
+    if not created_new:
+        return
     try:
-        if backup_bytes is not None:
-            save_path.write_bytes(backup_bytes)
-        elif save_path.exists():
-            save_path.unlink()
+        with _upload_file_lock:
+            if save_path.exists():
+                save_path.unlink()
     except OSError:
         pass
 
@@ -371,14 +461,56 @@ def serve_ui():
     return FileResponse(HTML_PATH)
 
 
+@app.get("/api/notebooks")
+def list_notebooks():
+    return {"notebooks": notebook_manager.list_notebooks()}
+
+
+@app.post("/api/notebooks", status_code=201)
+def create_notebook(req: CreateNotebookRequest):
+    try:
+        info = notebook_manager.create_notebook(title=req.title, notebook_id=req.notebook_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _trigger_drive_sync()
+    return info
+
+
+@app.patch("/api/notebooks/{notebook_id:path}")
+def rename_notebook(notebook_id: str, req: RenameNotebookRequest):
+    try:
+        info = notebook_manager.rename_notebook(notebook_id=notebook_id, title=req.title)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _trigger_drive_sync()
+    return info
+
+
+@app.delete("/api/notebooks/{notebook_id:path}")
+def delete_notebook(notebook_id: str):
+    try:
+        res = notebook_manager.delete_notebook(notebook_id=notebook_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _trigger_drive_sync()
+    return res
+
+
 @app.get("/api/stats")
-def get_stats():
-    g_stats = citation_graph.get_stats()
-    papers = _build_papers_list()
+def get_stats(request: Request):
+    ws = _resolve_notebook(request)
+    g_stats = ws.citation_graph.get_stats()
+    papers = _build_papers_list(ws.engine, ws.citation_graph)
     return {
+        "notebook": {"notebook_id": ws.notebook_id, "title": ws.title},
+        "notebooks": notebook_manager.list_notebooks(),
         "metrics": {
             "ingested_papers": len(papers),
-            "indexed_chunks": len(_get_chunks_snapshot()),
+            "indexed_chunks": len(_get_chunks_snapshot(ws.engine)),
             "total_nodes": g_stats.get("total_nodes", len(papers)),
             "total_citation_edges": g_stats.get("total_citation_edges", 0),
         },
@@ -407,12 +539,23 @@ def get_stats():
 
 
 @app.post("/api/ingest")
-def ingest_papers(req: IngestRequest):
+def ingest_papers(req: IngestRequest, request: Request):
+    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Truy vấn tìm kiếm không được để trống.")
+    override_llm = _build_optional_llm_client(
+        llm_provider=req.llm_provider,
+        llm_model=req.llm_model,
+        llm_base_url=req.llm_base_url,
+        api_key=req.api_key,
+        reasoning_effort=req.reasoning_effort,
+    )
     try:
-        stats = lightrag_engine.ingest_topic(query=query, max_papers=max(1, min(req.max_papers, 10)))
+        kwargs: Dict[str, Any] = {"query": query, "max_papers": max(1, min(req.max_papers, 10))}
+        if override_llm is not None:
+            kwargs["llm_client"] = override_llm
+        stats = ws.engine.ingest_topic(**kwargs)
         _trigger_drive_sync()
         return stats
     except HTTPException:
@@ -427,14 +570,25 @@ def ingest_papers(req: IngestRequest):
 
 
 @app.post("/api/ingest/async", status_code=202)
-def ingest_papers_async(req: IngestRequest):
+def ingest_papers_async(req: IngestRequest, request: Request):
+    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Truy vấn tìm kiếm không được để trống.")
     max_papers = max(1, min(req.max_papers, 10))
+    override_llm = _build_optional_llm_client(
+        llm_provider=req.llm_provider,
+        llm_model=req.llm_model,
+        llm_base_url=req.llm_base_url,
+        api_key=req.api_key,
+        reasoning_effort=req.reasoning_effort,
+    )
 
     def _run() -> Dict[str, Any]:
-        stats = lightrag_engine.ingest_topic(query=query, max_papers=max_papers)
+        kwargs: Dict[str, Any] = {"query": query, "max_papers": max_papers}
+        if override_llm is not None:
+            kwargs["llm_client"] = override_llm
+        stats = ws.engine.ingest_topic(**kwargs)
         _trigger_drive_sync()
         return stats
 
@@ -442,13 +596,34 @@ def ingest_papers_async(req: IngestRequest):
 
 
 @app.post("/api/upload")
-def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
-    save_path, backup_bytes = _save_uploaded_pdf(file)
+def upload_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    title: Optional[str] = Form(None),
+    notebook_id: Optional[str] = Form(None),
+    llm_provider: Optional[str] = Form(None),
+    llm_model: Optional[str] = Form(None),
+    llm_base_url: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
+    reasoning_effort: Optional[str] = Form(None),
+):
+    ws = _resolve_notebook(request, explicit_id=notebook_id)
+    override_llm = _build_optional_llm_client(
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        llm_base_url=llm_base_url,
+        api_key=api_key,
+        reasoning_effort=reasoning_effort,
+    )
+    save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
     clean_title = title.strip() if title and title.strip() else None
     try:
-        info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
+        kwargs: Dict[str, Any] = {"pdf_path": save_path, "title": clean_title}
+        if override_llm is not None:
+            kwargs["llm_client"] = override_llm
+        info = ws.engine.ingest_local_pdf(**kwargs)
     except Exception as exc:
-        _rollback_uploaded_pdf(save_path, backup_bytes)
+        _rollback_uploaded_pdf(save_path, created_new)
         if isinstance(exc, HTTPException):
             raise
         if isinstance(exc, ImportError):
@@ -464,15 +639,36 @@ def upload_pdf(file: UploadFile = File(...), title: Optional[str] = Form(None)):
 
 
 @app.post("/api/upload/async", status_code=202)
-def upload_pdf_async(file: UploadFile = File(...), title: Optional[str] = Form(None)):
-    save_path, backup_bytes = _save_uploaded_pdf(file)
+def upload_pdf_async(
+    request: Request,
+    file: UploadFile = File(...),
+    title: Optional[str] = Form(None),
+    notebook_id: Optional[str] = Form(None),
+    llm_provider: Optional[str] = Form(None),
+    llm_model: Optional[str] = Form(None),
+    llm_base_url: Optional[str] = Form(None),
+    api_key: Optional[str] = Form(None),
+    reasoning_effort: Optional[str] = Form(None),
+):
+    ws = _resolve_notebook(request, explicit_id=notebook_id)
+    override_llm = _build_optional_llm_client(
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+        llm_base_url=llm_base_url,
+        api_key=api_key,
+        reasoning_effort=reasoning_effort,
+    )
+    save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
     clean_title = title.strip() if title and title.strip() else None
 
     def _run() -> Dict[str, Any]:
         try:
-            info = lightrag_engine.ingest_local_pdf(pdf_path=save_path, title=clean_title)
+            kwargs: Dict[str, Any] = {"pdf_path": save_path, "title": clean_title}
+            if override_llm is not None:
+                kwargs["llm_client"] = override_llm
+            info = ws.engine.ingest_local_pdf(**kwargs)
         except Exception:
-            _rollback_uploaded_pdf(save_path, backup_bytes)
+            _rollback_uploaded_pdf(save_path, created_new)
             raise
         _trigger_drive_sync()
         return info
@@ -493,23 +689,25 @@ def get_job_status(job_id: str):
     return job
 
 
-def _paper_exists(paper_id: str) -> bool:
-    with citation_graph._lock:
-        if citation_graph.graph.has_node(paper_id) and citation_graph.graph.nodes[paper_id].get("ingested", False):
-            return True
-    with lightrag_engine._lock:
-        return any(c.paper_id == paper_id for c in lightrag_engine.chunks_by_id.values())
+def _paper_exists(paper_id: str, ws: Optional[NotebookWorkspace] = None) -> bool:
+    cg = ws.citation_graph if ws is not None else citation_graph
+    eng = ws.engine if ws is not None else lightrag_engine
+    if cg.has_ingested_paper(paper_id):
+        return True
+    with eng._lock:
+        return any(c.paper_id == paper_id for c in eng.chunks_by_id.values())
 
 
 @app.delete("/api/papers/{paper_id:path}")
-def delete_paper(paper_id: str):
+def delete_paper(paper_id: str, request: Request):
+    ws = _resolve_notebook(request)
     try:
         validate_paper_id(paper_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not _paper_exists(paper_id):
+    if not _paper_exists(paper_id, ws=ws):
         raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-    removed_chunks = lightrag_engine.delete_paper(paper_id)
+    removed_chunks = ws.engine.delete_paper(paper_id)
     _trigger_drive_sync()
     return {"paper_id": paper_id, "removed_chunks": removed_chunks}
 
@@ -528,10 +726,11 @@ def sync_pull():
         raise HTTPException(status_code=400, detail="DriveSync is not enabled (set DRIVE_SYNC_DIR).")
     reload_errors: List[str] = []
     rep = drive_sync.pull()
-    if rep.ok:
+    if rep.ok or rep.copied > 0:
         for name, target, method in (
             ("citation_graph", citation_graph, "load"),
             ("lightrag_engine", lightrag_engine, "reload_storage"),
+            ("notebook_manager", notebook_manager, "reload_all"),
         ):
             fn = getattr(target, method, None) if target is not None else None
             if callable(fn):
@@ -546,11 +745,20 @@ def sync_pull():
 
 
 @app.post("/api/ask")
-def ask_question(req: AskRequest):
+def ask_question(req: AskRequest, request: Request):
+    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
     question, lang, llm_client = _prepare_ask(req)
     mode = req.lightrag_mode or req.search_mode
     try:
-        resp = lightrag_engine.run(question, language=lang, paper_id_filter=req.paper_id_filter, mode=mode, llm_client=llm_client)
+        ask_kw: Dict[str, Any] = {
+            "language": lang,
+            "paper_id_filter": req.paper_id_filter,
+            "mode": mode,
+            "llm_client": llm_client,
+        }
+        if req.history:
+            ask_kw["history"] = req.history
+        resp = ws.engine.run(question, **ask_kw)
     except ImportError as exc:
         raise HTTPException(
             status_code=503,
@@ -567,10 +775,19 @@ def ask_question(req: AskRequest):
 
 
 @app.post("/api/ask/stream")
-def ask_question_stream(req: AskRequest):
+def ask_question_stream(req: AskRequest, request: Request):
+    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
     question, lang, llm_client = _prepare_ask(req)
     mode = req.lightrag_mode or req.search_mode
-    stream_iter = lightrag_engine.run_stream(question, language=lang, paper_id_filter=req.paper_id_filter, mode=mode, llm_client=llm_client)
+    stream_kw: Dict[str, Any] = {
+        "language": lang,
+        "paper_id_filter": req.paper_id_filter,
+        "mode": mode,
+        "llm_client": llm_client,
+    }
+    if req.history:
+        stream_kw["history"] = req.history
+    stream_iter = ws.engine.run_stream(question, **stream_kw)
 
     def event_lines():
         try:

@@ -1,15 +1,17 @@
 /**
  * ui.js - Modal dialogs, drawer, tabs, custom select dropdowns, tooltips, and UI helpers
  */
+import { isDark } from './theme.js';
+
 const _el = id => document.getElementById(id);
 
-function escapeHtml(s) {
+export function escapeHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
-function escapeAttr(s) {
-  return String(s ?? '').replace(/["']/g, ch => ({ '"': '&quot;', "'": '&#39;' }[ch]));
+export function escapeAttr(s) {
+  return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
-function fmtMs(ms) { return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`; }
+export function fmtMs(ms) { return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`; }
 
 /* ================= PANELS / MODALS ================= */
 function openAddSourceModal() {
@@ -32,6 +34,8 @@ function openSettingsModal() {
 }
 function closeSettingsModal() {
   _el('modal-settings')?.classList.add('hidden');
+  saveLlmSettingsToStorage();
+  updateLlmStatusBadge();
   if (_authTokenDirty) {
     _authTokenDirty = false;
     if (typeof loadStats === 'function') loadStats();
@@ -106,23 +110,96 @@ const _PROVIDER_DEFAULTS = {
   ollama: ['http://localhost:11434/v1', 'qwen2.5:7b']
 };
 
+function saveLlmSettingsToStorage() {
+  try {
+    const prov = _el('cfg-provider')?.value;
+    const model = _el('cfg-model')?.value;
+    const baseUrlEl = _el('cfg-base-url');
+    const lrMode = _el('cfg-lightrag-mode')?.value;
+    const reason = _el('cfg-reasoning')?.value;
+    if (prov) localStorage.setItem('mininotebook_llm_provider', prov);
+    if (model !== undefined) localStorage.setItem('mininotebook_llm_model', model.trim());
+    if (baseUrlEl && !baseUrlEl.disabled) localStorage.setItem('mininotebook_llm_base_url', baseUrlEl.value.trim());
+    else if (prov && prov !== 'custom' && prov !== 'ollama') localStorage.setItem('mininotebook_llm_base_url', '');
+    if (lrMode) localStorage.setItem('mininotebook_lightrag_mode', lrMode);
+    if (reason) localStorage.setItem('mininotebook_reasoning', reason);
+  } catch (e) {}
+}
+
+function getActiveLlmConfig() {
+  const provider = _el('cfg-provider')?.value || 'gemini';
+  const model = (_el('cfg-model')?.value || '').trim();
+  const baseUrlEl = _el('cfg-base-url');
+  const allowCustomUrl = provider === 'custom' || provider === 'ollama';
+  const rawUrl = allowCustomUrl && baseUrlEl ? baseUrlEl.value.trim() : '';
+  const serverCfg = window.globalState?.serverConfig || {};
+  // Send "" for standard cloud providers so backend won't inherit stale .env LLM_BASE_URL;
+  // for ollama with blank input, pass null if server is already configured as ollama (e.g. Docker http://ollama:11434/v1)
+  let baseUrl = rawUrl;
+  if (!allowCustomUrl) {
+    baseUrl = '';
+  } else if (provider === 'ollama' && !rawUrl && serverCfg.llm_provider === 'ollama' && serverCfg.llm_base_url) {
+    baseUrl = null;
+  }
+  const reasoning = _el('cfg-reasoning')?.value || 'off';
+  const apiKey = (_el('cfg-api-key')?.value || '').trim();
+  return {
+    llm_provider: provider,
+    llm_model: model || null,
+    llm_base_url: baseUrl,
+    reasoning_effort: reasoning,
+    api_key: apiKey || null
+  };
+}
+
+function updateLlmStatusBadge() {
+  const badge = _el('llm-status-badge'), dot = _el('llm-dot');
+  if (!badge || !dot) return;
+  const serverCfg = window.globalState?.serverConfig || {};
+  const prov = _el('cfg-provider')?.value || serverCfg.llm_provider || 'gemini';
+  const model = (_el('cfg-model')?.value || serverCfg.llm_model || '').trim();
+  const baseUrl = (_el('cfg-base-url')?.value || '').trim();
+  const apiKey = (_el('cfg-api-key')?.value || '').trim();
+  const clientConfigured = Boolean(
+    prov === 'ollama' ||
+    (prov === 'custom' && baseUrl) ||
+    apiKey ||
+    (serverCfg.llm_configured && prov === (serverCfg.llm_provider || 'gemini'))
+  );
+  if (clientConfigured) {
+    dot.style.background = 'var(--ok)';
+    dot.style.boxShadow = '0 0 8px var(--ok)';
+    badge.textContent = model || serverCfg.llm_model || prov;
+  } else {
+    dot.style.background = 'var(--warn)';
+    dot.style.boxShadow = 'none';
+    badge.textContent = 'Extractive Mode';
+  }
+}
+
 function onProviderChange(preserveModel = false) {
   const provEl = _el('cfg-provider');
   if (!provEl) return;
-  const provider = provEl.value, isCustom = provider === 'custom', isEn = window.currentLanguage === 'en';
+  const provider = provEl.value, allowCustomUrl = provider === 'custom' || provider === 'ollama', isEn = window.currentLanguage === 'en';
   const baseUrlInput = _el('cfg-base-url'), modelInput = _el('cfg-model');
   const [defUrl, defModel] = _PROVIDER_DEFAULTS[provider] || ['Official API', ''];
   if (baseUrlInput) {
-    baseUrlInput.disabled = !isCustom;
-    if (!isCustom && !preserveModel) baseUrlInput.value = ''; // Prevent stale custom URL leak (Bug 1)
-    baseUrlInput.placeholder = isCustom
-      ? (isEn ? 'e.g. https://...trycloudflare.com/v1 or http://localhost:8000/v1' : 'VD: https://...trycloudflare.com/v1 hoặc http://localhost:8000/v1')
-      : `${isEn ? 'Default' : 'Mặc định'} (${defUrl})`;
+    baseUrlInput.disabled = !allowCustomUrl;
+    if (!allowCustomUrl && !preserveModel) baseUrlInput.value = ''; // Prevent stale custom URL leak (Bug 1)
+    if (provider === 'custom') {
+      baseUrlInput.placeholder = isEn ? 'e.g. https://...trycloudflare.com/v1 or http://localhost:8000/v1' : 'VD: https://...trycloudflare.com/v1 hoặc http://localhost:8000/v1';
+    } else if (provider === 'ollama') {
+      baseUrlInput.placeholder = isEn ? 'Default (http://localhost:11434/v1) — Docker: http://ollama:11434/v1' : 'Mặc định (http://localhost:11434/v1) — Docker: http://ollama:11434/v1';
+    } else {
+      baseUrlInput.placeholder = `${isEn ? 'Default' : 'Mặc định'} (${defUrl})`;
+    }
   }
-  if (!preserveModel && !isCustom && defModel && modelInput) modelInput.value = defModel;
+  if (!preserveModel && provider !== 'custom' && defModel && modelInput) modelInput.value = defModel;
+  if (!preserveModel) saveLlmSettingsToStorage();
+  updateLlmStatusBadge();
 }
 
-function _setCfg(id, v) { const el = _el(id); if (el) el.value = v; renderSettingsControls(); }
+function _setCfg(id, v) { const el = _el(id); if (el) el.value = v; saveLlmSettingsToStorage(); renderSettingsControls(); }
 const setLightragMode = v => _setCfg('cfg-lightrag-mode', v);
 const setReasoning = v => _setCfg('cfg-reasoning', v);
 
@@ -258,10 +335,21 @@ function initSourceTooltips() {
   window.addEventListener('blur', hideTooltip);
 }
 
+export {
+  openAddSourceModal, closeAddSourceModal, openSettingsModal, closeSettingsModal,
+  toggleSettingsModal, closeSourceDrawer, openDrawer, saveNotebookTitle,
+  toggleSourcesSidebar, styleIngestTabs, switchIngestTab, onProviderChange,
+  renderSettingsControls, saveLlmSettingsToStorage, getActiveLlmConfig,
+  updateLlmStatusBadge, setLightragMode, setReasoning, toggleApiKey,
+  saveApiAuthToken, pickPreset, stepPapers, updateFileName, initDropZone,
+  initCustomSelects, syncCustomSelects, initSourceTooltips
+};
+
 Object.assign(window, {
   escapeHtml, escapeAttr, fmtMs, openAddSourceModal, closeAddSourceModal, openSettingsModal,
   closeSettingsModal, toggleSettingsModal, closeSourceDrawer, openDrawer, saveNotebookTitle,
   toggleSourcesSidebar, styleIngestTabs, switchIngestTab, onProviderChange, renderSettingsControls,
-  setRetrieval, setLightragMode, setReasoning, toggleApiKey, saveApiAuthToken, pickPreset, stepPapers,
+  saveLlmSettingsToStorage, getActiveLlmConfig, updateLlmStatusBadge,
+  setLightragMode, setReasoning, toggleApiKey, saveApiAuthToken, pickPreset, stepPapers,
   updateFileName, initDropZone, initCustomSelects, syncCustomSelects, initSourceTooltips
 });

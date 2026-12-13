@@ -13,10 +13,21 @@ class SectionAwareChunker:
     """
 
     HEADING_PATTERN = re.compile(
-        r"^(#{1,4}\s+.+|\*\*(?:\d+(?:\.\d+)*\s+)?[A-Z][A-Za-z0-9\s\-:,]{2,60}\*\*)$",
+        r"^(#{1,6}\s+.+|\*\*(?:\d+(?:\.\d+)*\s+)?[A-Z][A-Za-z0-9\s\-:,]{2,60}\*\*)$",
         re.MULTILINE,
     )
     _NUMBERED_PREFIX_RE = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s+")
+    _APPENDIX_SUB_RE = re.compile(r"^[A-Z](?:\.\d+)+[.)]?\s+")
+    _APPENDIX_TOP_RE = re.compile(r"^(?:appendix(?:\s+[A-Z0-9]+)?|[A-Z][.)]\s+[A-Z])", re.IGNORECASE)
+    TOP_LEVEL_HEADINGS = {
+        "abstract", "introduction", "overview", "background", "related work",
+        "preliminaries", "method", "methods", "methodology", "approach",
+        "experiments", "experimental setup", "evaluation", "results",
+        "discussion", "analysis", "ablation", "ablation study", "limitations",
+        "broader impact", "conclusion", "conclusions", "future work",
+        "references", "bibliography", "acknowledgments", "acknowledgements",
+        "supplementary material", "appendix", "appendices",
+    }
     SKIP_SECTIONS = {"references", "bibliography", "acknowledgments", "acknowledgements"}
 
     def __init__(
@@ -48,18 +59,26 @@ class SectionAwareChunker:
     def _clean_heading(raw_heading: str) -> str:
         cleaned = raw_heading.strip().lstrip("#").strip()
         cleaned = cleaned.strip("*").strip()
-        return cleaned
+        cleaned = re.sub(r"\*\*+", "", cleaned)
+        return " ".join(cleaned.split()).strip()
 
     @classmethod
-    def _detect_heading_level(cls, raw_heading: str, clean_title: str) -> int:
+    def _detect_heading_level(cls, raw_heading: str, clean_title: str, min_hash_level: int = 1) -> int:
         m = cls._NUMBERED_PREFIX_RE.match(clean_title)
         if m:
             depth = m.group(1).count(".") + 1
             return max(1, min(depth, 4))
+        if cls._APPENDIX_SUB_RE.match(clean_title):
+            prefix = clean_title.split(None, 1)[0].rstrip(".)")
+            return max(2, min(prefix.count(".") + 1, 4))
+        norm = clean_title.lower().rstrip(":").strip()
+        if norm in cls.TOP_LEVEL_HEADINGS or cls._APPENDIX_TOP_RE.match(clean_title):
+            return 1
         stripped = raw_heading.strip()
         if stripped.startswith("#"):
             hashes = len(stripped) - len(stripped.lstrip("#"))
-            return max(1, min(hashes, 4))
+            rel = hashes - max(1, min_hash_level) + 1
+            return max(1, min(rel, 4))
         return 1
 
     @staticmethod
@@ -180,10 +199,33 @@ class SectionAwareChunker:
 
                 parent_id = f"{paper.paper_id}_sec{sec_idx}_p{p_idx}"
                 child_overlap = min(self.overlap_chars, max(0, self.child_max_chars // 4))
-                # Preserve page attribution by slicing from the page segments belonging to this parent
-                parent_page_segs = [(p, txt) for p, txt in page_segs if p in set(parent_pages)] if len(parent_items) == 1 else [(parent_pages[0] if parent_pages else 1, parent_text)]
+                # Preserve exact per-paragraph page attribution even when a section spans >1 parent windows
+                if len(parent_items) == 1:
+                    parent_page_segs = [(p, txt) for p, txt in page_segs if p in set(parent_pages)]
+                else:
+                    para_page_map: Dict[str, int] = {}
+                    for pnum, seg_txt in page_segs:
+                        for raw_para in (seg_txt or "").split("\n\n"):
+                            cleaned_para = raw_para.strip()
+                            if cleaned_para and cleaned_para not in para_page_map:
+                                para_page_map[cleaned_para] = int(pnum)
+                    parent_page_segs = []
+                    fallback_page = parent_pages[0] if parent_pages else 1
+                    for raw_para in parent_text.split("\n\n"):
+                        cleaned_para = raw_para.strip()
+                        if not cleaned_para:
+                            continue
+                        pnum = para_page_map.get(cleaned_para)
+                        if pnum is None:
+                            for cand_p, cand_num in para_page_map.items():
+                                if cleaned_para in cand_p or cand_p in cleaned_para:
+                                    pnum = cand_num
+                                    break
+                        parent_page_segs.append((pnum if pnum is not None else fallback_page, cleaned_para))
+                        if pnum is not None:
+                            fallback_page = pnum
                 child_items = self._split_page_segments_with_overlap(
-                    parent_page_segs if len(parent_items) == 1 else [(parent_pages[0] if parent_pages else 1, parent_text)],
+                    parent_page_segs,
                     limit=self.child_max_chars,
                     overlap=child_overlap,
                 )
@@ -246,6 +288,14 @@ class SectionAwareChunker:
             else:
                 segs.append((pnum, line_str + "\n"))
 
+        hash_levels: List[int] = []
+        for page_item in pages_data:
+            for line in page_item["text"].splitlines():
+                st = line.strip()
+                if st.startswith("#") and self.HEADING_PATTERN.match(st):
+                    hash_levels.append(len(st) - len(st.lstrip("#")))
+        min_hash_level = min(hash_levels) if hash_levels else 1
+
         for page_item in pages_data:
             page_num = page_item["page"]
             lines = page_item["text"].splitlines()
@@ -260,7 +310,7 @@ class SectionAwareChunker:
                     if current_section["content"].strip():
                         sections.append(current_section)
                     clean_title = self._clean_heading(stripped)
-                    level = self._detect_heading_level(stripped, clean_title)
+                    level = self._detect_heading_level(stripped, clean_title, min_hash_level=min_hash_level)
                     path = self.update_heading_stack(heading_stack, level, clean_title)
                     current_section = {
                         "section_title": " > ".join(path),

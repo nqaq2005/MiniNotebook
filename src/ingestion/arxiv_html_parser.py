@@ -24,6 +24,10 @@ ARXIV_HTML_BASE = "https://arxiv.org/html"
 _ARXIV_ID_RE = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$", re.IGNORECASE)
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB safety cap per downloaded figure
 _SKIP_TAGS = {"script", "style", "noscript", "nav", "header", "footer", "svg", "button", "form"}
+_VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img",
+    "input", "link", "meta", "param", "source", "track", "wbr",
+}
 _SKIP_CLASSES = {
     "ltx_bibliography",
     "ltx_page_header",
@@ -95,7 +99,7 @@ class _LatexmlContentParser(HTMLParser):
         # Figure / Table figure state
         self._figure_kind: Optional[str] = None  # "image" | "table"
         self._figure_depth: int = 0
-        self._in_caption: bool = False
+        self._caption_depth: int = 0
         self._caption_buf: List[str] = []
         self._figure_imgs: List[str] = []
 
@@ -108,6 +112,10 @@ class _LatexmlContentParser(HTMLParser):
         # Code block state
         self._in_pre: bool = False
         self._pre_buf: List[str] = []
+
+    @property
+    def _in_caption(self) -> bool:
+        return self._caption_depth > 0
 
     def _active(self) -> bool:
         if self._skip_depth > 0:
@@ -141,11 +149,13 @@ class _LatexmlContentParser(HTMLParser):
             return
 
         if self._skip_depth > 0:
-            self._skip_depth += 1
+            if t not in _VOID_HTML_TAGS:
+                self._skip_depth += 1
             return
 
         if t in _SKIP_TAGS or _has_any_class(cls, _SKIP_CLASSES):
-            self._skip_depth = 1
+            if t not in _VOID_HTML_TAGS:
+                self._skip_depth = 1
             return
 
         if not self._active():
@@ -175,7 +185,8 @@ class _LatexmlContentParser(HTMLParser):
                 self._eq_buf = []
             return
         if self._eq_depth > 0:
-            self._eq_depth += 1
+            if t not in _VOID_HTML_TAGS:
+                self._eq_depth += 1
             return
 
         # Figures & tables
@@ -186,13 +197,19 @@ class _LatexmlContentParser(HTMLParser):
                 else:
                     self._figure_kind = "image"
                 self._caption_buf = []
+                self._caption_depth = 0
                 self._figure_imgs = []
                 self._table_rows = []
             self._figure_depth += 1
             return
 
-        if t == "figcaption" or _has_any_class(cls, {"ltx_caption"}):
-            self._in_caption = True
+        if self._caption_depth == 0 and (t == "figcaption" or _has_any_class(cls, {"ltx_caption"})):
+            if t not in _VOID_HTML_TAGS:
+                self._caption_depth = 1
+            return
+        if self._caption_depth > 0:
+            if t not in _VOID_HTML_TAGS:
+                self._caption_depth += 1
             return
 
         if t == "img":
@@ -242,6 +259,8 @@ class _LatexmlContentParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
+        if t in _VOID_HTML_TAGS:
+            return
         if t == "article" and self._in_article:
             self._in_article = False
             return
@@ -265,8 +284,8 @@ class _LatexmlContentParser(HTMLParser):
                     self.blocks.append({"type": "equation", "latex": f"$${eq}$$", "text": f"$${eq}$$", "page_idx": 0})
             return
 
-        if t == "figcaption" and self._in_caption:
-            self._in_caption = False
+        if self._caption_depth > 0:
+            self._caption_depth -= 1
             return
 
         if self._table_depth > 0:
@@ -317,7 +336,7 @@ class _LatexmlContentParser(HTMLParser):
                 self._caption_buf = []
                 self._figure_imgs = []
                 self._table_rows = []
-                self._in_caption = False
+                self._caption_depth = 0
             return
 
         if t in ("h1", "h2", "h3", "h4", "h5", "h6") and self._heading_level > 0:

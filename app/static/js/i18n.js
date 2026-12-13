@@ -143,7 +143,11 @@ const UI_TRANSLATIONS = {
   'Chưa có câu trả lời.': 'No answer yet.',
   'Mô hình đang suy luận — câu trả lời sẽ hiện ở đây…': 'The model is reasoning — the answer will appear here…',
   'Bạn có chắc muốn xóa toàn bộ nội dung trong bản ghi chú này?': 'Are you sure you want to clear all content in this note?',
-  'Chọn ngôn ngữ giao diện': 'Choose interface language'
+  'Chọn ngôn ngữ giao diện': 'Choose interface language',
+  'Tạo sổ tay mới': 'New notebook',
+  'Đổi tên sổ tay': 'Rename notebook',
+  'Xóa sổ tay': 'Delete notebook',
+  'Sổ tay': 'Notebooks'
 };
 
 const UI_ENGLISH_TO_VI = Object.fromEntries(Object.entries(UI_TRANSLATIONS).map(([vi, en]) => [en, vi]));
@@ -151,7 +155,7 @@ const uiOriginalTextNodes = new WeakMap();
 const uiOriginalAttributes = new WeakMap();
 const I18N_SKIP_SELECTOR = 'script,style,textarea,input,code,pre,[contenteditable="true"],#md-editor,#md-preview,#md-editor-pane,#md-preview-pane,[data-role="answer"],[data-role="thinking"],.user-bubble';
 
-function t(key) {
+export function t(key) {
   if (!key) return '';
   return (window.currentLanguage || 'vi') === 'en' ? (UI_TRANSLATIONS[key] || key) : (UI_ENGLISH_TO_VI[key] || key);
 }
@@ -238,7 +242,7 @@ function styleLangButtons() {
   });
 }
 
-function setLanguage(lang) {
+export function setLanguage(lang) {
   window.currentLanguage = lang === 'en' ? 'en' : 'vi';
   try { localStorage.setItem('mininotebook_lang', window.currentLanguage); } catch (e) {}
   const cfg = document.getElementById('cfg-language');
@@ -248,7 +252,7 @@ function setLanguage(lang) {
   if (typeof renderSettingsControls === 'function') renderSettingsControls();
 }
 
-function initI18nObserver() {
+export function initI18nObserver() {
   new MutationObserver(mutations => {
     if (window.currentLanguage !== 'en') return;
     for (const m of mutations) {
@@ -265,4 +269,5 @@ function initI18nObserver() {
   }).observe(document.body, { subtree: true, childList: true, characterData: true });
 }
 
+export { translateInterface, styleLangButtons };
 Object.assign(window, { t, setLanguage, translateInterface, styleLangButtons, initI18nObserver });

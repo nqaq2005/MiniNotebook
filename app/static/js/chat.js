@@ -1,9 +1,54 @@
 /**
- * chat.js - Question submission, streaming answer processing, citation chips, and markdown rendering
+ * chat.js - Multi-turn question submission, streaming answer processing, citation chips, and markdown rendering
  */
-function renderMarkdown(text) {
-  const html = marked.parse(String(text ?? ''));
-  return window.DOMPurify ? DOMPurify.sanitize(html) : escapeHtml(html);
+import { Api } from './api.js';
+import { t } from './i18n.js';
+import { renderSafeMarkdown } from './markdown-fallback.js';
+import { escapeHtml, fmtMs, getActiveLlmConfig } from './ui.js';
+
+const MAX_HISTORY_TURNS = 6;
+
+function _historyStorageKey(notebookId) {
+  return `mininotebook_chat_history:${notebookId || window.globalState?.currentNotebookId || 'default'}`;
+}
+
+export function updateChatContextBadge() {
+  const badge = document.getElementById('chat-context-badge');
+  if (!badge) return;
+  const turns = Math.floor((window.globalState?.chatHistory?.length || 0) / 2);
+  if (turns <= 0) {
+    badge.classList.add('hidden');
+    return;
+  }
+  const isEn = window.currentLanguage === 'en';
+  badge.textContent = isEn ? `Context: ${turns}t` : `Ngữ cảnh: ${turns} lượt`;
+  badge.classList.remove('hidden');
+}
+
+export function loadChatHistoryForNotebook(notebookId) {
+  let hist = [];
+  try {
+    const raw = sessionStorage.getItem(_historyStorageKey(notebookId));
+    const parsed = raw ? JSON.parse(raw) : [];
+    if (Array.isArray(parsed)) hist = parsed.slice(-MAX_HISTORY_TURNS);
+  } catch (e) {}
+  if (window.globalState) window.globalState.chatHistory = hist;
+  updateChatContextBadge();
+}
+
+function _saveChatTurn(question, answerText) {
+  if (!question || !answerText) return;
+  const hist = Array.isArray(window.globalState?.chatHistory) ? [...window.globalState.chatHistory] : [];
+  const compactAns = answerText.trim().slice(0, 1200);
+  hist.push({ role: 'user', content: question }, { role: 'assistant', content: compactAns });
+  const trimmed = hist.slice(-MAX_HISTORY_TURNS);
+  if (window.globalState) window.globalState.chatHistory = trimmed;
+  try { sessionStorage.setItem(_historyStorageKey(), JSON.stringify(trimmed)); } catch (e) {}
+  updateChatContextBadge();
+}
+
+export function renderMarkdown(text) {
+  return renderSafeMarkdown(text);
 }
 
 function setAskButtonMode(streaming) {
@@ -17,28 +62,102 @@ function setAskButtonMode(streaming) {
     : '<svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M12 5l7 7-7 7"/></svg>';
 }
 
-function formatInlineCitations(htmlStr) {
+const _NON_CITE_PREFIXES = new Set([
+  'note', 'notes', 'warning', 'caution', 'tip', 'example', 'examples',
+  'figure', 'fig', 'table', 'tab', 'section', 'sec', 'appendix',
+  'source', 'sources', 'todo', 'tbd', 'ref', 'refs', 'equation', 'eq',
+  'lưu ý', 'ghi chú', 'ví dụ', 'hình', 'bảng', 'chú thích'
+]);
+
+function _extractBalancedBrackets(text) {
+  const spans = [];
+  let depth = 0, start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\n') { depth = 0; start = -1; continue; }
+    if (ch === '[') { if (depth === 0) start = i; depth++; }
+    else if (ch === ']' && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        spans.push({ start, end: i + 1, inner: text.slice(start + 1, i) });
+        start = -1;
+      }
+    }
+  }
+  return spans;
+}
+
+function _buildCitationFragment(text, papers) {
+  const spans = _extractBalancedBrackets(text);
+  if (!spans.length) return null;
+  const frag = document.createDocumentFragment();
+  let cursor = 0, replaced = false;
+
+  for (const sp of spans) {
+    const segs = sp.inner.split(';').map(s => s.trim()).filter(Boolean);
+    const parsed = [];
+    for (const seg of segs) {
+      const colonIdx = seg.indexOf(':');
+      if (colonIdx <= 0) continue;
+      const pid = seg.slice(0, colonIdx).trim();
+      const sec = seg.slice(colonIdx + 1).trim();
+      if (!pid || !sec || _NON_CITE_PREFIXES.has(pid.toLowerCase())) continue;
+      parsed.push({ pid, sec });
+    }
+    if (!parsed.length) continue;
+
+    if (sp.start > cursor) frag.appendChild(document.createTextNode(text.slice(cursor, sp.start)));
+    parsed.forEach(({ pid, sec }) => {
+      const cleanPid = pid.replace(/v\d+$/i, '');
+      const idx = papers.findIndex(p => p.paper_id === pid || p.paper_id === cleanPid);
+      const chip = document.createElement('span');
+      chip.className = 'cite-chip cursor-pointer';
+      chip.setAttribute('data-paper-id', idx >= 0 ? papers[idx].paper_id : pid);
+      chip.setAttribute('title', `${pid} • ${sec}`);
+      chip.textContent = idx >= 0 ? String(idx + 1) : pid;
+      frag.appendChild(chip);
+    });
+    cursor = sp.end;
+    replaced = true;
+  }
+  if (!replaced) return null;
+  if (cursor < text.length) frag.appendChild(document.createTextNode(text.slice(cursor)));
+  return frag;
+}
+
+export function formatInlineCitations(htmlStr) {
   const papers = window.globalState?.papers || [];
-  return htmlStr.replace(/\[([^\[\]:\n]+):\s*([^\]]+)\]/g, (_, pid, sec) => {
-    pid = pid.trim();
-    const idx = papers.findIndex(p => p.paper_id === pid);
-    return `<span data-paper-id="${escapeAttr(pid)}" class="cite-chip cursor-pointer" title="${escapeHtml(pid)} • ${escapeHtml(sec)}">${idx >= 0 ? idx + 1 : escapeHtml(pid)}</span>`;
-  });
+  const tpl = document.createElement('div');
+  tpl.innerHTML = String(htmlStr ?? '');
+  const walker = document.createTreeWalker(tpl, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  for (let n; (n = walker.nextNode()); ) {
+    if (n.parentElement && n.parentElement.closest('code, pre, a, script, style, .cite-chip')) continue;
+    if (n.nodeValue && n.nodeValue.includes('[') && n.nodeValue.includes(':')) textNodes.push(n);
+  }
+  for (const node of textNodes) {
+    const frag = _buildCitationFragment(node.nodeValue, papers);
+    if (frag && node.parentNode) node.parentNode.replaceChild(frag, node);
+  }
+  return tpl.innerHTML;
 }
 
-function renderAnswerHtml(text) {
-  const html = formatInlineCitations(marked.parse(String(text ?? '')));
-  return window.DOMPurify
-    ? DOMPurify.sanitize(html, { ADD_ATTR: ['data-paper-id'] })
-    : escapeHtml(html);
+export function renderAnswerHtml(text) {
+  const cleanHtml = renderSafeMarkdown(text, ['data-paper-id']);
+  return formatInlineCitations(cleanHtml);
 }
 
-function clearConversation() {
+export function clearConversation(opts = {}) {
   const r = document.getElementById('qa-results'); if (r) r.innerHTML = '';
   document.getElementById('notebook-overview')?.classList.remove('hidden');
+  if (!opts?.keepStorage) {
+    if (window.globalState) window.globalState.chatHistory = [];
+    try { sessionStorage.removeItem(_historyStorageKey()); } catch (e) {}
+    updateChatContextBadge();
+  }
 }
 
-async function submitQuestion(e) {
+export async function submitQuestion(e) {
   if (e) e.preventDefault();
   if (window.activeController) { window.activeController.abort(); return; }
   const input = document.getElementById('question-input');
@@ -46,18 +165,22 @@ async function submitQuestion(e) {
   if (!question) return;
   input.value = '';
 
-  const baseUrlEl = document.getElementById('cfg-base-url');
   const lrMode = document.getElementById('cfg-lightrag-mode')?.value || 'hybrid';
+  const llmCfg = typeof getActiveLlmConfig === 'function' ? getActiveLlmConfig() : {
+    llm_provider: document.getElementById('cfg-provider')?.value,
+    llm_model: document.getElementById('cfg-model')?.value,
+    llm_base_url: '',
+    reasoning_effort: document.getElementById('cfg-reasoning')?.value,
+    api_key: document.getElementById('cfg-api-key')?.value
+  };
+  const historySnapshot = (window.globalState?.chatHistory || []).slice(-MAX_HISTORY_TURNS);
   const payload = {
     question,
     language: window.currentLanguage || 'vi',
     search_mode: lrMode,
     lightrag_mode: lrMode,
-    llm_provider: document.getElementById('cfg-provider').value,
-    llm_model: document.getElementById('cfg-model').value,
-    llm_base_url: (baseUrlEl && !baseUrlEl.disabled) ? baseUrlEl.value.trim() : null,
-    reasoning_effort: document.getElementById('cfg-reasoning').value,
-    api_key: document.getElementById('cfg-api-key').value
+    history: historySnapshot,
+    ...llmCfg
   };
 
   document.getElementById('notebook-overview')?.classList.add('hidden');
@@ -237,8 +360,13 @@ function createStreamingCard(question) {
         $('thinking-label').textContent = window.currentLanguage === 'en' ? `Reasoning process (${cnt} chars)` : `Quá trình suy luận (${cnt} ký tự)`;
       }
       renderActions();
+      if (answerText && !hadError) _saveChatTurn(question, answerText);
     }
   };
 }
 
-Object.assign(window, { renderMarkdown, renderAnswerHtml, setAskButtonMode, formatInlineCitations, clearConversation, submitQuestion, createStreamingCard });
+Object.assign(window, {
+  renderMarkdown, renderAnswerHtml, setAskButtonMode, formatInlineCitations,
+  clearConversation, submitQuestion, createStreamingCard,
+  loadChatHistoryForNotebook, updateChatContextBadge
+});

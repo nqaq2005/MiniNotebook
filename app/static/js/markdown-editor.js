@@ -1,9 +1,50 @@
 /**
- * markdown-editor.js - Markdown workspace logic, Split/Overlay layout modes, auto-save, and formatting
+ * markdown-editor.js - Markdown workspace logic, Split/Overlay layout modes, auto-save, and per-notebook notes
  */
+import { renderMarkdown } from './chat.js';
+import { t } from './i18n.js';
+import { escapeHtml } from './ui.js';
+
 const _mdGet = (k, legacy, fb) => { try { return localStorage.getItem(k) || localStorage.getItem(legacy) || fb; } catch (e) { return fb; } };
 const _mdSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const _$ = id => document.getElementById(id);
+
+function _mdContentKey(nbId) {
+  const id = nbId || window.globalState?.currentNotebookId || 'default';
+  return `mininotebook_markdown_content:${id}`;
+}
+function _mdTitleKey(nbId) {
+  const id = nbId || window.globalState?.currentNotebookId || 'default';
+  return `mininotebook_markdown_title:${id}`;
+}
+
+export function loadMarkdownForNotebook(nbId) {
+  const textarea = _$('md-textarea');
+  const titleInput = _$('md-doc-title');
+  if (!textarea) return;
+  const id = nbId || window.globalState?.currentNotebookId || 'default';
+  let saved = null;
+  try {
+    saved = localStorage.getItem(_mdContentKey(id));
+    if (saved === null && id === 'default') {
+      saved = localStorage.getItem('mininotebook_markdown_content') ?? localStorage.getItem('scholar_markdown_content');
+    }
+  } catch (e) {}
+  textarea.value = saved !== null ? saved : (
+    '# Ghi chú nghiên cứu\n\n' +
+    'Chào mừng bạn đến với khu vực **soạn thảo Markdown**!\n\n' +
+    '- Bạn có thể tự do ghi lại ý tưởng, phân tích tài liệu và cấu trúc bài báo.\n' +
+    '- Bấm nút **"Chèn vào Markdown"** dưới câu trả lời của AI bên cạnh để tự động thêm vào đây.\n' +
+    '- Có thể đặt ghi chú cạnh khung chat hoặc phủ toàn bộ khung chat bằng hai nút ở thanh tiêu đề.\n\n---\n'
+  );
+  let savedTitle = '';
+  try {
+    savedTitle = localStorage.getItem(_mdTitleKey(id)) || (id === 'default' ? (localStorage.getItem('mininotebook_markdown_title') || localStorage.getItem('scholar_markdown_title') || '') : '');
+  } catch (e) {}
+  if (titleInput) titleInput.value = savedTitle || 'Ghi chú nghiên cứu.md';
+  updateMarkdownStats();
+  updateMarkdownPreview();
+}
 
 let mdEditorMode = _mdGet('mininotebook_md_mode', 'scholar_md_mode', 'edit');
 let mdLayoutMode = _mdGet('mininotebook_md_layout_mode', 'scholar_md_layout_mode', 'split');
@@ -12,21 +53,11 @@ let mdPanelPlaceholder = null;
 let _copyResetTimer = null;
 let _copySavedIndicatorHtml = null;
 
-function initMarkdownEditor() {
+export function initMarkdownEditor() {
   const textarea = _$('md-textarea');
-  const titleInput = _$('md-doc-title');
   if (!textarea) return;
 
-  let saved = null; try { saved = localStorage.getItem('mininotebook_markdown_content') ?? localStorage.getItem('scholar_markdown_content'); } catch (e) {}
-  textarea.value = saved !== null ? saved : (
-    '# Ghi chú nghiên cứu\n\n' +
-    'Chào mừng bạn đến với khu vực **soạn thảo Markdown**!\n\n' +
-    '- Bạn có thể tự do ghi lại ý tưởng, phân tích tài liệu và cấu trúc bài báo.\n' +
-    '- Bấm nút **"Chèn vào Markdown"** dưới câu trả lời của AI bên cạnh để tự động thêm vào đây.\n' +
-    '- Có thể đặt ghi chú cạnh khung chat hoặc phủ toàn bộ khung chat bằng hai nút ở thanh tiêu đề.\n\n---\n'
-  );
-  const savedTitle = _mdGet('mininotebook_markdown_title', 'scholar_markdown_title', '');
-  if (savedTitle && titleInput) titleInput.value = savedTitle;
+  loadMarkdownForNotebook(window.globalState?.currentNotebookId || 'default');
 
   setEditorViewMode(mdEditorMode);
   setMarkdownLayoutMode(mdLayoutMode);
@@ -67,7 +98,7 @@ function handleMarkdownInput() {
   if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span> ${t('Đang lưu...')}`;
   clearTimeout(mdSaveTimer);
   mdSaveTimer = setTimeout(() => {
-    _mdSet('mininotebook_markdown_content', text);
+    _mdSet(_mdContentKey(), text);
     if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${t('Đã lưu')}`;
   }, 300);
   updateMarkdownStats();
@@ -154,7 +185,7 @@ function syncMarkdownPanelLayout() {
 }
 
 function saveMarkdownDocTitle(val) {
-  _mdSet('mininotebook_markdown_title', (val || '').trim() || 'Ghi chú nghiên cứu.md');
+  _mdSet(_mdTitleKey(), (val || '').trim() || 'Ghi chú nghiên cứu.md');
 }
 
 function insertMd(prefix, suffix, defaultText) {
@@ -191,7 +222,7 @@ function openMarkdownPanel() {
   requestAnimationFrame(syncMarkdownPanelLayout);
 }
 
-function toggleMarkdownPanel() {
+export function toggleMarkdownPanel() {
   const panel = _$('markdown-panel');
   if (!panel) return;
   if (getComputedStyle(panel).display === 'none') {
@@ -244,7 +275,7 @@ function initMarkdownLayoutTracking() {
 }
 
 Object.assign(window, {
-  initMarkdownEditor, handleMarkdownInput, updateMarkdownStats, updateMarkdownPreview,
+  initMarkdownEditor, loadMarkdownForNotebook, handleMarkdownInput, updateMarkdownStats, updateMarkdownPreview,
   setEditorViewMode, setMarkdownLayoutMode, syncMarkdownPanelLayout, saveMarkdownDocTitle,
   insertMd, insertTableTemplate, insertChatAnswerToMarkdown, openMarkdownPanel,
   toggleMarkdownPanel, toggleStudio: toggleMarkdownPanel, copyMarkdownContent,

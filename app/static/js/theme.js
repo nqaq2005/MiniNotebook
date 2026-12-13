@@ -2,9 +2,9 @@
  * theme.js - Dark/Light theme switching and state persistence
  */
 
-const isDark = () => document.documentElement.getAttribute('data-theme') !== 'light';
+export const isDark = () => document.documentElement.getAttribute('data-theme') !== 'light';
 
-function applyTheme(theme) {
+export function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   try {
     localStorage.setItem('mininotebook_theme', theme);
@@ -14,12 +14,12 @@ function applyTheme(theme) {
   const moon = document.getElementById('icon-theme-moon');
   if (sun) sun.classList.toggle('hidden', theme !== 'dark');
   if (moon) moon.classList.toggle('hidden', theme === 'dark');
-  if (typeof styleLangButtons === 'function') styleLangButtons();
-  if (typeof styleIngestTabs === 'function') styleIngestTabs(window.currentIngestTab || 'arxiv');
-  if (typeof renderSettingsControls === 'function') renderSettingsControls();
+  if (typeof window.styleLangButtons === 'function') window.styleLangButtons();
+  if (typeof window.styleIngestTabs === 'function') window.styleIngestTabs(window.currentIngestTab || 'arxiv');
+  if (typeof window.renderSettingsControls === 'function') window.renderSettingsControls();
 }
 
-function toggleTheme() {
+export function toggleTheme() {
   applyTheme(isDark() ? 'light' : 'dark');
 }
 

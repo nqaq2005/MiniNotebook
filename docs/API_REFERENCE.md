@@ -88,6 +88,7 @@ Tìm kiếm bài báo trên ArXiv (có fallback tự động sang OpenAlex và S
 - **Request Body (`IngestRequest`)**:
   - `query` (`str`, bắt buộc): Từ khóa tìm kiếm hoặc ArXiv ID (vd. `"2305.14314"` hoặc `"3D Gaussian Splatting"`).
   - `max_papers` (`int`, mặc định `2`, giới hạn `[1, 10]`): Số bài tối đa cần nạp.
+  - `llm_provider`, `llm_model`, `llm_base_url`, `api_key`, `reasoning_effort` (`Optional[str]`): Ghi đè cấu hình LLM/VLM cho tác vụ nạp này (kiểm tra SSRF trên `llm_base_url`).
 - **Response `200 OK`**:
 ```json
 {
@@ -106,6 +107,7 @@ Tải lên tệp PDF cục bộ (`multipart/form-data`), kiểm tra định dạ
 - **Form Fields**:
   - `file` (`UploadFile`, bắt buộc): Tệp `.pdf` hợp lệ (`<= 50 MB`, có header `%PDF-`).
   - `title` (`Optional[str]`): Tiêu đề tùy chọn (nếu bỏ trống sẽ suy luận từ dòng đầu Markdown hoặc tên tệp).
+  - `llm_provider`, `llm_model`, `llm_base_url`, `api_key`, `reasoning_effort` (`Optional[str]`): Ghi đè cấu hình LLM/VLM cho tác vụ nạp này.
 - **Response `200 OK`**:
 ```json
 {
@@ -153,6 +155,8 @@ Kéo các tệp mới hơn từ Google Drive về đĩa cục bộ, sau đó n�
   - `search_mode` (`str`, mặc định `"hybrid"`): Chế độ truy xuất (`hybrid`, `mix`, `local`, `global`, `naive`).
   - `lightrag_mode` (`Optional[str]`): Nếu truyền sẽ ưu tiên hơn `search_mode`.
   - `paper_id_filter` (`Optional[str]`): Giới hạn truy xuất trong một bài báo cụ thể.
+  - `notebook_id` (`Optional[str]`): Chọn sổ tay đích (ưu tiên header `X-Notebook-Id`, mặc định `"default"`).
+  - `history` (`List[ChatTurn]`, tùy chọn): Tối đa 6 lượt hỏi–đáp gần nhất để giải quyết câu hỏi nối tiếp đa lượt.
   - `llm_provider`, `llm_model`, `llm_base_url`, `api_key`, `reasoning_effort` (`Optional[str]`): Ghi đè cấu hình LLM cho từng request (kiểm tra SSRF trên `llm_base_url`).
   - `language` (`Optional[str]`, mặc định `"vi"`): `"vi"` hoặc `"en"`.
 - **Response `200 OK`**:
@@ -186,12 +190,13 @@ Phiên bản streaming của `/api/ask`, trả về `application/x-ndjson` (mỗ
 
 - **Request Body**: Giống `AskRequest`.
 - **Các loại sự kiện NDJSON (`type`)**:
-  1. `{"type": "meta", "sub_queries": [...], "citations": [...], "related_papers_from_graph": [...], "retrieval_ms": 142.5}` — Gửi ngay sau khi hoàn tất truy xuất & rerank.
-  2. `{"type": "thinking", "text": "..."}` — Luồng suy luận (nếu bật `reasoning_effort` và model xuất `<think>` hoặc `reasoning_content`).
-  3. `{"type": "token", "text": "..."}` — Từng mảnh văn bản câu trả lời.
-  4. `{"type": "fallback", "answer": "...", "reason": "..."}` — Câu trả lời trích xuất dự phòng khi LLM không cấu hình hoặc gặp lỗi.
-  5. `{"type": "done", "answer": "...", "is_grounded": true, "timings": {"retrieval_ms": ..., "ttft_ms": ..., "llm_ms": ..., "total_ms": ...}}` — Kết thúc luồng kèm kết quả kiểm định grounding và chỉ số độ trễ.
-  6. `{"type": "error", "message": "..."}` — Thông báo lỗi không mong muốn trong quá trình stream.
+  1. `{"type": "status", "stage": "retrieval" | "generation", "message": "..."}` — Cập nhật trạng thái tiến trình truy xuất / chờ token đầu tiên.
+  2. `{"type": "sources", "sub_queries": [...], "citations": [...], "related_papers_from_graph": [...], "retrieval_ms": 142}` — Gửi ngay sau khi hoàn tất truy xuất & rerank.
+  3. `{"type": "thinking", "text": "..."}` — Luồng suy luận (nếu bật `reasoning_effort` và model xuất `<think>` hoặc `reasoning_content`).
+  4. `{"type": "token", "text": "..."}` — Từng mảnh văn bản câu trả lời.
+  5. `{"type": "fallback", "message": "...", "text": "..."}` — Câu trả lời trích xuất dự phòng khi LLM không cấu hình hoặc gặp lỗi.
+  6. `{"type": "done", "answer": "...", "is_grounded": true, "grounding_score": 0.92, "is_partial": false, "timings": {"retrieval_ms": ..., "ttft_ms": ..., "llm_ms": ..., "total_ms": ...}}` — Kết thúc luồng kèm kết quả kiểm định grounding và chỉ số độ trễ.
+  7. `{"type": "error", "message": "..."}` — Thông báo lỗi không mong muốn trong quá trình stream.
 
 ---
 
@@ -209,7 +214,16 @@ Mọi lệnh (trừ `sync`) đều tự động `drive_sync.pull()` lúc mở v�
 | `python cli.py eval` | *(không)* | Tạo benchmark động từ các bài báo hiện có và chạy ablation study so sánh các chế độ truy xuất LightRAG (`naive`, `local`, `global`, `hybrid`). |
 | `python cli.py sync <action>` | `pull \| push \| status`, `--allow-delete` (cho `push`) | Đồng bộ thủ công hoặc xem trạng thái `DriveSync`. |
 
-### Async Background Ingestion Jobs (v13)
+### Multi-Notebook Workspace Endpoints (v16)
+
+Mọi endpoint `/api/stats`, `/api/ingest(/async)`, `/api/upload(/async)`, `/api/papers/{id}`, `/api/ask(/stream)` đều hỗ trợ header `X-Notebook-Id: <notebook_id>` (mặc định `"default"`).
+
+| Method & Path | Status | Description |
+| :--- | :--- | :--- |
+| `GET /api/notebooks` | `200 OK` | Liệt kê toàn bộ sổ tay cùng số bài báo & phân đoạn. |
+| `POST /api/notebooks` | `201 Created` | Tạo sổ tay mới (`{title, notebook_id?}`). |
+| `PATCH /api/notebooks/{id}` | `200 OK` | Đổi tên sổ tay (`{title}`). |
+| `DELETE /api/notebooks/{id}` | `200 OK` / `400` | Xóa sổ tay phụ và dữ liệu bên trong (chặn xóa `"default"`). |
 
 | Method & Path | Status | Description |
 | :--- | :--- | :--- |

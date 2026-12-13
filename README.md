@@ -1,6 +1,13 @@
-# MiniNotebook
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/logo-dark.svg">
+    <img src="docs/branding/logo.svg" alt="MiniNotebook" width="520">
+  </picture>
+</p>
 
-**Trợ lý nghiên cứu khoa học và sổ tay Markdown dựa trên Multimodal Graph-RAG (LightRAG + RAG-Anything)**
+<p align="center">
+  <strong>Trợ lý nghiên cứu khoa học và sổ tay Markdown dựa trên Multimodal Graph-RAG (LightRAG + RAG-Anything)</strong>
+</p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python Version" />
@@ -112,6 +119,11 @@ python cli.py sync-local
 # Đặt câu hỏi nghiên cứu (5 chế độ LightRAG: hybrid, mix, local, global, naive)
 python cli.py ask -q "So sánh các phương pháp tối ưu trong 3D Gaussian Splatting" --mode hybrid
 
+# Quản lý & làm việc với nhiều sổ tay độc lập (--notebook / -N)
+python cli.py notebooks list
+python cli.py notebooks create --title "Robotics" --id robotics
+python cli.py ingest -q "Diffusion Policy" -n 2 --notebook robotics
+
 # Đồng bộ dữ liệu thủ công với Google Drive (khi bật DRIVE_SYNC_DIR)
 python cli.py sync pull
 python cli.py sync push
@@ -134,7 +146,9 @@ python cli.py eval
 ### 1. Sổ tay Markdown song song với khung hỏi đáp
 
 - **Soạn thảo cạnh khung chat**: ghi chú ý tưởng và tóm tắt tài liệu ngay bên cạnh phần hỏi đáp.
-- **Hai chế độ hiển thị**: *Split mode* (song song) và *Overlay mode* (phủ toàn bộ khu vực chat kèm hiệu ứng chuyển cảnh FLIP).
+- **Hội thoại đa lượt (Multi-Turn Conversational RAG)**: Tự động giải quyết đại từ/đồng tham chiếu từ lịch sử hội thoại (`history` tối đa 6 lượt trong `sessionStorage`) để hỏi xoáy sâu liên tiếp mà không tốn thêm vòng gọi LLM.
+- **Đa Sổ tay Nghiên cứu (Multi-Notebook Workspaces)**: Tạo, đổi tên, chuyển đổi và xóa nhiều sổ tay độc lập (`data/notebooks/<slug>/`) trên cùng server, dùng chung Embedder & Reranker trong RAM/VRAM.
+- **Giao diện ES Modules & 100% Air-Gapped Offline**: Chạy mượt mà ngay cả khi cắt Internet hoàn toàn nhờ `offline-utilities.css` và `markdown-fallback.js` tích hợp sẵn.
 - **Ba chế độ xem**: chỉ soạn thảo (*Editor only*), chia đôi xem trước (*Split view*) và xem trước tài liệu (*Preview document*).
 - **Chèn vào Markdown**: đưa nội dung tổng hợp cùng trích dẫn vào bản ghi chú chỉ với một thao tác, tự động lưu qua `localStorage`.
 
@@ -159,9 +173,7 @@ python cli.py eval
 
 ## Kiến trúc hệ thống
 
-![MiniNotebook Multimodal Graph-RAG Architecture](docs/architecture.png)
-
-*(Tệp vector gốc: [docs/architecture.svg](docs/architecture.svg) · Bản nguồn chỉnh sửa Excalidraw: [docs/architecture.excalidraw](docs/architecture.excalidraw))*
+![MiniNotebook Multimodal Graph-RAG Architecture](docs/architecture.svg)
 
 - **Tài liệu REST API & CLI**: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
 - **Tài liệu từng Module / Lớp / Hàm**: [docs/FUNCTIONS_REFERENCE.md](docs/FUNCTIONS_REFERENCE.md)
@@ -189,14 +201,15 @@ MiniNotebook/
 │   ├── index.html                  # Giao diện web chính (HTML5 + Tailwind CSS)
 │   ├── server.py                   # FastAPI server (Auth, CORS, REST, NDJSON streaming)
 │   └── static/
-│       ├── css/                    # CSS theo module
-│       └── js/                     # JS theo module (state, api, i18n, theme, ui, chat, editor)
+│       ├── css/                    # CSS theo module (tokens, base, components, markdown, offline-utilities)
+│       ├── img/                    # Branding icons & PWA manifest (favicon.svg, favicon.ico, apple-touch-icon.png, icon-192/512.png, site.webmanifest)
+│       └── js/                     # ES Modules (state, api, i18n, theme, ui, chat, sources, notebooks, markdown-editor, markdown-fallback)
 ├── docs/
+│   ├── branding/                   # Logo SVG/PNG lockups & social preview (logo.svg, logo-dark.svg, logo-mark.svg, png/social-preview.png)
 │   ├── API_REFERENCE.md            # Đặc tả đầy đủ REST API, NDJSON stream và CLI
 │   ├── FUNCTIONS_REFERENCE.md      # Tài liệu tham chiếu từng module, lớp và hàm
-│   ├── architecture.png            # Sơ đồ kiến trúc (chuẩn báo cáo khoa học)
-│   ├── architecture.svg            # Sơ đồ kiến trúc dạng vector
-│   └── architecture.excalidraw     # Bản nguồn Excalidraw có thể chỉnh sửa
+│   ├── architecture.svg            # Sơ đồ kiến trúc dạng vector (VI)
+│   └── architecture_en.svg         # Sơ đồ kiến trúc dạng vector (EN)
 ├── notebooks/
 │   └── MiniNotebook_Colab.ipynb    # Colab GPU 1-Click Launcher + DriveSync
 ├── src/
@@ -206,15 +219,16 @@ MiniNotebook/
 │   ├── indexing/                   # Embedder protocol, FastEmbedder, CitationGraphStore (NetworkX)
 │   ├── ingestion/                  # ArXiv/OpenAlex fetcher, AcademicPDFParser, SectionAwareChunker
 │   ├── models/                     # Pydantic schemas & Qwen3 / Qwen3-VL backends
-│   ├── rag_engines/                # LightRAGEngine (LightRAG + RAG-Anything + VLM + sidecar)
+│   ├── rag_engines/                # LightRAGEngine (lightrag_engine.py, vlm_client.py, sidecar_store.py)
 │   ├── retrieval/                  # CrossEncoderReranker (Qwen3-VL / FastEmbed ONNX / Lexical)
-│   └── storage/                    # DriveSync (safe atomic local-first mirror)
+│   └── storage/                    # NotebookManager (multi-notebook isolation) & DriveSync
 ├── data/                           # Dữ liệu cục bộ (mount qua Docker Volume hoặc DriveSync)
 │   ├── raw_pdfs/                   # Tệp PDF gốc
 │   ├── parsed_md/                  # Nội dung đã phân tích (Markdown + ảnh trích xuất)
 │   ├── models_cache/               # Cache trọng số mô hình
 │   ├── citation_graph/             # Đồ thị trích dẫn (graph.json)
-│   └── lightrag_storage/           # Knowledge Graph, NanoVectorDB và chunk sidecar
+│   ├── lightrag_storage/           # Knowledge Graph, NanoVectorDB và chunk sidecar (default notebook)
+│   └── notebooks/                  # Không gian dữ liệu cô lập cho từng sổ tay tùy chỉnh (<slug>/)
 ├── tests/                          # Bộ unit test và integration test
 ├── cli.py                          # Giao diện dòng lệnh
 ├── Dockerfile                      # Container Python 3.11-slim
@@ -232,7 +246,7 @@ MiniNotebook/
 pytest tests/
 
 # Kiểm tra cú pháp JavaScript
-node -c app/static/js/*.js
+for f in app/static/js/*.js; do node -c "$f"; done
 ```
 
 ---

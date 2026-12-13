@@ -4,13 +4,13 @@ import logging
 import re
 import socket
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 import httpx
 
 from src.agent.state import ResearchAgentState
 from src.config import settings
-from src.models.schemas import RetrievedPassage
+from src.models.schemas import ChatTurn, RetrievedPassage
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +110,16 @@ class LLMClient:
         reasoning_effort: Optional[str] = None,
         transport: Optional[httpx.BaseTransport] = None,
     ):
-        self.provider = (provider or settings.llm_provider or "gemini").strip().lower()
+        env_provider = (settings.llm_provider or "gemini").strip().lower()
+        self.provider = (provider or env_provider).strip().lower()
         self.model_name = (model_name or settings.llm_model or "gemini-2.5-flash").strip()
-        self.base_url = (base_url if base_url is not None else settings.llm_base_url).strip()
+        if base_url is not None:
+            self.base_url = base_url.strip()
+        elif provider is None or self.provider == env_provider or self.provider in ("custom", "openai_compatible"):
+            self.base_url = (settings.llm_base_url or "").strip()
+        else:
+            # Explicit switch to a different standard provider should not inherit a stale .env base_url
+            self.base_url = ""
         if self.base_url:
             self._validate_base_url(self.base_url)
         self.timeout = timeout or settings.llm_timeout_seconds
@@ -126,12 +133,13 @@ class LLMClient:
         self.transport = transport
         self.last_error: Optional[str] = None
 
-        norm_base = (base_url or "").strip().rstrip("/")
+        norm_base = self.base_url.rstrip("/")
+        env_base = (getattr(settings, "llm_base_url", "") or "").strip().rstrip("/")
         trusted_bases = {
             b.strip().rstrip("/")
             for b in (
                 self.PROVIDER_DEFAULT_BASE_URLS.get(self.provider, ""),
-                getattr(settings, "llm_base_url", "") or "",
+                env_base,
                 self.DEFAULT_GEMINI_BASE_URL if self.provider == "gemini" else "",
             )
             if b and b.strip()
@@ -145,7 +153,11 @@ class LLMClient:
         elif self.provider == "gemini":
             self.api_key = self._pick_valid_key(settings.gemini_api_key)
         elif self.provider == "openai":
-            self.api_key = self._pick_valid_key(settings.openai_api_key, settings.custom_api_key)
+            can_use_custom = not env_base or self.provider == env_provider or norm_base == env_base
+            self.api_key = self._pick_valid_key(
+                settings.openai_api_key,
+                settings.custom_api_key if can_use_custom else "",
+            )
         elif self.provider == "ollama":
             self.api_key = ""
         elif self.provider in ("custom", "openai_compatible"):
@@ -153,7 +165,8 @@ class LLMClient:
             self.api_key = self._pick_valid_key(settings.custom_api_key) if self.base_url else ""
         elif self.provider in self.OPENAI_COMPATIBLE_PROVIDERS:
             # deepseek, groq, openrouter, together, mistral
-            self.api_key = self._pick_valid_key(settings.custom_api_key)
+            can_use_custom = not env_base or self.provider == env_provider or norm_base == env_base
+            self.api_key = self._pick_valid_key(settings.custom_api_key) if can_use_custom else ""
         else:
             self.api_key = self._pick_valid_key(settings.gemini_api_key)
 
@@ -216,8 +229,14 @@ class LLMClient:
             if self.provider in ("custom", "openai_compatible") and not self.base_url:
                 return False
             # Local endpoints (Ollama/vLLM) don't require an API key
-            if self.provider == "ollama" or (self.base_url and ("localhost" in self.base_url or "127.0.0.1" in self.base_url)):
+            low_url = (self.base_url or "").lower()
+            is_local = self.provider == "ollama" or any(
+                h in low_url for h in ("localhost", "127.0.0.1", "::1", "host.docker.internal", "//ollama:")
+            )
+            if is_local:
                 return True
+            if self.provider in ("openai", "deepseek", "groq", "openrouter", "together", "mistral"):
+                return self._is_valid_key(self.api_key)
             return bool(self._is_valid_key(self.api_key) or self.base_url)
         return self._is_valid_key(self.api_key)
 
@@ -559,6 +578,97 @@ def get_synthesis_system_prompt(language: str = "vi") -> str:
 SYNTHESIS_SYSTEM_PROMPT = get_synthesis_system_prompt("vi")
 
 
+NON_CITATION_PREFIXES = {
+    "note", "notes", "warning", "caution", "tip", "example", "examples",
+    "figure", "fig", "table", "tab", "section", "sec", "appendix",
+    "source", "sources", "todo", "tbd", "ref", "refs", "equation", "eq",
+    "lưu ý", "ghi chú", "ví dụ", "hình", "bảng", "chú thích",
+}
+
+
+def extract_citation_spans(text: str) -> List[Tuple[int, int, str]]:
+    """Extract top-level `[...]` spans (supporting nested brackets like `[3.2 [CLS]]`) on single lines."""
+    spans: List[Tuple[int, int, str]] = []
+    depth = 0
+    start = -1
+    for i, ch in enumerate(text or ""):
+        if ch == "\n":
+            depth = 0
+            start = -1
+            continue
+        if ch == "[":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                spans.append((start, i + 1, text[start + 1 : i]))
+                start = -1
+    return spans
+
+
+def extract_citation_ids(text: str) -> List[str]:
+    """Extract cited paper IDs from `[paper_id: Section, p.X]` and semicolon multi-citations."""
+    cited: List[str] = []
+    for _, _, raw_bracket in extract_citation_spans(text):
+        if ":" not in raw_bracket:
+            continue
+        for seg in raw_bracket.split(";"):
+            if ":" not in seg:
+                continue
+            prefix = seg.split(":", 1)[0].strip()
+            if not prefix or prefix.lower() in NON_CITATION_PREFIXES:
+                continue
+            cited.append(prefix)
+    return cited
+
+
+def strip_citation_spans(text: str) -> str:
+    """Remove top-level `[...]` citation spans (including nested brackets) from text."""
+    spans = extract_citation_spans(text)
+    if not spans:
+        return text
+    parts: List[str] = []
+    cursor = 0
+    for s, e, _ in spans:
+        parts.append(text[cursor:s])
+        parts.append(" ")
+        cursor = e
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
+def normalize_chat_history(
+    raw_history: Optional[Sequence[Any]],
+    max_turns: int = 6,
+    max_chars_per_turn: int = 1000,
+) -> List[ChatTurn]:
+    """Validate and bound recent chat turns for multi-turn contextual RAG."""
+    if not raw_history:
+        return []
+    cleaned: List[ChatTurn] = []
+    for item in raw_history:
+        if isinstance(item, ChatTurn):
+            role = item.role
+            content = item.content
+        elif isinstance(item, dict):
+            raw_role = str(item.get("role") or "").strip().lower()
+            if raw_role not in ("user", "assistant"):
+                continue
+            role = "user" if raw_role == "user" else "assistant"
+            content = str(item.get("content") or "")
+        else:
+            continue
+        compact = " ".join(content.split()).strip()
+        if not compact:
+            continue
+        if len(compact) > max_chars_per_turn:
+            compact = compact[: max_chars_per_turn - 1].rstrip() + "…"
+        cleaned.append(ChatTurn(role=role, content=compact))
+    return cleaned[-max(1, max_turns) :]
+
+
 class AgentNodes:
     """Core nodes for the Agentic Literature Review workflow."""
 
@@ -566,6 +676,23 @@ class AgentNodes:
         r"\b(?:vs\.?|versus|compare|comparing|difference between|so sánh|khác nhau giữa)\b",
         re.IGNORECASE,
     )
+    _FOLLOWUP_SIGNAL_RE = re.compile(
+        r"(?:\b(?:it|its|they|them|their|this|that|these|those|former|latter|first|second|third|above|previous|prior|also|moreover)\b"
+        r"|^(?:what about|how about|and\b|compare them|explain it)"
+        r"|\b(?:nó|chúng|này|đó|ấy|trên|vừa rồi|trước đó|thứ nhất|thứ hai|thứ ba|mô hình đầu|mô hình sau|phương pháp đầu|phương pháp sau|bài đầu|bài sau)\b"
+        r"|^(?:còn\b|vậy còn|thế còn|so sánh thêm|giải thích thêm))",
+        re.IGNORECASE,
+    )
+    _ORDINAL_FIRST_RE = re.compile(r"\b(?:first|former|thứ nhất|đầu tiên|mô hình đầu|phương pháp đầu|bài đầu)\b", re.IGNORECASE)
+    _ORDINAL_SECOND_RE = re.compile(r"\b(?:second|latter|thứ hai|thứ 2|mô hình sau|phương pháp sau|bài sau)\b", re.IGNORECASE)
+    _HISTORY_STOPWORDS = {
+        "the", "this", "that", "these", "those", "with", "from", "into", "about", "their",
+        "what", "which", "how", "why", "when", "where", "who", "compare", "comparing",
+        "versus", "between", "paper", "papers", "method", "methods", "model", "models",
+        "approach", "results", "architecture", "system", "framework", "table", "figure",
+        "section", "abstract", "introduction", "conclusion", "experiments", "user", "assistant",
+        "của", "các", "những", "trong", "cho", "với", "như", "thế", "nào", "phương", "pháp",
+    }
 
     def __init__(
         self,
@@ -577,15 +704,107 @@ class AgentNodes:
         self.llm = llm_client or LLMClient()
         self.per_query_top_k = per_query_top_k
 
+    @classmethod
+    def resolve_conversational_query(cls, question: str, history: Optional[Sequence[ChatTurn]]) -> str:
+        """Deterministically resolve follow-up pronouns/ordinals using recent conversation history (<1ms)."""
+        q = question.strip()
+        if not q or not history:
+            return q
+        is_followup = bool(cls._FOLLOWUP_SIGNAL_RE.search(q)) or len(q.split()) <= 7
+        if not is_followup:
+            return q
+
+        prefer_first = bool(cls._ORDINAL_FIRST_RE.search(q))
+        prefer_second = bool(cls._ORDINAL_SECOND_RE.search(q))
+
+        def _extract_entities(text: str) -> List[str]:
+            clean_txt = strip_citation_spans(text)
+            cands = re.findall(r"\b(?:[A-Z][A-Za-z0-9\-]{1,}|[A-Za-z]+-[A-Za-z0-9\-]+)\b", clean_txt)
+            out: List[str] = []
+            for tok in cands:
+                if tok.lower() in cls._HISTORY_STOPWORDS:
+                    continue
+                if tok not in out:
+                    out.append(tok)
+            return out
+
+        anchors: List[str] = []
+        # Check ordinal references against the most recent turns containing >=2 entities or paper IDs
+        if prefer_first or prefer_second:
+            # Prefer user turns first so assistant acronyms/metrics (e.g. NF4) don't shadow the compared methods
+            ordered_turns = [t for t in reversed(history) if t.role == "user"] + [
+                t for t in reversed(history) if t.role != "user"
+            ]
+            for turn in ordered_turns:
+                ents = _extract_entities(turn.content)
+                if len(ents) >= 2:
+                    anchors.append(ents[0] if prefer_first else ents[1])
+                    break
+            for turn in reversed(history):
+                pids = list(dict.fromkeys(extract_citation_ids(turn.content)))
+                if len(pids) >= 2:
+                    anchors.append(pids[0] if prefer_first else pids[1])
+                    break
+                if len(pids) >= 2:
+                    anchors.append(pids[0] if prefer_first else pids[1])
+                    break
+
+        if not anchors:
+            for turn in reversed(history):
+                for ent in _extract_entities(turn.content):
+                    if ent.lower() not in q.lower() and ent not in anchors:
+                        anchors.append(ent)
+                for pid in extract_citation_ids(turn.content):
+                    if pid not in q and pid not in anchors:
+                        anchors.append(pid)
+                if len(anchors) >= 4:
+                    break
+
+        dedup = [a for a in dict.fromkeys(anchors) if a.lower() not in q.lower()][:4]
+        if not dedup:
+            return q
+        return f"{q} ({' '.join(dedup)})"
+
+    @staticmethod
+    def format_history_block(history: Optional[Sequence[ChatTurn]], max_total_chars: int = 1800) -> str:
+        """Format recent conversation turns with old citation tags stripped so claims stay grounded in current passages."""
+        if not history:
+            return ""
+        lines: List[str] = []
+        used = 0
+        for turn in history[-6:]:
+            clean = " ".join(strip_citation_spans(turn.content).split()).strip()
+            if not clean:
+                continue
+            if len(clean) > 450:
+                clean = clean[:449].rstrip() + "…"
+            line = f"{turn.role.upper()}: {clean}"
+            if used + len(line) > max_total_chars:
+                break
+            lines.append(line)
+            used += len(line) + 1
+        if not lines:
+            return ""
+        return (
+            "Recent Conversation History (use ONLY to resolve follow-up references/pronouns; "
+            "every factual claim in your answer MUST still be backed by and cited from Context Passages above):\n"
+            + "\n".join(lines)
+        )
+
     def decompose_query(self, state: ResearchAgentState) -> ResearchAgentState:
         """
         Node 1: Fast deterministic query decomposition (<1ms) so we don't waste an extra
         LLM round-trip before the main synthesis call.
         """
         question = state["question"].strip()
+        history = normalize_chat_history(state.get("history"))
+        contextual_query = self.resolve_conversational_query(question, history)
+        state["contextual_query"] = contextual_query
 
-        sub_queries = [question]
-        if self.COMPARISON_SPLIT_PATTERN.search(question):
+        sub_queries: List[str] = [contextual_query]
+        if question not in sub_queries:
+            sub_queries.append(question)
+        if self.COMPARISON_SPLIT_PATTERN.search(contextual_query):
             _stopwords = {
                 "compare", "comparing", "comparison", "contrast", "difference", "differences",
                 "between", "versus", "what", "which", "how", "why", "when", "where", "who",
@@ -596,7 +815,7 @@ class AgentNodes:
                 "performance", "results", "architecture", "system", "framework", "using", "based",
             }
             entities = [
-                e for e in re.findall(r"\b(?:[A-Z][A-Za-z0-9\-]{2,}|[A-Z][0-9]|[A-Z]{2})\b", question)
+                e for e in re.findall(r"\b(?:[A-Z][A-Za-z0-9\-]{2,}|[A-Z][0-9]|[A-Z]{2})\b", contextual_query)
                 if e.lower() not in _stopwords
             ]
             unique_entities = list(dict.fromkeys(entities))
@@ -620,7 +839,9 @@ class AgentNodes:
 
             if len(unique_entities) >= 2:
                 for ent in unique_entities[:3]:
-                    sub_queries.append(f"{ent} methodology architecture experiments and performance")
+                    sq = f"{ent} methodology architecture experiments and performance"
+                    if sq not in sub_queries:
+                        sub_queries.append(sq)
 
         state["sub_queries"] = sub_queries
         return state
@@ -634,15 +855,22 @@ class AgentNodes:
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
         return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
-    def build_synthesis_prompt(self, question: str, passages: List[RetrievedPassage]) -> str:
+    def build_synthesis_prompt(
+        self,
+        question: str,
+        passages: List[RetrievedPassage],
+        history: Optional[Sequence[ChatTurn]] = None,
+    ) -> str:
         limit = settings.llm_context_chars_per_passage
         context_blocks = [
             f"Source {idx} {p.citation_tag} (Title: {p.chunk.paper_title}):\n{self._compact(p.chunk.content, limit)}"
             for idx, p in enumerate(passages, start=1)
         ]
         context_str = "\n\n---\n\n".join(context_blocks)
+        history_block = self.format_history_block(history)
+        history_sec = f"\n\n{history_block}" if history_block else ""
         return (
-            f"Context Passages:\n{context_str}\n\n"
+            f"Context Passages:\n{context_str}{history_sec}\n\n"
             f"User Question: {question}\n\n"
             "Synthesized Literature Review Answer:"
         )
@@ -776,26 +1004,10 @@ class AgentNodes:
             state["verification_notes"] = "No retrieved context available."
             return state
 
-        _non_citation_prefixes = {
-            "note", "notes", "warning", "caution", "tip", "example", "examples",
-            "figure", "fig", "table", "tab", "section", "sec", "appendix",
-            "source", "sources", "todo", "tbd", "ref", "refs", "equation", "eq",
-            "lưu ý", "ghi chú", "ví dụ", "hình", "bảng", "chú thích",
-        }
         valid_paper_ids = {p.chunk.paper_id for p in passages}
         valid_normalized = {re.sub(r"v\d+$", "", pid, flags=re.IGNORECASE) for pid in valid_paper_ids} | valid_paper_ids
 
-        cited_brackets: List[str] = []
-        for raw_bracket in re.findall(r"\[([^\[\]\n]+)\]", answer):
-            if ":" not in raw_bracket:
-                continue
-            for seg in raw_bracket.split(";"):
-                if ":" not in seg:
-                    continue
-                prefix = seg.split(":", 1)[0].strip()
-                if not prefix or prefix.lower() in _non_citation_prefixes:
-                    continue
-                cited_brackets.append(prefix)
+        cited_brackets = extract_citation_ids(answer)
 
         if not cited_brackets:
             state["is_grounded"] = False
@@ -818,7 +1030,7 @@ class AgentNodes:
         context_words = set(re.findall(r"\b\w{4,}\b", context_text))
 
         # Remove citation brackets before measuring lexical support so citation tags alone cannot fake overlap
-        answer_without_tags = re.sub(r"\[[^\]]+\]", " ", answer)
+        answer_without_tags = strip_citation_spans(answer)
         answer_words = set(re.findall(r"\b\w{4,}\b", answer_without_tags.lower()))
         lexical_overlap = len(answer_words & context_words) / max(1, len(answer_words)) if answer_words else 1.0
 

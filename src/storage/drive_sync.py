@@ -76,8 +76,7 @@ class DriveSync:
 
     - `pull()` copies newer/missing files from Drive -> local before stores open (never deletes local).
     - `push()` copies changed local files -> Drive atomically and only deletes remote files
-      that were tracked in the previous push manifest (when `pull()` ran or `allow_delete=True`,
-      and the local target is non-empty).
+      that were tracked in the previous push manifest (when `pull()` ran or `allow_delete=True`).
     """
 
     MANIFEST_NAME = ".mininotebook_sync_manifest.json"
@@ -109,6 +108,7 @@ class DriveSync:
             SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
             SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
             SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
+            SyncTarget("notebooks", Path(settings.data_dir) / "notebooks"),
         ]
         if settings.drive_sync_include_models:
             targets.append(SyncTarget("models_cache", Path(settings.models_cache_dir)))
@@ -281,7 +281,8 @@ class DriveSync:
                 return report
 
             prev_manifest = self._load_manifest()
-            prev_targets = prev_manifest.get("targets") if isinstance(prev_manifest.get("targets"), dict) else {}
+            raw_targets = prev_manifest.get("targets")
+            prev_targets: Dict[str, Any] = raw_targets if isinstance(raw_targets, dict) else {}
             new_targets: Dict[str, List[str]] = {}
 
             for target in self.targets:
@@ -421,6 +422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
                 SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
                 SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
+                SyncTarget("notebooks", Path(settings.data_dir) / "notebooks"),
             ]
             + ([SyncTarget("models_cache", Path(settings.models_cache_dir))] if settings.drive_sync_include_models else []),
             debounce_seconds=settings.drive_sync_debounce_seconds,
