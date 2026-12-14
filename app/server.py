@@ -80,7 +80,7 @@ class _BackgroundJobManager:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._futures: Dict[str, Future[Any]] = {}
         self._cancel_cleanups: Dict[str, Callable[[], None]] = {}
-        self._deleting_notebooks: Set[str] = set()
+        self._deleting_notebooks: Dict[str, str] = {}
         self._active_sync_ops: Dict[str, int] = {}
         self._accepting: bool = True
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="mininotebook-job")
@@ -148,14 +148,23 @@ class _BackgroundJobManager:
             "error": None,
             "status_code": None,
         }
+        cancelled_before_start = False
+
         def _worker() -> None:
             with self._lock:
-                if not self._accepting or notebook_id in self._deleting_notebooks or self._jobs.get(job_id, {}).get("status") == "failed":
-                    self._jobs[job_id]["status"] = "failed"
-                    self._jobs[job_id]["stage"] = "cancelled"
-                    self._jobs[job_id]["error"] = "Cancelled before execution."
-                    self._jobs[job_id]["status_code"] = 499
-                    self._jobs[job_id]["updated_at"] = time.time()
+                if (
+                    cancelled_before_start
+                    or not self._accepting
+                    or notebook_id in self._deleting_notebooks
+                    or job_id not in self._jobs
+                    or self._jobs[job_id].get("status") == "failed"
+                ):
+                    if job_id in self._jobs:
+                        self._jobs[job_id]["status"] = "failed"
+                        self._jobs[job_id]["stage"] = "cancelled"
+                        self._jobs[job_id]["error"] = "Cancelled before execution."
+                        self._jobs[job_id]["status_code"] = 499
+                        self._jobs[job_id]["updated_at"] = time.time()
                     cleanup = self._cancel_cleanups.pop(job_id, None)
                     if cleanup is not None:
                         try:
@@ -220,7 +229,14 @@ class _BackgroundJobManager:
                 self._cancel_cleanups[job_id] = on_cancel
             self._prune_locked()
             snapshot = dict(record)
-            fut = self._executor.submit(_worker)
+            try:
+                fut = self._executor.submit(_worker)
+            except Exception:
+                cancelled_before_start = True
+                self._jobs.pop(job_id, None)
+                self._futures.pop(job_id, None)
+                self._cancel_cleanups.pop(job_id, None)
+                raise
             self._futures[job_id] = fut
         return snapshot
 
@@ -244,10 +260,13 @@ class _BackgroundJobManager:
             it["elapsed_seconds"] = round(max(0.0, end_t - it["created_at"]), 1)
         return items
 
-    def begin_notebook_delete(self, notebook_id: str, timeout: float = 15.0) -> None:
+    def begin_notebook_delete(self, notebook_id: str, timeout: float = 15.0) -> str:
         deadline = time.monotonic() + max(0.1, float(timeout))
+        token = uuid.uuid4().hex
         with self._lock:
-            self._deleting_notebooks.add(notebook_id)
+            if notebook_id in self._deleting_notebooks:
+                raise HTTPException(status_code=409, detail=f"Notebook '{notebook_id}' is already being deleted.")
+            self._deleting_notebooks[notebook_id] = token
             to_wait: List[Future[Any]] = []
             for jid, job in self._jobs.items():
                 if job.get("notebook_id") != notebook_id:
@@ -279,15 +298,18 @@ class _BackgroundJobManager:
                 self._sync_cond.wait(timeout=rem)
             still_running = any(not f.done() for f in to_wait) or self._active_sync_ops.get(notebook_id, 0) > 0
             if still_running:
-                self._deleting_notebooks.discard(notebook_id)
+                if self._deleting_notebooks.get(notebook_id) == token:
+                    self._deleting_notebooks.pop(notebook_id, None)
                 raise HTTPException(
                     status_code=409,
                     detail=f"Notebook '{notebook_id}' still has active jobs running; please retry deletion shortly.",
                 )
+        return token
 
-    def end_notebook_delete(self, notebook_id: str) -> None:
+    def end_notebook_delete(self, notebook_id: str, token: Optional[str] = None) -> None:
         with self._lock:
-            self._deleting_notebooks.discard(notebook_id)
+            if token is None or self._deleting_notebooks.get(notebook_id) == token:
+                self._deleting_notebooks.pop(notebook_id, None)
 
     def shutdown(self, timeout: float = 15.0) -> None:
         with self._lock:
@@ -390,7 +412,7 @@ def _get_active_embedding_model() -> str:
     return getattr(lightrag_engine.embedder, "model_name", settings.embedding_model)
 
 
-def _resolve_notebook(request: Optional[Request] = None, explicit_id: Optional[str] = None) -> NotebookWorkspace:
+def _extract_notebook_id(request: Optional[Request] = None, explicit_id: Optional[str] = None) -> str:
     raw_id = (
         explicit_id
         or (request.headers.get("x-notebook-id") if request is not None else None)
@@ -398,7 +420,14 @@ def _resolve_notebook(request: Optional[Request] = None, explicit_id: Optional[s
         or "default"
     )
     try:
-        nb_id = validate_notebook_id(raw_id)
+        return validate_notebook_id(raw_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _resolve_notebook(request: Optional[Request] = None, explicit_id: Optional[str] = None) -> NotebookWorkspace:
+    nb_id = _extract_notebook_id(request, explicit_id=explicit_id)
+    try:
         return notebook_manager.get_workspace(nb_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -688,17 +717,19 @@ def delete_notebook(notebook_id: str):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if nb_id == DEFAULT_NOTEBOOK_ID:
         raise HTTPException(status_code=400, detail="Cannot delete the default notebook.")
-    if not any(n.get("notebook_id") == nb_id for n in notebook_manager.list_notebooks()):
+    if not notebook_manager.has_notebook_or_pending_cleanup(nb_id):
         raise HTTPException(status_code=404, detail=f"Notebook '{nb_id}' not found.")
-    job_manager.begin_notebook_delete(nb_id)
+    delete_token = job_manager.begin_notebook_delete(nb_id)
     try:
         res = notebook_manager.delete_notebook(notebook_id=nb_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
-        job_manager.end_notebook_delete(nb_id)
+        job_manager.end_notebook_delete(nb_id, delete_token)
     _trigger_drive_sync()
     return res
 
@@ -743,7 +774,7 @@ def get_stats(request: Request):
 
 @app.post("/api/ingest")
 def ingest_papers(req: IngestRequest, request: Request):
-    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
+    nb_id = _extract_notebook_id(request, explicit_id=req.notebook_id)
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Truy vấn tìm kiếm không được để trống.")
@@ -755,7 +786,8 @@ def ingest_papers(req: IngestRequest, request: Request):
         reasoning_effort=req.reasoning_effort,
     )
     try:
-        with job_manager.track_sync_op(ws.notebook_id):
+        with job_manager.track_sync_op(nb_id):
+            ws = _resolve_notebook(request, explicit_id=nb_id)
             kwargs: Dict[str, Any] = {"query": query, "max_papers": max(1, min(req.max_papers, 10))}
             if override_llm is not None:
                 kwargs["llm_client"] = override_llm
@@ -775,7 +807,7 @@ def ingest_papers(req: IngestRequest, request: Request):
 
 @app.post("/api/ingest/async", status_code=202)
 def ingest_papers_async(req: IngestRequest, request: Request):
-    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
+    nb_id = _extract_notebook_id(request, explicit_id=req.notebook_id)
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Truy vấn tìm kiếm không được để trống.")
@@ -789,19 +821,25 @@ def ingest_papers_async(req: IngestRequest, request: Request):
     )
 
     def _run() -> Dict[str, Any]:
+        try:
+            live_ws = notebook_manager.get_workspace(nb_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Notebook '{nb_id}' not found.") from exc
         kwargs: Dict[str, Any] = {"query": query, "max_papers": max_papers}
         if override_llm is not None:
             kwargs["llm_client"] = override_llm
-        stats = ws.engine.ingest_topic(**kwargs)
+        stats = live_ws.engine.ingest_topic(**kwargs)
         _trigger_drive_sync()
         return stats
 
-    return job_manager.submit(
-        kind="ingest",
-        stage=f"Đang tải & lập chỉ mục '{query}'...",
-        fn=_run,
-        notebook_id=ws.notebook_id,
-    )
+    with job_manager.track_sync_op(nb_id):
+        ws = _resolve_notebook(request, explicit_id=nb_id)
+        return job_manager.submit(
+            kind="ingest",
+            stage=f"Đang tải & lập chỉ mục '{query}'...",
+            fn=_run,
+            notebook_id=ws.notebook_id,
+        )
 
 
 @app.post("/api/upload")
@@ -816,7 +854,7 @@ def upload_pdf(
     api_key: Optional[str] = Form(None),
     reasoning_effort: Optional[str] = Form(None),
 ):
-    ws = _resolve_notebook(request, explicit_id=notebook_id)
+    nb_id = _extract_notebook_id(request, explicit_id=notebook_id)
     override_llm = _build_optional_llm_client(
         llm_provider=llm_provider,
         llm_model=llm_model,
@@ -824,7 +862,8 @@ def upload_pdf(
         api_key=api_key,
         reasoning_effort=reasoning_effort,
     )
-    with job_manager.track_sync_op(ws.notebook_id):
+    with job_manager.track_sync_op(nb_id):
+        ws = _resolve_notebook(request, explicit_id=nb_id)
         save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
         clean_title = title.strip() if title and title.strip() else None
         try:
@@ -861,8 +900,7 @@ def upload_pdf_async(
     api_key: Optional[str] = Form(None),
     reasoning_effort: Optional[str] = Form(None),
 ):
-    ws = _resolve_notebook(request, explicit_id=notebook_id)
-    job_manager.reserve_or_reject(ws.notebook_id)
+    nb_id = _extract_notebook_id(request, explicit_id=notebook_id)
     override_llm = _build_optional_llm_client(
         llm_provider=llm_provider,
         llm_model=llm_model,
@@ -870,33 +908,40 @@ def upload_pdf_async(
         api_key=api_key,
         reasoning_effort=reasoning_effort,
     )
-    save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
-    clean_title = title.strip() if title and title.strip() else None
+    with job_manager.track_sync_op(nb_id):
+        ws = _resolve_notebook(request, explicit_id=nb_id)
+        job_manager.reserve_or_reject(ws.notebook_id)
+        save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
+        clean_title = title.strip() if title and title.strip() else None
 
-    def _run() -> Dict[str, Any]:
+        def _run() -> Dict[str, Any]:
+            try:
+                try:
+                    live_ws = notebook_manager.get_workspace(nb_id)
+                except KeyError as exc:
+                    raise HTTPException(status_code=404, detail=f"Notebook '{nb_id}' not found.") from exc
+                kwargs: Dict[str, Any] = {"pdf_path": save_path, "title": clean_title}
+                if override_llm is not None:
+                    kwargs["llm_client"] = override_llm
+                info = live_ws.engine.ingest_local_pdf(**kwargs)
+            except Exception:
+                _rollback_uploaded_pdf(save_path, created_new)
+                raise
+            _commit_upload_ref(save_path)
+            _trigger_drive_sync()
+            return info
+
         try:
-            kwargs: Dict[str, Any] = {"pdf_path": save_path, "title": clean_title}
-            if override_llm is not None:
-                kwargs["llm_client"] = override_llm
-            info = ws.engine.ingest_local_pdf(**kwargs)
+            return job_manager.submit(
+                kind="upload",
+                stage=f"Đang phân tích & lập chỉ mục '{save_path.name}'...",
+                fn=_run,
+                notebook_id=ws.notebook_id,
+                on_cancel=lambda: _rollback_uploaded_pdf(save_path, created_new),
+            )
         except Exception:
             _rollback_uploaded_pdf(save_path, created_new)
             raise
-        _commit_upload_ref(save_path)
-        _trigger_drive_sync()
-        return info
-
-    try:
-        return job_manager.submit(
-            kind="upload",
-            stage=f"Đang phân tích & lập chỉ mục '{save_path.name}'...",
-            fn=_run,
-            notebook_id=ws.notebook_id,
-            on_cancel=lambda: _rollback_uploaded_pdf(save_path, created_new),
-        )
-    except Exception:
-        _rollback_uploaded_pdf(save_path, created_new)
-        raise
 
 
 @app.get("/api/jobs")
@@ -923,14 +968,15 @@ def _paper_exists(paper_id: str, ws: Optional[NotebookWorkspace] = None) -> bool
 
 @app.delete("/api/papers/{paper_id:path}")
 def delete_paper(paper_id: str, request: Request):
-    ws = _resolve_notebook(request)
+    nb_id = _extract_notebook_id(request)
     try:
         validate_paper_id(paper_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if not _paper_exists(paper_id, ws=ws):
-        raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-    with job_manager.track_sync_op(ws.notebook_id):
+    with job_manager.track_sync_op(nb_id):
+        ws = _resolve_notebook(request, explicit_id=nb_id)
+        if not _paper_exists(paper_id, ws=ws):
+            raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
         removed_chunks = ws.engine.delete_paper(paper_id)
     _trigger_drive_sync()
     return {"paper_id": paper_id, "removed_chunks": removed_chunks}

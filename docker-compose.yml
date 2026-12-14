@@ -50,7 +50,9 @@ services:
       - ALLOW_PRIVATE_LLM_URLS=${ALLOW_PRIVATE_LLM_URLS:-false}
     volumes:
       - mininotebook_data:/app/data
-      # To bind-mount a host directory instead, run `mkdir -p data && chown -R 1000:1000 data` and use `./data:/app/data`
+      # Upgrade note (named volume vs bind mount):
+      # - Migrating existing host `./data`: `docker compose up -d --no-start && docker compose cp ./data/. app:/app/data && docker compose up -d`
+      # - Or to bind-mount `./data` directly, run `mkdir -p data && chown -R 1000:1000 data` and switch to `./data:/app/data`.
     restart: unless-stopped
 
   ollama:

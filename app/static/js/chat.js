@@ -173,7 +173,9 @@ export function formatInlineCitations(htmlStr) {
       full += val;
     }
     if (!full.includes('[') || !full.includes(':')) continue;
-    const matches = _findInlineCitations(full);
+    const matches = _extractBalancedBrackets(full).filter(
+      m => Boolean(_buildCitationFragment(full.slice(m.start, m.end), papers))
+    );
     if (!matches.length) continue;
     const findLoc = (pos, isEnd = false) => {
       for (const seg of segments) {
@@ -274,9 +276,12 @@ export async function submitQuestion(e) {
     if (err.name === 'AbortError') view.stopped();
     else view.handle({ type: 'error', message: err.message });
   } finally {
-    view.finish();
-    window.activeController = null;
-    setAskButtonMode(false);
+    try {
+      view.finish();
+    } finally {
+      window.activeController = null;
+      setAskButtonMode(false);
+    }
   }
 }
 

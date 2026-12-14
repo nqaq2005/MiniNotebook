@@ -65,6 +65,14 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama 
 
 *(Nếu dùng Ollama cài trực tiếp trên máy host, hãy khởi chạy Ollama với `OLLAMA_CONTEXT_LENGTH=16384` và đặt `LLM_BASE_URL=http://host.docker.internal:11434/v1` trong `.env`. Trên Linux, Ollama mặc định chỉ lắng nghe `127.0.0.1:11434`, nên cần đặt thêm `OLLAMA_HOST=<địa_chỉ_bridge_Docker>` — vd `172.17.0.1:11434`, tránh mở `0.0.0.0` trên mạng công cộng — để container Docker kết nối được tới host.)*
 
+> **Nâng cấp Docker từ bản cũ dùng thư mục `./data`:** `docker-compose.yml` mặc định dùng named volume `mininotebook_data:/app/data` để tránh lỗi quyền ghi non-root (`uid 1000`). Nếu bạn đã có dữ liệu sẵn trong `./data` từ bản trước, hãy chuyển dữ liệu vào volume:
+> ```bash
+> docker compose up -d --no-start
+> docker compose cp ./data/. app:/app/data
+> docker compose up -d
+> ```
+> *(Hoặc nếu muốn giữ bind mount trực tiếp `./data`, chạy `mkdir -p data && chown -R 1000:1000 data` trên host rồi đổi dòng volume trong `docker-compose.yml` thành `./data:/app/data`.)*
+
 Sau khi khởi động, truy cập các địa chỉ sau:
 
 | Dịch vụ | Địa chỉ |
@@ -74,7 +82,7 @@ Sau khi khởi động, truy cập các địa chỉ sau:
 
 ### Phương án 2: Môi trường Python cục bộ
 
-**Yêu cầu**: Python 3.11 trở lên.
+**Yêu cầu**: Python 3.11 trở lên *(khuyến nghị **Python 3.11–3.12** nếu cần OCR dự phòng cho PDF dạng ảnh/scan bằng `rapidocr-onnxruntime`; trên **Python 3.13+** gói này không có sẵn wheel nên PDF không có lớp text cần nạp qua ArXiv HTML hoặc MinerU)*.
 
 ```bash
 # 1. Tạo và kích hoạt môi trường ảo

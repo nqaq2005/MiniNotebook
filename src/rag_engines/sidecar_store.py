@@ -1,9 +1,10 @@
 import json
 import logging
 import re
+import shutil
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from src.config import settings
 from src.ingestion.chunker import SectionAwareChunker
@@ -443,9 +444,10 @@ class ChunkSidecarStore:
             next_pending = list(self.pending_deletions)
             next_sources = dict(self.source_files_by_paper)
 
-            keep_ids = set(doc_ids) | set((parents_by_id or {}).keys()) | {c.chunk_id for c in chunks}
+            sidecar_keep_ids = set(doc_ids) | set((parents_by_id or {}).keys()) | {c.chunk_id for c in chunks}
+            backend_keep_ids = set(doc_ids) if doc_ids else {c.chunk_id for c in chunks}
             if drop_old_cids:
-                stale_cids = [cid for cid in drop_old_cids if cid not in keep_ids]
+                stale_cids = [cid for cid in drop_old_cids if cid not in sidecar_keep_ids]
                 stale_pids: Set[str] = {
                     pid
                     for cid in stale_cids
@@ -456,16 +458,16 @@ class ChunkSidecarStore:
                 for cid in stale_cids:
                     next_chunks.pop(cid, None)
                 for pid in stale_pids:
-                    if pid not in keep_ids:
+                    if pid not in sidecar_keep_ids:
                         next_parents.pop(pid, None)
 
             for c in chunks:
                 next_chunks[c.chunk_id] = c
             if parents_by_id:
                 next_parents.update(parents_by_id)
-            next_doc_ids[paper_id] = list(dict.fromkeys(doc_ids + [c.chunk_id for c in chunks]))
+            next_doc_ids[paper_id] = list(dict.fromkeys(doc_ids)) if doc_ids else list(dict.fromkeys(c.chunk_id for c in chunks))
             if extra_pending_deletions:
-                next_pending = list(dict.fromkeys(next_pending + [d for d in extra_pending_deletions if d not in keep_ids]))
+                next_pending = list(dict.fromkeys(next_pending + [d for d in extra_pending_deletions if d not in backend_keep_ids]))
             if source_file:
                 next_sources[paper_id] = source_file
 
@@ -503,8 +505,8 @@ class ChunkSidecarStore:
             self.pending_deletions = next_pending
 
     def collect_stale_doc_ids(self, old_cids: List[str], old_doc_ids: List[str], keep_ids: Set[str]) -> List[str]:
-        stale_cids = [cid for cid in old_cids if cid not in keep_ids]
-        return [did for did in dict.fromkeys(old_doc_ids + stale_cids) if did not in keep_ids]
+        candidates = old_doc_ids if old_doc_ids else old_cids
+        return [did for did in dict.fromkeys(candidates) if did not in keep_ids]
 
     def drop_stale_entries(self, old_cids: List[str], keep_ids: Set[str]) -> None:
         with self._lock:
@@ -526,14 +528,14 @@ class ChunkSidecarStore:
         with self._lock:
             target_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
             stored_doc_ids = list(self.doc_ids_by_paper.get(paper_id, []))
-            all_doc_ids = list(dict.fromkeys(stored_doc_ids + target_cids))
+            all_doc_ids = list(dict.fromkeys(stored_doc_ids)) if stored_doc_ids else list(dict.fromkeys(target_cids))
             return all_doc_ids, len(target_cids)
 
     def pop_paper(self, paper_id: str) -> Tuple[List[str], int]:
         with self._lock:
             target_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
             stored_doc_ids = list(self.doc_ids_by_paper.get(paper_id, []))
-            all_doc_ids = list(dict.fromkeys(stored_doc_ids + target_cids))
+            all_doc_ids = list(dict.fromkeys(stored_doc_ids)) if stored_doc_ids else list(dict.fromkeys(target_cids))
             stale_pids: Set[str] = {
                 pid
                 for cid in target_cids
@@ -558,3 +560,42 @@ class ChunkSidecarStore:
             self.doc_ids_by_paper = next_doc_ids
             self.source_files_by_paper = next_sources
             return all_doc_ids, len(target_cids)
+
+
+def collect_html_image_dirs(
+    html_out_dir: Path,
+    *,
+    blocks: Optional[List[Dict[str, Any]]] = None,
+    chunks: Optional[Iterable[SectionChunk]] = None,
+    paper_id: Optional[str] = None,
+) -> Set[Path]:
+    """Return resolved `images_*` directories under `html_out_dir` referenced by blocks or chunks."""
+    dirs: Set[Path] = set()
+    try:
+        out_root = html_out_dir.resolve()
+    except OSError:
+        out_root = html_out_dir
+    for raw_path in (
+        *(str(b.get("img_path") or "") for b in (blocks or ())),
+        *(
+            str(c.image_path or "")
+            for c in (chunks or ())
+            if c.image_path and (paper_id is None or c.paper_id == paper_id)
+        ),
+    ):
+        if not raw_path:
+            continue
+        try:
+            parent = Path(raw_path).resolve().parent
+        except OSError:
+            continue
+        if parent.name.startswith("images_") and parent.parent == out_root:
+            dirs.add(parent)
+    return dirs
+
+
+def cleanup_html_image_dirs(candidate_dirs: Set[Path], keep_dirs: Set[Path]) -> None:
+    """Remove only explicit `candidate_dirs` that are not present in `keep_dirs`."""
+    for img_dir in candidate_dirs:
+        if img_dir not in keep_dirs and img_dir.is_dir():
+            shutil.rmtree(img_dir, ignore_errors=True)

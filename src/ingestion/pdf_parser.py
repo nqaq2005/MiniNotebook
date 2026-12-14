@@ -25,11 +25,14 @@ class AcademicPDFParser:
         import importlib.util
         import inspect
         import logging
+        import sys
         import pymupdf4llm
 
+        log = logging.getLogger(__name__)
+        ocr_available = importlib.util.find_spec("rapidocr_onnxruntime") is not None
         kwargs: Dict[str, Any] = {"page_chunks": True}
         # Avoid noisy RapidOCR warnings on Python 3.13+ when rapidocr-onnxruntime is not installed
-        if importlib.util.find_spec("rapidocr_onnxruntime") is None:
+        if not ocr_available:
             sig = inspect.signature(pymupdf4llm.to_markdown)
             if "use_ocr" in sig.parameters:
                 kwargs["use_ocr"] = False
@@ -87,6 +90,16 @@ class AcademicPDFParser:
                     text = str(page.get_text("text") or "").strip()
                     pages_data.append({"page": page_num, "text": text})
                     full_md_parts.append(f"<!-- PAGE {page_num} -->\n{text}")
+
+        if not ocr_available and not any(str(p.get("text") or "").strip() for p in pages_data):
+            py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+            log.warning(
+                "PDF '%s' yielded no extractable text and 'rapidocr-onnxruntime' is not installed "
+                "(pre-built wheels are unavailable on Python %s if >=3.13). "
+                "For scanned/image-only PDFs, use Python 3.11-3.12 with rapidocr-onnxruntime, ArXiv HTML ingestion, or MinerU.",
+                pdf_path.name,
+                py_ver,
+            )
 
         safe_id = paper_id.replace("/", "_")
         md_output_path = self.output_dir / f"{safe_id}.md"

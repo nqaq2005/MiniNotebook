@@ -119,10 +119,15 @@ function handleMarkdownInput() {
   _pendingSaveText = text;
   mdSaveTimer = setTimeout(() => {
     mdSaveTimer = null;
-    _mdSet(targetKey, text);
-    _pendingSaveKey = null;
-    _pendingSaveText = null;
-    if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${t('Đã lưu')}`;
+    if (_mdSet(targetKey, text)) {
+      if (_pendingSaveKey === targetKey && _pendingSaveText === text) {
+        _pendingSaveKey = null;
+        _pendingSaveText = null;
+      }
+      if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${t('Đã lưu')}`;
+    } else {
+      if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-red-400"></span> ${t('Chưa lưu (bộ nhớ đầy)')}`;
+    }
   }, 300);
   updateMarkdownStats();
   if (mdEditorMode === 'split' || mdEditorMode === 'preview') updateMarkdownPreview();

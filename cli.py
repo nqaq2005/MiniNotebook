@@ -45,12 +45,17 @@ def _resolve_existing_arxiv_id_for_pdf(pdf_path: Path, citation_graph: CitationG
     """Match a downloaded PDF filename (e.g. '2305.14314.pdf' or 'hep-th_9901001.pdf') to an ingested ArXiv ID."""
     stem = pdf_path.stem
     ingested_ids = citation_graph.get_ingested_paper_ids()
-    if stem in ingested_ids:
-        return stem
+    candidates = [stem]
     if "_" in stem:
-        slash_cand = stem.replace("_", "/", 1)
-        if slash_cand in ingested_ids:
-            return slash_cand
+        candidates.append(stem.replace("_", "/", 1))
+    for cand in candidates:
+        if not is_arxiv_paper_id(cand) or cand not in ingested_ids:
+            continue
+        node = citation_graph.get_paper_node(cand) or {}
+        cats = [str(c).lower() for c in (node.get("categories") or [])]
+        if "local-pdf" in cats:
+            continue
+        return cand
     return None
 
 

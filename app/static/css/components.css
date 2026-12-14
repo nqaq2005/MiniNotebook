@@ -1,9 +1,10 @@
 /* ===== Buttons ===== */
-.icon-btn { width: 36px; height: 36px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); transition: background .15s, color .15s; }
+:where(.icon-btn, .chip, .btn-outline, .btn-fill) { display: inline-flex; }
+.icon-btn { width: 36px; height: 36px; border-radius: 999px; align-items: center; justify-content: center; color: var(--muted); transition: background .15s, color .15s; }
 .icon-btn:hover { background: var(--surface-hover); color: var(--text-strong); }
 .icon-btn.sm { width: 30px; height: 30px; }
 
-.btn-outline, .btn-fill { display: inline-flex; align-items: center; justify-content: center; gap: .5rem; border-radius: 999px; font-size: .8rem; }
+.btn-outline, .btn-fill { align-items: center; justify-content: center; gap: .5rem; border-radius: 999px; font-size: .8rem; }
 .btn-outline { padding: .55rem 1rem; font-weight: 500; border: 1px solid var(--border-strong); color: var(--text); transition: background .15s, border-color .15s; }
 .btn-outline:hover { background: var(--surface-hover); }
 .btn-fill { padding: .55rem 1.1rem; font-weight: 600; background: var(--accent); color: var(--on-accent); transition: background .15s, opacity .15s; }
@@ -11,7 +12,7 @@
 .btn-fill:disabled { opacity: .55; cursor: not-allowed; }
 
 /* ===== Form inputs & Chips ===== */
-.chip { display: inline-flex; align-items: center; gap: .4rem; padding: .35rem .8rem; border-radius: 999px; font-size: .72rem; font-weight: 500; background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+.chip { align-items: center; gap: .4rem; padding: .35rem .8rem; border-radius: 999px; font-size: .72rem; font-weight: 500; background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
 
 .field, .field-lg { width: 100%; background: var(--panel-2); border: 1px solid var(--border-strong); transition: border-color .15s, box-shadow .15s; }
 .field { color: var(--text); border-radius: 12px; padding: .6rem .8rem; font-size: .8rem; }

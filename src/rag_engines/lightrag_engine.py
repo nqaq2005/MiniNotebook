@@ -14,7 +14,7 @@ import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar, cast
+from typing import Any, Callable, Coroutine, Dict, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, cast
 
 from src.agent.nodes import AgentNodes, LLMClient, normalize_chat_history
 from src.agent.state import ResearchAgentState
@@ -30,6 +30,8 @@ from src.ingestion.pipeline import cleanup_paper_disk_files, infer_pdf_title, sa
 from src.models.schemas import ChatTurn, PaperMetadata, RetrievedPassage, SectionChunk, SynthesisResponse
 from src.rag_engines.sidecar_store import (
     ChunkSidecarStore,
+    cleanup_html_image_dirs,
+    collect_html_image_dirs,
     content_list_to_chunks_and_tagged_items,
     content_list_to_parent_child_items,
     format_provenance_chunk,
@@ -864,7 +866,7 @@ class LightRAGEngine:
                     else asyncio.to_thread(insert_fn, tagged_items, str(pdf_path))
                 )
             await self._verify_doc_status_async(self._lightrag, [doc_id], paper.paper_id, prior_set)
-            return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
+            return chunks, [doc_id], parents_map
         except Exception as exc:
             logger.warning("RAG-Anything indexing failed for '%s' after parsing succeeded (%s); aborting without re-parsing.", paper.paper_id, exc)
             lr = self._lightrag
@@ -878,25 +880,8 @@ class LightRAGEngine:
             with self._embed_role_lock:
                 self._active_ingest_count = max(0, self._active_ingest_count - 1)
 
-    def _register_paper_chunks(
-        self,
-        paper_id: str,
-        chunks: List[SectionChunk],
-        doc_ids: List[str],
-        parents_by_id: Optional[Dict[str, str]] = None,
-        source_file: Optional[str] = None,
-        drop_old_cids: Optional[List[str]] = None,
-        extra_pending_deletions: Optional[List[str]] = None,
-    ) -> int:
-        return self._sidecar.register_paper_chunks(
-            paper_id,
-            chunks,
-            doc_ids,
-            parents_by_id=parents_by_id,
-            source_file=source_file,
-            drop_old_cids=drop_old_cids,
-            extra_pending_deletions=extra_pending_deletions,
-        )
+    def _register_paper_chunks(self, paper_id: str, chunks: List[SectionChunk], doc_ids: List[str], **kw: Any) -> int:
+        return self._sidecar.register_paper_chunks(paper_id, chunks, doc_ids, **kw)
 
     def _remove_paper_from_registry_and_lightrag(self, paper_id: str) -> int:
         with self._storage_io_lock, self._lock:
@@ -981,41 +966,26 @@ class LightRAGEngine:
             except Exception:
                 pass
 
+    def _flush_pending_stale_deletions(self) -> None:
+        if self._sidecar.pending_deletions:
+            self._cleanup_stale_paper_ids(list(self._sidecar.pending_deletions))
+
     def _commit_replacement_chunks(
-        self,
-        paper_id: str,
-        new_chunks: List[SectionChunk],
-        new_doc_ids: List[str],
-        new_parents: Dict[str, str],
-        old_cids: List[str],
-        old_doc_ids: List[str],
-        replace_existing: bool,
-        source_file: Optional[str] = None,
+        self, paper_id: str, new_chunks: List[SectionChunk], new_doc_ids: List[str], new_parents: Dict[str, str],
+        old_cids: List[str], old_doc_ids: List[str], replace_existing: bool, source_file: Optional[str] = None,
+        defer_stale_cleanup: bool = False,
     ) -> int:
         with self._lock:
-            keep_ids = set(new_doc_ids) | set(new_parents.keys()) | {c.chunk_id for c in new_chunks}
-            stale_targets = (
-                [
-                    d
-                    for d in dict.fromkeys(
-                        list(self._sidecar.pending_deletions)
-                        + self._sidecar.collect_stale_doc_ids(old_cids, old_doc_ids, keep_ids)
-                    )
-                    if d not in keep_ids
-                ]
-                if (replace_existing and (old_cids or old_doc_ids or self._sidecar.pending_deletions))
-                else []
-            )
+            backend_keep_ids = set(new_doc_ids) if new_doc_ids else {c.chunk_id for c in new_chunks}
+            stale_targets: List[str] = []
+            if replace_existing and (old_cids or old_doc_ids or self._sidecar.pending_deletions):
+                raw_stale = list(self._sidecar.pending_deletions) + self._sidecar.collect_stale_doc_ids(old_cids, old_doc_ids, backend_keep_ids)
+                stale_targets = [d for d in dict.fromkeys(raw_stale) if d not in backend_keep_ids]
             count = self._register_paper_chunks(
-                paper_id,
-                new_chunks,
-                new_doc_ids,
-                parents_by_id=new_parents,
-                source_file=source_file,
-                drop_old_cids=old_cids if replace_existing else None,
-                extra_pending_deletions=stale_targets,
+                paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents, source_file=source_file,
+                drop_old_cids=old_cids if replace_existing else None, extra_pending_deletions=stale_targets,
             )
-            if stale_targets:
+            if stale_targets and not defer_stale_cleanup:
                 self._cleanup_stale_paper_ids(stale_targets)
             return count
 
@@ -1027,6 +997,7 @@ class LightRAGEngine:
         replace_existing: bool = False,
         llm_client: Optional[LLMClient] = None,
         source_file: Optional[str] = None,
+        defer_stale_cleanup: bool = False,
     ) -> int:
         with self._storage_io_lock:
             old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
@@ -1056,7 +1027,8 @@ class LightRAGEngine:
                 raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
 
             return self._commit_replacement_chunks(
-                paper.paper_id, new_chunks, new_doc_ids, new_parents, old_cids, old_doc_ids, replace_existing, source_file=source_file
+                paper.paper_id, new_chunks, new_doc_ids, new_parents, old_cids, old_doc_ids, replace_existing,
+                source_file=source_file, defer_stale_cleanup=defer_stale_cleanup,
             )
 
     def ingest_topic(self, query: str, max_papers: int = 3, llm_client: Optional[LLMClient] = None) -> Dict[str, Any]:
@@ -1111,7 +1083,7 @@ class LightRAGEngine:
                         else asyncio.to_thread(insert_fn, tagged_items, source_label)
                     )
                 await self._verify_doc_status_async(self._lightrag, [doc_id], paper.paper_id, prior_set)
-                return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
+                return chunks, [doc_id], parents_map
             except Exception as exc:
                 lr = self._lightrag
                 if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
@@ -1138,6 +1110,7 @@ class LightRAGEngine:
         source_label: str,
         replace_existing: bool = False,
         llm_client: Optional[LLMClient] = None,
+        defer_stale_cleanup: bool = False,
     ) -> int:
         with self._storage_io_lock:
             old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
@@ -1146,22 +1119,18 @@ class LightRAGEngine:
                 llm_client=llm_client,
             )
             return self._commit_replacement_chunks(
-                paper.paper_id, new_chunks, new_doc_ids, new_parents, old_cids, old_doc_ids, replace_existing
+                paper.paper_id, new_chunks, new_doc_ids, new_parents, old_cids, old_doc_ids, replace_existing,
+                defer_stale_cleanup=defer_stale_cleanup,
             )
 
-    def _cleanup_unused_html_images(self, paper_id: str, html_out_dir: Path) -> None:
-        if not html_out_dir.is_dir():
+    def _cleanup_unused_html_images(
+        self, paper_id: str, html_out_dir: Path, candidate_dirs: Optional[Set[Path]] = None
+    ) -> None:
+        if not html_out_dir.is_dir() or not candidate_dirs:
             return
-        import shutil
         with self._lock:
-            used_dirs = {
-                Path(c.image_path).resolve().parent
-                for c in self.chunks_by_id.values()
-                if c.paper_id == paper_id and c.image_path
-            }
-        for sub in html_out_dir.iterdir():
-            if sub.is_dir() and sub.name.startswith("images_") and sub.resolve() not in used_dirs:
-                shutil.rmtree(sub, ignore_errors=True)
+            used_dirs = collect_html_image_dirs(html_out_dir, chunks=self.chunks_by_id.values(), paper_id=paper_id)
+        cleanup_html_image_dirs(candidate_dirs, used_dirs)
 
     def ingest_single_paper(self, paper: PaperMetadata, force: bool = False, llm_client: Optional[LLMClient] = None) -> int:
         if not force and self.citation_graph.has_ingested_paper(paper.paper_id):
@@ -1184,8 +1153,12 @@ class LightRAGEngine:
                 logger.warning("ArXiv HTML fetch/parse failed for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
                 html_blocks = None
             if html_blocks:
+                attempt_img_dirs = collect_html_image_dirs(html_out_dir, blocks=html_blocks)
                 with self._storage_io_lock:
                     prev_snap = self._sidecar.export_snapshot()
+                    prev_html_dirs = collect_html_image_dirs(
+                        html_out_dir, chunks=prev_snap["chunks_by_id"].values(), paper_id=paper.paper_id
+                    )
                     try:
                         indexed = self._index_content_list_for_paper(
                             paper=paper,
@@ -1193,22 +1166,28 @@ class LightRAGEngine:
                             source_label=self.html_parser.build_html_url(paper.paper_id),
                             replace_existing=True,
                             llm_client=llm_client,
+                            defer_stale_cleanup=True,
                         )
                         self.citation_graph.add_paper(paper)
                         self.citation_graph.save()
-                        self._cleanup_unused_html_images(paper.paper_id, html_out_dir)
+                        self._flush_pending_stale_deletions()
+                        self._cleanup_unused_html_images(paper.paper_id, html_out_dir, prev_html_dirs)
                         return indexed
                     except ValueError as exc:
+                        cleanup_html_image_dirs(attempt_img_dirs, set())
                         logger.warning("ArXiv HTML yielded no usable chunks for '%s' (%s); falling back to PDF.", paper.paper_id, exc)
                         indexed = None
                     except Exception:
                         self._rollback_failed_commit(paper.paper_id, self._sidecar.doc_ids_by_paper.get(paper.paper_id, []), prev_snap)
-                        self._cleanup_unused_html_images(paper.paper_id, html_out_dir)
+                        cleanup_html_image_dirs(attempt_img_dirs, set())
                         raise
 
         pdf_path = self.fetcher.download_pdf(paper)
         with self._storage_io_lock:
             prev_snap = self._sidecar.export_snapshot()
+            prev_html_dirs = collect_html_image_dirs(
+                html_out_dir, chunks=prev_snap["chunks_by_id"].values(), paper_id=paper.paper_id
+            )
             try:
                 indexed = self._index_pdf_for_paper(
                     paper=paper,
@@ -1216,10 +1195,12 @@ class LightRAGEngine:
                     replace_existing=True,
                     llm_client=llm_client,
                     source_file=str(pdf_path),
+                    defer_stale_cleanup=True,
                 )
                 self.citation_graph.add_paper(paper)
                 self.citation_graph.save()
-                self._cleanup_unused_html_images(paper.paper_id, html_out_dir)
+                self._flush_pending_stale_deletions()
+                self._cleanup_unused_html_images(paper.paper_id, html_out_dir, prev_html_dirs)
                 return indexed
             except Exception:
                 self._rollback_failed_commit(paper.paper_id, self._sidecar.doc_ids_by_paper.get(paper.paper_id, []), prev_snap)
@@ -1266,9 +1247,11 @@ class LightRAGEngine:
                     replace_existing=True,
                     llm_client=llm_client,
                     source_file=str(pdf_path),
+                    defer_stale_cleanup=True,
                 )
                 self.citation_graph.add_paper(paper)
                 self.citation_graph.save()
+                self._flush_pending_stale_deletions()
                 return {"paper_id": paper_id, "title": inferred_title, "chunks_indexed": indexed}
             except Exception:
                 self._rollback_failed_commit(paper_id, self._sidecar.doc_ids_by_paper.get(paper_id, []), prev_snap)

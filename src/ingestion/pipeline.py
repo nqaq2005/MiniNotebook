@@ -57,12 +57,19 @@ def allocate_local_paper_ids(
 
     src_map = source_files_by_paper or {}
     path_by_resolved: Dict[Path, str] = {}
+    basenames: Dict[str, List[str]] = {}
     for pid, spath in src_map.items():
         if spath:
             try:
-                path_by_resolved[Path(spath).resolve()] = pid
+                p_src = Path(spath)
+                path_by_resolved[p_src.resolve()] = pid
+                if p_src.name:
+                    basenames.setdefault(p_src.name, []).append(pid)
             except OSError:
                 pass
+    unique_by_basename: Dict[str, str] = {
+        name: pids[0] for name, pids in basenames.items() if len(pids) == 1
+    }
 
     unmatched: List[Path] = []
     for p in paths:
@@ -70,26 +77,35 @@ def allocate_local_paper_ids(
             owner_pid = path_by_resolved.get(p.resolve())
         except OSError:
             owner_pid = None
+        if owner_pid is None:
+            owner_pid = unique_by_basename.get(p.name)
         if owner_pid is not None:
             assigned[p] = owner_pid
             used.add(owner_pid)
         else:
             unmatched.append(p)
 
-    # Backwards compatibility: match exact normalized IDs not claimed by a different recorded source_file
+    # Backwards compatibility: match exact normalized IDs not claimed by a recorded source_file,
+    # allowing at most one file per legacy ID (prefer exact stem match over sanitized variant).
     still_new: List[Path] = []
+    claimed_legacy: set[str] = set()
     base_counts: Dict[str, int] = {}
     for p in unmatched:
         b = sanitize_local_paper_id(p.stem)
         base_counts[b] = base_counts.get(b, 0) + 1
 
-    for p in unmatched:
+    legacy_ordered = sorted(unmatched, key=lambda p: (0 if p.stem == sanitize_local_paper_id(p.stem) else 1, str(p)))
+    legacy_matched: set[Path] = set()
+    for p in legacy_ordered:
         b = sanitize_local_paper_id(p.stem)
         recorded_owner_src = src_map.get(b)
-        if b in existing_ids and not recorded_owner_src:
+        if b in existing_ids and not recorded_owner_src and b not in claimed_legacy:
             assigned[p] = b
             used.add(b)
-        else:
+            claimed_legacy.add(b)
+            legacy_matched.add(p)
+    for p in unmatched:
+        if p not in legacy_matched:
             still_new.append(p)
 
     # Reserve unique plain bases of remaining new files so generated hashes never steal another file's plain ID
@@ -107,12 +123,14 @@ def allocate_local_paper_ids(
             digest = hashlib.sha256(p.stem.encode("utf-8")).hexdigest()
             cand = f"{b}_{digest[:6]}"
             ext_len = 8
+            suffix = 1
             while cand in reserved_plain or cand in used:
                 if ext_len <= len(digest):
                     cand = f"{b}_{digest[:ext_len]}"
                     ext_len += 2
                 else:
-                    cand = f"{b}_{digest}_{len(used)}"
+                    cand = f"{b}_{digest}_{suffix}"
+                    suffix += 1
         assigned[p] = cand
         used.add(cand)
         reserved_plain.add(cand)

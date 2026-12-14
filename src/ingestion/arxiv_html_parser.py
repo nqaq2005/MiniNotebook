@@ -117,15 +117,18 @@ class _LatexmlContentParser(HTMLParser):
         self._cur_col_idx: int = 0
         self._table_cells_used: int = 0
 
-        # List state (<ul> / <ol> / <li>)
+        # List state (<ul> / <ol> / <li>) using a stack for nested lists
         self._list_depth: int = 0
         self._list_items: List[str] = []
-        self._in_li: bool = False
-        self._li_buf: List[str] = []
+        self._li_stack: List[Tuple[int, int, List[str]]] = []
 
         # Code block state
         self._in_pre: bool = False
         self._pre_buf: List[str] = []
+
+    @property
+    def _in_li(self) -> bool:
+        return bool(self._li_stack)
 
     @property
     def _in_caption(self) -> bool:
@@ -149,8 +152,8 @@ class _LatexmlContentParser(HTMLParser):
             self._heading_buf.append(text)
         elif self._in_pre:
             self._pre_buf.append(text)
-        elif self._in_li:
-            self._li_buf.append(text)
+        elif self._li_stack:
+            self._li_stack[-1][2].append(text)
         elif self._in_p:
             self._p_buf.append(text)
 
@@ -288,18 +291,19 @@ class _LatexmlContentParser(HTMLParser):
             return
 
         if t == "li" and self._list_depth > 0 and self._figure_depth == 0 and self._table_depth == 0:
-            if self._in_li:
-                prev_li = _clean_ws("".join(self._li_buf))
-                if prev_li:
-                    self._list_items.append(prev_li)
-            self._in_li = True
-            self._li_buf = []
+            if self._li_stack and self._li_stack[-1][0] == self._list_depth:
+                _, prev_slot, prev_buf = self._li_stack.pop()
+                self._list_items[prev_slot] = _clean_ws("".join(prev_buf))
+            slot = len(self._list_items)
+            self._list_items.append("")
+            self._li_stack.append((self._list_depth, slot, []))
             return
 
         if t == "p" and self._figure_depth == 0 and self._table_depth == 0:
-            if self._in_li:
-                if self._li_buf and not self._li_buf[-1].endswith((" ", "\n")):
-                    self._li_buf.append(" ")
+            if self._li_stack:
+                top_buf = self._li_stack[-1][2]
+                if top_buf and not top_buf[-1].endswith((" ", "\n")):
+                    top_buf.append(" ")
             else:
                 self._in_p = True
                 self._p_buf = []
@@ -433,25 +437,28 @@ class _LatexmlContentParser(HTMLParser):
                 self.blocks.append({"type": "code", "code_body": code, "page_idx": None})
             return
 
-        if t == "li" and self._in_li:
-            li_txt = _clean_ws("".join(self._li_buf))
-            self._in_li = False
-            self._li_buf = []
-            if li_txt:
-                self._list_items.append(li_txt)
+        if t == "li" and self._li_stack:
+            _, slot, li_buf = self._li_stack.pop()
+            self._list_items[slot] = _clean_ws("".join(li_buf))
+            if self._li_stack:
+                parent_buf = self._li_stack[-1][2]
+                if parent_buf and not parent_buf[-1].endswith((" ", "\n")):
+                    parent_buf.append(" ")
             return
 
         if t in ("ul", "ol") and self._list_depth > 0:
-            if self._in_li:
-                li_txt = _clean_ws("".join(self._li_buf))
-                self._in_li = False
-                self._li_buf = []
-                if li_txt:
-                    self._list_items.append(li_txt)
+            while self._li_stack and self._li_stack[-1][0] >= self._list_depth:
+                _, slot, li_buf = self._li_stack.pop()
+                self._list_items[slot] = _clean_ws("".join(li_buf))
+            if self._li_stack:
+                parent_buf = self._li_stack[-1][2]
+                if parent_buf and not parent_buf[-1].endswith((" ", "\n")):
+                    parent_buf.append(" ")
             self._list_depth -= 1
             if self._list_depth == 0:
-                if self._list_items:
-                    self.blocks.append({"type": "list", "list_items": list(self._list_items), "page_idx": None})
+                items = [it for it in self._list_items if it]
+                if items:
+                    self.blocks.append({"type": "list", "list_items": items, "page_idx": None})
                 self._list_items = []
             return
 

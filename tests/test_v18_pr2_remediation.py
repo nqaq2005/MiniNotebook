@@ -139,25 +139,37 @@ def test_vlm_client_mime_detection_dns_guard_and_400_retry(tmp_path: Path, monke
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     assert detect_image_mime_and_b64(str(bad_jpg)) is None
 
-    # DNS/resolution error returns "" cleanly
+    # DNS/resolution error returns "" cleanly before any HTTP network attempt
     bad_vlm = LLMClient(provider="custom", api_key="k", model_name="llava", base_url="https://vlm.example.com/v1")
-    monkeypatch.setattr(bad_vlm, "resolve_endpoint_url", lambda **kw: (_ for _ in ()).throw(ValueError("DNS resolution failed")))
 
     async def _noop_text(*a, **kw):
         return ""
 
-    res_dns = asyncio.run(
-        execute_vision_call(
-            prompt="describe",
-            system_prompt=None,
-            history_messages=None,
-            image_data=webp_bytes,
-            messages=None,
-            active_llm=bad_vlm,
-            text_fallback=_noop_text,
-        )
-    )
+    called_http = {"count": 0}
+
+    def _fail_transport(request: httpx.Request) -> httpx.Response:
+        called_http["count"] += 1
+        raise AssertionError(f"Unexpected outbound HTTP call to {request.url}")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(LLMClient, "resolve_endpoint_url", lambda self, **kw: (_ for _ in ()).throw(ValueError("DNS resolution failed")))
+
+        async def _run_dns_case():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(_fail_transport)) as client:
+                return await execute_vision_call(
+                    prompt="describe",
+                    system_prompt=None,
+                    history_messages=None,
+                    image_data=webp_bytes,
+                    messages=None,
+                    active_llm=bad_vlm,
+                    text_fallback=_noop_text,
+                    http_client=client,
+                )
+
+        res_dns = asyncio.run(_run_dns_case())
     assert res_dns == ""
+    assert called_http["count"] == 0
 
     # HTTP 400 with `think: false` retries once without `think`
     seen: List[Dict[str, Any]] = []
@@ -510,9 +522,12 @@ def test_frontend_v18_fixes_and_colab_notebook_checks():
         assert.equal(fakeEls.get('llm-status-badge').textContent, 'Extractive Mode');
 
         const mdMod = await import(pathToFileURL('app/static/js/markdown-editor.js').href);
-        fakeEls.get('md-textarea').value = 'unsaved edit';
         mdMod.initMarkdownEditor();
-        fakeEls.get('md-textarea').dispatchEvent = () => {};
+        fakeEls.get('md-textarea').value = 'unsaved edit';
+        globalThis.handleMarkdownInput();
+        globalThis._failSave = true;
+        assert.equal(mdMod.flushPendingMarkdownSave(), false);
+        globalThis._failSave = false;
         assert.equal(mdMod.flushPendingMarkdownSave(), true);
         """
         proc = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)

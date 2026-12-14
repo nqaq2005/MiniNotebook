@@ -17,7 +17,7 @@ import {
   switchIngestTab,
   updateLlmStatusBadge
 } from './ui.js';
-import { renderNotebookSelector } from './notebooks.js';
+import { formatNotebookDisplayTitle, renderNotebookSelector } from './notebooks.js';
 import { renderSourcesList } from './sources.js';
 import { clearConversation, loadChatHistoryForNotebook } from './chat.js';
 import { initMarkdownEditor, loadMarkdownForNotebook } from './markdown-editor.js';
@@ -59,7 +59,12 @@ export async function loadStats() {
   }
   if (data.notebook?.title) {
     const ovTitle = document.getElementById('overview-title');
-    if (ovTitle) ovTitle.textContent = data.notebook.title;
+    if (ovTitle) {
+      const activeNbId = data.notebook.notebook_id || requestedNotebookId;
+      ovTitle.dataset.notebookId = activeNbId;
+      ovTitle.dataset.rawTitle = data.notebook.title;
+      ovTitle.textContent = formatNotebookDisplayTitle(activeNbId, data.notebook.title);
+    }
   }
 
   const n = data.metrics.ingested_papers;

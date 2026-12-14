@@ -81,6 +81,20 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _resolve_effective_embedding_model_name() -> str:
+    """Resolve the active embedding model name matching `get_default_embedder()`."""
+    backend = (settings.embedding_backend or "fastembed").strip().lower()
+    raw_model = (settings.embedding_model or "").strip()
+    v1_defaults = ("BAAI/bge-small-en-v1.5", "intfloat/multilingual-e5-large", "intfloat/multilingual-e5-small")
+    if backend == "qwen":
+        return "Qwen/Qwen3-Embedding-0.6B" if (not raw_model or raw_model in v1_defaults) else raw_model
+    if backend == "qwen_vl":
+        return "Qwen/Qwen3-VL-Embedding-2B" if (not raw_model or raw_model in v1_defaults) else raw_model
+    if "qwen" in raw_model.lower():
+        return "intfloat/multilingual-e5-large"
+    return raw_model
+
+
 @dataclass
 class NotebookWorkspace:
     """Isolated per-notebook workspace sharing only the process-level Embedder & Reranker."""
@@ -120,7 +134,11 @@ class NotebookManager:
         self._lock = threading.RLock()
         self._workspaces: Dict[str, NotebookWorkspace] = {}
         self._registry: Dict[str, Dict[str, str]] = {}
+        self._pending_cleanups: Dict[str, List[str]] = {}
         self._load_registry()
+        with self._lock, self._registry_file_lock():
+            if self._pending_cleanups:
+                self._retry_pending_cleanups_locked()
 
     @property
     def data_dir(self) -> Path:
@@ -129,6 +147,10 @@ class NotebookManager:
     @property
     def notebooks_root(self) -> Path:
         return self.data_dir / "notebooks"
+
+    @property
+    def _staging_root(self) -> Path:
+        return self.data_dir / ".deleting_notebooks"
 
     @property
     def registry_path(self) -> Path:
@@ -164,6 +186,7 @@ class NotebookManager:
     def _load_registry_locked(self) -> None:
         now = _utc_now_iso()
         loaded: Dict[str, Dict[str, str]] = {}
+        loaded_cleanups: Dict[str, List[str]] = {}
         if self.registry_path.exists():
             try:
                 raw = json.loads(self.registry_path.read_text(encoding="utf-8"))
@@ -180,6 +203,20 @@ class NotebookManager:
                                 "created_at": str(meta.get("created_at") or now),
                                 "updated_at": str(meta.get("updated_at") or now),
                             }
+                if isinstance(raw, dict) and isinstance(raw.get("pending_cleanups"), dict):
+                    for nid, paths in raw["pending_cleanups"].items():
+                        try:
+                            valid_id = validate_notebook_id(nid)
+                        except ValueError:
+                            continue
+                        if isinstance(paths, list):
+                            valid_paths = [
+                                str(p)
+                                for p in paths
+                                if isinstance(p, str) and p.strip() and _is_within_dir(Path(p), self._staging_root)
+                            ]
+                            if valid_paths:
+                                loaded_cleanups[valid_id] = list(dict.fromkeys(valid_paths))
             except Exception as exc:
                 logger.warning("Failed to load notebooks registry '%s': %s", self.registry_path, exc)
 
@@ -208,19 +245,77 @@ class NotebookManager:
                         "updated_at": now,
                     }
         self._registry = loaded
+        self._pending_cleanups = loaded_cleanups
+
+    def _sync_cached_workspaces_locked(self) -> None:
+        for nb_id, ws in list(self._workspaces.items()):
+            meta = self._registry.get(nb_id)
+            if meta is None:
+                self._workspaces.pop(nb_id, None)
+                try:
+                    ws.engine.close()
+                except Exception:
+                    pass
+            else:
+                ws.title = meta["title"]
+                ws.updated_at = meta["updated_at"]
 
     def _load_registry(self) -> None:
         with self._lock, self._registry_file_lock():
             self._load_registry_locked()
 
-    def _save_registry(self, registry_data: Optional[Dict[str, Dict[str, str]]] = None) -> None:
+    def _save_registry(
+        self,
+        registry_data: Optional[Dict[str, Dict[str, str]]] = None,
+        pending_cleanups: Optional[Dict[str, List[str]]] = None,
+    ) -> None:
         with self._lock:
             self.data_dir.mkdir(parents=True, exist_ok=True)
             data_to_save = registry_data if registry_data is not None else self._registry
-            payload = {"notebooks": data_to_save, "updated_at": _utc_now_iso()}
+            cleanups_to_save = pending_cleanups if pending_cleanups is not None else self._pending_cleanups
+            payload: Dict[str, Any] = {"notebooks": data_to_save, "updated_at": _utc_now_iso()}
+            if cleanups_to_save:
+                payload["pending_cleanups"] = {k: list(v) for k, v in cleanups_to_save.items() if v}
             tmp = self.registry_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.registry_path)
+
+    def _retry_pending_cleanups_locked(self, target_nb_id: Optional[str] = None) -> List[str]:
+        errors: List[str] = []
+        next_cleanups = {k: list(v) for k, v in self._pending_cleanups.items()}
+        changed = False
+        for nid, paths in list(next_cleanups.items()):
+            if target_nb_id is not None and nid != target_nb_id:
+                continue
+            remaining: List[str] = []
+            for p_str in paths:
+                p = Path(p_str)
+                if not p.exists():
+                    changed = True
+                    continue
+                if not _is_within_dir(p, self._staging_root):
+                    changed = True
+                    continue
+                try:
+                    shutil.rmtree(p)
+                    changed = True
+                except OSError as exc:
+                    remaining.append(p_str)
+                    errors.append(f"{p}: {exc}")
+            if remaining:
+                next_cleanups[nid] = remaining
+            else:
+                next_cleanups.pop(nid, None)
+        if changed:
+            self._save_registry(self._registry, next_cleanups)
+            self._pending_cleanups = next_cleanups
+        return errors
+
+    def has_notebook_or_pending_cleanup(self, notebook_id: str) -> bool:
+        nb_id = validate_notebook_id(notebook_id)
+        with self._lock, self._registry_file_lock():
+            self._load_registry_locked()
+            return nb_id in self._registry or bool(self._pending_cleanups.get(nb_id))
 
     def _dirs_for(self, notebook_id: str) -> Tuple[Path, Path, Path, Path, Path]:
         if notebook_id == DEFAULT_NOTEBOOK_ID:
@@ -272,7 +367,7 @@ class NotebookManager:
                     except Exception:
                         pass
             else:
-                model_prefix = sanitize_id_token(str(settings.embedding_model or "")) + "_"
+                model_prefix = sanitize_id_token(_resolve_effective_embedding_model_name()) + "_"
                 matching = sorted(lr_base.glob(f"{model_prefix}*/{LightRAGEngine.SIDECAR_FILENAME}"))
                 target_sidecar = matching[-1] if matching else None
                 if target_sidecar is None:
@@ -392,6 +487,13 @@ class NotebookManager:
         with self._lock, self._registry_file_lock():
             self._load_registry_locked()
             if nb_id not in self._registry:
+                if nb_id in self._pending_cleanups:
+                    errs = self._retry_pending_cleanups_locked(target_nb_id=nb_id)
+                    if errs:
+                        raise RuntimeError(
+                            f"Notebook '{nb_id}' directory cleanup failed ({'; '.join(errs)}); retry DELETE to complete cleanup."
+                        )
+                    return {"notebook_id": nb_id, "deleted": True}
                 raise KeyError(f"Notebook '{nb_id}' not found.")
             ws = self._workspaces.pop(nb_id, None)
             if ws is not None:
@@ -399,12 +501,16 @@ class NotebookManager:
             nb_dir = self.notebooks_root / nb_id
             staged_dir: Optional[Path] = None
             if nb_dir.is_dir() and _is_within_dir(nb_dir, self.notebooks_root):
-                staged_dir = self.notebooks_root / f".deleting_{nb_id}_{uuid.uuid4().hex[:8]}"
+                self._staging_root.mkdir(parents=True, exist_ok=True)
+                staged_dir = self._staging_root / f"{nb_id}_{uuid.uuid4().hex[:8]}"
                 nb_dir.rename(staged_dir)
             candidate = dict(self._registry)
             candidate.pop(nb_id, None)
+            candidate_cleanups = {k: list(v) for k, v in self._pending_cleanups.items()}
+            if staged_dir is not None:
+                candidate_cleanups.setdefault(nb_id, []).append(str(staged_dir))
             try:
-                self._save_registry(candidate)
+                self._save_registry(candidate, candidate_cleanups)
             except Exception:
                 if staged_dir is not None and staged_dir.exists() and not nb_dir.exists():
                     try:
@@ -413,15 +519,21 @@ class NotebookManager:
                         pass
                 raise
             self._registry = candidate
-            if staged_dir is not None and staged_dir.exists():
-                shutil.rmtree(staged_dir, ignore_errors=True)
+            self._pending_cleanups = candidate_cleanups
+            if nb_id in self._pending_cleanups:
+                errs = self._retry_pending_cleanups_locked(target_nb_id=nb_id)
+                if errs:
+                    logger.warning("Notebook '%s' unregistered, but staged directory cleanup failed: %s", nb_id, errs)
+                    raise RuntimeError(
+                        f"Notebook '{nb_id}' was unregistered, but directory cleanup failed ({'; '.join(errs)}); retry DELETE to complete cleanup."
+                    )
             return {"notebook_id": nb_id, "deleted": True}
 
     def get_workspace(self, notebook_id: Optional[str] = None) -> NotebookWorkspace:
         nb_id = validate_notebook_id(notebook_id)
-        with self._lock:
-            if nb_id not in self._registry:
-                self._load_registry()
+        with self._lock, self._registry_file_lock():
+            self._load_registry_locked()
+            self._sync_cached_workspaces_locked()
             if nb_id not in self._registry:
                 raise KeyError(f"Notebook '{nb_id}' not found.")
             meta = self._registry[nb_id]
@@ -481,12 +593,12 @@ class NotebookManager:
             return ws
 
     def reload_all(self) -> None:
-        with self._lock:
-            self._load_registry()
-            for nb_id, ws in self._workspaces.items():
-                if nb_id in self._registry:
-                    ws.title = self._registry[nb_id]["title"]
-                    ws.updated_at = self._registry[nb_id]["updated_at"]
+        with self._lock, self._registry_file_lock():
+            self._load_registry_locked()
+            self._sync_cached_workspaces_locked()
+            if self._pending_cleanups:
+                self._retry_pending_cleanups_locked()
+            for ws in self._workspaces.values():
                 ws.citation_graph.load()
                 ws.engine.reload_storage()
 

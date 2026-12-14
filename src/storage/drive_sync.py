@@ -21,6 +21,8 @@ DEFAULT_EXCLUDES: tuple[str, ...] = (
     ".lock",
     "*.tmp",
     "*.mnsync-tmp",
+    ".deleting_*",
+    ".deleting_notebooks",
     "__pycache__",
     "*.pyc",
     ".DS_Store",
@@ -97,6 +99,7 @@ class DriveSync:
         self._lock = threading.RLock()
         self._timer: Optional[threading.Timer] = None
         self._timer_gen: int = 0
+        self._closed: bool = False
         self._pulled = False
         self._pulled_versions: Dict[str, Dict[str, Tuple[int, int, str]]] = {}
         self._synced_local_hashes: Dict[str, Dict[str, str]] = {}
@@ -171,17 +174,27 @@ class DriveSync:
         return h.hexdigest()
 
     @classmethod
-    def _files_equal(cls, src: Path, dst: Path) -> bool:
-        """Return True if `src` and `dst` have identical content/size and mtime within Drive tolerance."""
+    def _files_equal_with_hash(
+        cls, src: Path, dst: Path
+    ) -> Tuple[bool, Optional[str], Optional[str], Optional[int], Optional[int]]:
+        """Compare `src` and `dst` in one hash pass per file, returning `(equal, src_sha, dst_sha, dst_size, dst_mtime_ns)`."""
         if not dst.exists() or not dst.is_file():
-            return False
+            return False, None, None, None, None
         s_stat = src.stat()
         d_stat = dst.stat()
-        if s_stat.st_size != d_stat.st_size:
-            return False
-        if abs(s_stat.st_mtime_ns - d_stat.st_mtime_ns) <= MTIME_TOLERANCE_NS:
-            return cls._file_sha256(src) == cls._file_sha256(dst)
-        return False
+        s_sha = cls._file_sha256(src)
+        d_sha = cls._file_sha256(dst)
+        equal = (
+            s_stat.st_size == d_stat.st_size
+            and abs(s_stat.st_mtime_ns - d_stat.st_mtime_ns) <= MTIME_TOLERANCE_NS
+            and s_sha == d_sha
+        )
+        return equal, s_sha, d_sha, d_stat.st_size, d_stat.st_mtime_ns
+
+    @classmethod
+    def _files_equal(cls, src: Path, dst: Path) -> bool:
+        """Return True if `src` and `dst` have identical content/size and mtime within Drive tolerance."""
+        return cls._files_equal_with_hash(src, dst)[0]
 
     @staticmethod
     def _safe_remote_child(remote_dir: Path, rel_str: str) -> Optional[Path]:
@@ -200,18 +213,27 @@ class DriveSync:
         return None
 
     @staticmethod
-    def _atomic_copy(src: Path, dst: Path) -> None:
-        """Copy `src` to `dst` via a temporary sibling file + `os.replace` (Google Drive FUSE-safe)."""
+    def _atomic_copy(src: Path, dst: Path) -> Tuple[int, int, str]:
+        """Stream-copy `src` to `dst` via a temp sibling file while computing SHA-256 of the copied bytes."""
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_name(f".{dst.name}.mnsync-tmp")
+        h = hashlib.sha256()
         try:
-            shutil.copyfile(src, tmp)
+            with src.open("rb") as sfh:
+                src_st = os.fstat(sfh.fileno())
+                with tmp.open("wb") as dfh:
+                    for chunk in iter(lambda: sfh.read(65536), b""):
+                        h.update(chunk)
+                        dfh.write(chunk)
+                    dfh.flush()
+                    os.fsync(dfh.fileno())
             try:
-                st = src.stat()
-                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+                os.utime(tmp, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
             except OSError:
                 pass
             os.replace(tmp, dst)
+            d_st = dst.stat()
+            return src_st.st_size, d_st.st_mtime_ns, h.hexdigest()
         except Exception:
             if tmp.exists():
                 try:
@@ -301,10 +323,15 @@ class DriveSync:
                                 size_differs = r_stat.st_size != l_stat.st_size
                                 remote_newer_strict = r_stat.st_mtime_ns > l_stat.st_mtime_ns + MTIME_TOLERANCE_NS
                                 remote_newer = r_stat.st_mtime_ns > l_stat.st_mtime_ns
-                                if (size_differs and remote_newer) or remote_newer_strict or (remote_newer and not self._files_equal(lpath, rpath)):
+                                l_sha_now: Optional[str] = None
+                                need_copy = (size_differs and remote_newer) or remote_newer_strict
+                                if not need_copy and remote_newer:
+                                    eq, l_sha_now, _, _, _ = self._files_equal_with_hash(lpath, rpath)
+                                    need_copy = not eq
+                                if need_copy:
                                     to_copy.append((rel_str, rpath, lpath))
                                 else:
-                                    t_lhashes[rel_str] = self._file_sha256(lpath)
+                                    t_lhashes[rel_str] = l_sha_now if l_sha_now is not None else self._file_sha256(lpath)
                                     report.skipped += 1
                             except OSError as exc:
                                 report.errors.append(f"pull {target.name}/{rel_str}: {exc}")
@@ -317,11 +344,9 @@ class DriveSync:
                             with hook_cm:
                                 for rel_str, rpath, lpath in to_copy:
                                     try:
-                                        self._atomic_copy(rpath, lpath)
-                                        if rel_str in t_vers:
-                                            t_lhashes[rel_str] = t_vers[rel_str][2]
-                                        else:
-                                            t_lhashes[rel_str] = self._file_sha256(lpath)
+                                        c_size, c_mtime_ns, c_sha = self._atomic_copy(rpath, lpath)
+                                        t_lhashes[rel_str] = c_sha
+                                        t_vers[rel_str] = (c_size, c_mtime_ns, c_sha)
                                         report.copied += 1
                                     except OSError as exc:
                                         report.errors.append(f"pull {target.name}/{rel_str}: {exc}")
@@ -382,38 +407,25 @@ class DriveSync:
                         for rel_str, lpath in local_files.items():
                             rpath = remote_dir / rel_str
                             try:
-                                if self._files_equal(lpath, rpath):
+                                eq, l_sha, r_sha, r_size, r_mtime_ns = self._files_equal_with_hash(lpath, rpath)
+                                if eq and l_sha is not None and r_sha is not None and r_size is not None and r_mtime_ns is not None:
                                     report.skipped += 1
-                                    try:
-                                        r_st = rpath.stat()
-                                        r_sha = self._file_sha256(rpath)
-                                        obs_map[rel_str] = (r_st.st_size, r_st.st_mtime_ns, r_sha)
-                                        local_sha_map[rel_str] = r_sha
-                                    except OSError:
-                                        pass
+                                    obs_map[rel_str] = (r_size, r_mtime_ns, r_sha)
+                                    local_sha_map[rel_str] = l_sha
                                 else:
-                                    if self._pulled and rpath.exists() and rpath.is_file():
+                                    if self._pulled and r_sha is not None:
                                         obs = obs_map.get(rel_str)
                                         obs_lsha = local_sha_map.get(rel_str)
                                         if obs is not None and obs_lsha is not None:
-                                            r_st = rpath.stat()
-                                            if (r_st.st_size, r_st.st_mtime_ns) != (obs[0], obs[1]):
-                                                r_sha_now = self._file_sha256(rpath)
-                                                l_sha_now = self._file_sha256(lpath)
-                                                if r_sha_now != obs[2] and l_sha_now == obs_lsha:
-                                                    report.errors.append(
-                                                        f"push {target.name}/{rel_str}: remote file is newer while local copy is unchanged (conflict)."
-                                                    )
-                                                    continue
-                                    self._atomic_copy(lpath, rpath)
+                                            if r_sha != obs[2] and l_sha == obs_lsha:
+                                                report.errors.append(
+                                                    f"push {target.name}/{rel_str}: remote file is newer while local copy is unchanged (conflict)."
+                                                )
+                                                continue
+                                    c_size, c_mtime_ns, c_sha = self._atomic_copy(lpath, rpath)
                                     report.copied += 1
-                                    try:
-                                        st = rpath.stat()
-                                        sha = self._file_sha256(rpath)
-                                        obs_map[rel_str] = (st.st_size, st.st_mtime_ns, sha)
-                                        local_sha_map[rel_str] = sha
-                                    except OSError:
-                                        pass
+                                    obs_map[rel_str] = (c_size, c_mtime_ns, c_sha)
+                                    local_sha_map[rel_str] = c_sha
                             except OSError as exc:
                                 report.errors.append(f"push {target.name}/{rel_str}: {exc}")
 
@@ -433,7 +445,11 @@ class DriveSync:
                                             try:
                                                 cur_st = rpath.stat()
                                                 obs = observed_map.get(rel_str)
-                                                if obs is None or (cur_st.st_size, cur_st.st_mtime_ns) != (obs[0], obs[1]):
+                                                if (
+                                                    obs is None
+                                                    or (cur_st.st_size, cur_st.st_mtime_ns) != (obs[0], obs[1])
+                                                    or self._file_sha256(rpath) != obs[2]
+                                                ):
                                                     retained_rels.add(rel_str)
                                                     report.errors.append(
                                                         f"delete {target.name}/{rel_str}: remote file changed or created since last pull (conflict)."
@@ -471,8 +487,9 @@ class DriveSync:
 
     def _timer_fire(self, gen: Optional[int] = None) -> None:
         with self._lock:
-            if gen is None or self._timer_gen == gen:
-                self._timer = None
+            if self._closed or (gen is not None and self._timer_gen != gen):
+                return
+            self._timer = None
         try:
             rep = self.push()
             if rep.errors:
@@ -483,6 +500,8 @@ class DriveSync:
     def schedule_push(self) -> None:
         """Schedule a debounced background `push()` after `debounce_seconds`."""
         with self._lock:
+            if self._closed:
+                return
             if self._timer is not None:
                 self._timer.cancel()
             self._timer_gen += 1
@@ -495,6 +514,7 @@ class DriveSync:
     def flush(self) -> SyncReport:
         """Cancel any pending debounced push and run `push()` synchronously."""
         with self._lock:
+            self._timer_gen += 1
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
@@ -503,6 +523,8 @@ class DriveSync:
     def close(self) -> None:
         """Cancel any pending timer on shutdown."""
         with self._lock:
+            self._timer_gen += 1
+            self._closed = True
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
