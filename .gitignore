@@ -74,6 +74,7 @@ data/lightrag_storage/*
 
 data/notebooks/
 data/notebooks_registry.json
+data/.notebooks_registry.lock
 
 data/qdrant_server_storage/
 

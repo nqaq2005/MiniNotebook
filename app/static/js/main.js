@@ -19,7 +19,7 @@ import {
 } from './ui.js';
 import { renderNotebookSelector } from './notebooks.js';
 import { renderSourcesList } from './sources.js';
-import { loadChatHistoryForNotebook } from './chat.js';
+import { clearConversation, loadChatHistoryForNotebook } from './chat.js';
 import { initMarkdownEditor, loadMarkdownForNotebook } from './markdown-editor.js';
 
 let _statsRequestGen = 0;
@@ -39,7 +39,10 @@ export async function loadStats() {
     console.error('Không thể kết nối đến server /api/stats:', err);
     if (err && err.status === 404 && window.globalState.currentNotebookId !== 'default') {
       window.globalState.currentNotebookId = 'default';
+      window.globalState.papers = [];
       try { localStorage.setItem('mininotebook_active_notebook', 'default'); } catch (e) {}
+      clearConversation({ keepStorage: true });
+      renderSourcesList();
       loadMarkdownForNotebook('default');
       loadChatHistoryForNotebook('default');
       return await loadStats();

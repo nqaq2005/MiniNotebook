@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import io
 import logging
 import re
 from pathlib import Path
@@ -13,15 +14,37 @@ from src.config import settings
 logger = logging.getLogger(__name__)
 
 
+def _detect_mime_and_normalize_bytes(raw: bytes) -> Optional[Tuple[str, bytes]]:
+    """Inspect magic bytes; convert GIF/other Pillow-decodable formats to PNG, and reject invalid payloads."""
+    if not raw:
+        return None
+    if raw.startswith(b"\x89PNG"):
+        return "image/png", raw
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", raw
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp", raw
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            rgb = im.convert("RGB")
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            return "image/png", buf.getvalue()
+    except Exception:
+        return None
+
+
 def detect_image_mime_and_b64(image_data: Any) -> Optional[Tuple[str, str]]:
     """Normalize raw bytes, local data-dir file paths, or base64/data-URL strings into `(mime, b64)`."""
     if image_data is None:
         return None
     if isinstance(image_data, (bytes, bytearray)):
-        if not image_data:
+        res = _detect_mime_and_normalize_bytes(bytes(image_data))
+        if res is None:
             return None
-        mime = "image/png" if bytes(image_data).startswith(b"\x89PNG") else "image/jpeg"
-        return mime, base64.b64encode(bytes(image_data)).decode("ascii")
+        return res[0], base64.b64encode(res[1]).decode("ascii")
     if isinstance(image_data, Path) or (
         isinstance(image_data, str)
         and len(image_data) < 1024
@@ -41,15 +64,11 @@ def detect_image_mime_and_b64(image_data: Any) -> Optional[Tuple[str, str]]:
                     logger.warning("Refusing to read image outside data directories: %s", p)
                     return None
                 raw = p.read_bytes()
-                if not raw:
+                res = _detect_mime_and_normalize_bytes(raw)
+                if res is None:
+                    logger.warning("Refusing unreadable or unsupported image format at '%s'", p)
                     return None
-                ext = p.suffix.lower()
-                mime = (
-                    "image/png"
-                    if (ext == ".png" or raw.startswith(b"\x89PNG"))
-                    else ("image/webp" if ext == ".webp" else "image/jpeg")
-                )
-                return mime, base64.b64encode(raw).decode("ascii")
+                return res[0], base64.b64encode(res[1]).decode("ascii")
         except OSError:
             pass
     if isinstance(image_data, str) and image_data.strip():
@@ -181,7 +200,6 @@ async def execute_vision_call(
 
     temperature = float(kwargs.get("temperature", 0.1))
     timeout_cfg = httpx.Timeout(vlm.timeout, connect=20.0, write=30.0, pool=30.0)
-    url = vlm.resolve_endpoint_url(stream=False)
     headers = {"Content-Type": "application/json"}
 
     def _post_sync(req_url: str, payload: Dict[str, Any], hdrs: Dict[str, str]) -> httpx.Response:
@@ -195,6 +213,7 @@ async def execute_vision_call(
         return await asyncio.to_thread(_post_sync, req_url, payload, hdrs)
 
     try:
+        url = vlm.resolve_endpoint_url(stream=False)
         if vlm.is_openai_compatible:
             if LLMClient._is_valid_key(vlm.api_key):
                 headers["Authorization"] = f"Bearer {vlm.api_key}"
@@ -240,6 +259,9 @@ async def execute_vision_call(
             if is_local_ollama(vlm) and (vlm.reasoning_effort or "").lower() in ("off", "none"):
                 payload["think"] = False
             resp = await _post_vlm(url, payload, headers)
+            if "think" in payload and resp.status_code in (400, 422):
+                retry_payload = {k: v for k, v in payload.items() if k != "think"}
+                resp = await _post_vlm(url, retry_payload, headers)
             if resp.status_code >= 400:
                 logger.warning("OpenAI-compatible VLM HTTP %s: %s", resp.status_code, resp.text[:250])
                 return ""

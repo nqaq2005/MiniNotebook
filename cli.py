@@ -5,13 +5,14 @@ from datetime import date
 import json
 from pathlib import Path
 import sys
-from typing import Iterator, Optional
+from typing import Iterator, List, Optional, Tuple
 
 from src.agent.nodes import LLMClient
 from src.config import settings
 from src.evaluation.eval_pipeline import RAGEvaluator, build_dynamic_benchmark
 from src.indexing.citation_graph import CitationGraphStore
-from src.ingestion.pipeline import sanitize_local_paper_id, stable_local_paper_id
+from src.ingestion.arxiv_html_parser import is_arxiv_paper_id
+from src.ingestion.pipeline import allocate_local_paper_ids, sanitize_local_paper_id
 from src.models.schemas import PaperMetadata
 from src.rag_engines.lightrag_engine import VALID_LIGHTRAG_MODES, LightRAGEngine
 from src.storage.drive_sync import DriveSync
@@ -53,21 +54,28 @@ def _resolve_existing_arxiv_id_for_pdf(pdf_path: Path, citation_graph: CitationG
     return None
 
 
-def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore) -> None:
+def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore) -> List[Tuple[str, str]]:
     pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
     ingested_ids = citation_graph.get_ingested_paper_ids()
     all_pdfs = sorted(pdf_dir.glob("*.pdf"))
-    all_stems = [p.stem for p in all_pdfs]
+    sidecar = getattr(engine, "_sidecar", None)
+    src_map = dict(getattr(sidecar, "source_files_by_paper", {}) or {})
+    for pid in ingested_ids:
+        if pid not in src_map:
+            node = citation_graph.get_paper_node(pid) or {}
+            lpath = node.get("local_pdf_path")
+            if isinstance(lpath, str) and lpath.strip():
+                src_map[pid] = lpath.strip()
+    id_map = allocate_local_paper_ids(all_pdfs, existing_ids=ingested_ids, source_files_by_paper=src_map)
     candidates = [
-        (p, stable_local_paper_id(p.stem, all_stems))
+        (p, id_map[p])
         for p in all_pdfs
         if _resolve_existing_arxiv_id_for_pdf(p, citation_graph) is None
-        and stable_local_paper_id(p.stem, all_stems) not in ingested_ids
-        and sanitize_local_paper_id(p.stem) not in ingested_ids
+        and id_map[p] not in ingested_ids
     ]
     if not candidates:
         print(f"[*] All local PDFs in {pdf_dir} are already indexed in LightRAG!")
-        return
+        return []
     print(f"[*] Found {len(candidates)} unindexed PDF files. Syncing to LightRAG...")
     total_chunks, ok_count, skipped_count, failed = 0, 0, 0, []
     for pdf, pid in candidates:
@@ -92,6 +100,7 @@ def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore)
     print(f"[+] Indexed {ok_count}/{len(candidates)} papers ({total_chunks} chunks, {skipped_count} skipped) into LightRAG!")
     if failed:
         print(f"[!] {len(failed)} file(s) failed: {', '.join(name for name, _ in failed)}")
+    return failed
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -212,6 +221,18 @@ def main():
             pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
             pdfs = sorted(pdf_dir.glob("*.pdf"))
             all_stems = [p.stem for p in pdfs]
+            local_pdfs = [p for p in pdfs if _resolve_existing_arxiv_id_for_pdf(p, engine.citation_graph) is None]
+            sidecar = getattr(engine, "_sidecar", None)
+            src_map = dict(getattr(sidecar, "source_files_by_paper", {}) or {})
+            for p_id in engine.citation_graph.get_ingested_paper_ids():
+                if p_id not in src_map:
+                    node = engine.citation_graph.get_paper_node(p_id) or {}
+                    lp = node.get("local_pdf_path")
+                    if isinstance(lp, str) and lp.strip():
+                        src_map[p_id] = lp.strip()
+            local_id_map = allocate_local_paper_ids(
+                local_pdfs, existing_ids=engine.citation_graph.get_ingested_paper_ids(), source_files_by_paper=src_map
+            )
             total_chunks, ok_count, failed = 0, 0, []
             reindexed_ids = set()
             for pdf in pdfs:
@@ -251,7 +272,7 @@ def main():
                             engine.citation_graph.add_paper(paper)
                             engine.citation_graph.save()
                     else:
-                        pid = stable_local_paper_id(pdf.stem, all_stems)
+                        pid = local_id_map[pdf]
                         reindexed_ids.add(pid)
                         total_chunks += int(
                             (
@@ -266,11 +287,17 @@ def main():
                     failed.append((pdf.name, str(exc)))
                     print(f"  ✗ Failed '{pdf.name}': {exc}")
 
-            # Also reindex HTML-only / non-PDF ingested papers recorded in the citation graph
+            # Also reindex HTML-only ArXiv papers recorded in the citation graph (never send missing local PDFs to ArXiv)
             ingested_ids = sorted(engine.citation_graph.get_ingested_paper_ids() - reindexed_ids)
             for pid in ingested_ids:
                 try:
                     node = engine.citation_graph.get_paper_node(pid) or {}
+                    cats = list(node.get("categories") or [])
+                    if "local-pdf" in cats or not is_arxiv_paper_id(pid):
+                        msg = f"Local PDF for '{pid}' is missing on disk; skipped."
+                        failed.append((pid, msg))
+                        print(f"  ✗ {msg}")
+                        continue
                     with engine.citation_graph._lock:
                         refs = (
                             [str(v) for _, v in engine.citation_graph.graph.out_edges(pid)]
@@ -291,7 +318,7 @@ def main():
                         published_date=pub_date,
                         abstract="",
                         pdf_url=None,
-                        categories=list(node.get("categories") or ["arXiv"]),
+                        categories=cats or ["arXiv"],
                         citation_count=int(node.get("citation_count") or 0),
                         references=refs,
                         openalex_id=node.get("openalex_id"),
@@ -307,11 +334,15 @@ def main():
             if failed:
                 print(f"[!] {len(failed)} paper(s) failed: {', '.join(name for name, _ in failed)}")
         _flush_drive_or_exit(drive_sync)
+        if failed:
+            raise SystemExit(1)
 
     elif args.command == "sync-local":
         with _open_lightrag(notebook_id) as engine:
-            _sync_local_pdfs(engine, engine.citation_graph)
+            sync_failed = _sync_local_pdfs(engine, engine.citation_graph)
         _flush_drive_or_exit(drive_sync)
+        if sync_failed:
+            raise SystemExit(1)
 
     elif args.command == "ask":
         lang = getattr(args, "language", "vi")

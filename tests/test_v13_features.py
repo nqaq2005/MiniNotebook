@@ -233,6 +233,8 @@ def test_async_ingest_and_upload_job_endpoints(monkeypatch, tmp_path):
 
     # 3. Async upload propagates ImportError as failed job with status_code 503 and rolls back file
     def _raise_import(pdf_path, title=None):
+        p = Path(pdf_path)
+        assert p.exists() and p.read_bytes().startswith(b"%PDF-1.4")
         raise ImportError("No module named 'lightrag'")
 
     monkeypatch.setattr(srv.lightrag_engine, "ingest_local_pdf", _raise_import)

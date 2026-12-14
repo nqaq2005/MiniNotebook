@@ -58,6 +58,7 @@ def test_shared_loop_across_notebooks_and_distinct_workspace(tmp_path: Path, mon
     monkeypatch.setitem(sys.modules, "lightrag.kg", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "lightrag.kg.shared_storage", SimpleNamespace(initialize_pipeline_status=lambda: asyncio.sleep(0)))
 
+    monkeypatch.setattr(settings, "lightrag_llm_timeout", 0)
     e_def = LightRAGEngine(
         working_dir=tmp_path / "def",
         embedder=HashingEmbedder(dimension=32),

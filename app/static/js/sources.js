@@ -34,6 +34,7 @@ export function renderSourcesList() {
     return;
   }
 
+  const curNb = window.globalState?.currentNotebookId || 'default';
   const chunkUnit = t('đoạn'), delLabel = t('Xóa nguồn');
   container.innerHTML = filtered.map(p => `
     <div data-src-inspect="${escapeAttr(p.paper_id)}" class="src-row">
@@ -42,11 +43,11 @@ export function renderSourcesList() {
         <div class="src-title-tooltip text-[13px] t-strong leading-snug line-clamp-2" data-tooltip="${escapeHtml(p.title)}" tabindex="0">${escapeHtml(p.title)}</div>
         <div class="text-[11px] t-faint font-mono mt-0.5 truncate">${escapeHtml(p.paper_id)} • ${p.chunk_count} ${chunkUnit}</div>
       </div>
-      <button data-src-delete="${escapeAttr(p.paper_id)}" aria-label="${delLabel}" data-tooltip="${delLabel}" class="src-del icon-btn sm shrink-0 hover:!text-[color:var(--danger)]">✕</button>
+      <button type="button" data-src-delete="${escapeAttr(p.paper_id)}" data-src-nb="${escapeAttr(curNb)}" aria-label="${delLabel}" data-tooltip="${delLabel}" class="src-del icon-btn sm shrink-0 hover:!text-[color:var(--danger)]">✕</button>
     </div>`).join('');
 
   container.querySelectorAll('[data-src-inspect]').forEach(row => row.addEventListener('click', () => inspectSourcePaper(row.dataset.srcInspect)));
-  container.querySelectorAll('[data-src-delete]').forEach(btn => btn.addEventListener('click', ev => { ev.stopPropagation(); deletePaper(btn.dataset.srcDelete); }));
+  container.querySelectorAll('[data-src-delete]').forEach(btn => btn.addEventListener('click', ev => { ev.stopPropagation(); deletePaper(btn.dataset.srcDelete, btn.dataset.srcNb); }));
 }
 
 export function inspectSourcePaper(paperId) {
@@ -152,13 +153,14 @@ export async function uploadLocalPdf() {
   }
 }
 
-export async function deletePaper(paperId) {
+export async function deletePaper(paperId, notebookId = null) {
+  const targetNb = notebookId || window.globalState?.currentNotebookId || 'default';
   const promptMsg = window.currentLanguage === 'en'
     ? `Delete source "${paperId}" and its indexed chunks?`
     : `Bạn có chắc muốn xóa nguồn "${paperId}" và toàn bộ dữ liệu đã lập chỉ mục?`;
   if (!confirm(promptMsg)) return;
   try {
-    await Api.deletePaper(paperId);
+    await Api.deletePaper(paperId, targetNb);
   } catch (e) {
     console.error('Lỗi khi xóa bài báo:', e);
     alert(`${t('Lỗi')}: ${_formatFetchError(e)}`);

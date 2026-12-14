@@ -196,11 +196,15 @@ def test_bug16_chunker_overlap_guard_and_pdf_cache_validation(monkeypatch, tmp_p
     assert all(len(c) <= 50 for c in chunks)
 
     fetcher = ArxivFetcher(download_dir=tmp_path)
-    monkeypatch.setattr(fetcher, "_fetch_pdf_bytes", lambda url: (_ for _ in ()).throw(RuntimeError("network disabled")))
+    monkeypatch.setattr(
+        fetcher,
+        "_fetch_pdf_bytes",
+        lambda client, url: (_ for _ in ()).throw(RuntimeError("network disabled")),
+    )
     bad_cache = tmp_path / "9999.00001.pdf"
     bad_cache.write_text("<html>Rate limited</html>", encoding="utf-8")
     paper = PaperMetadata(paper_id="9999.00001", title="Bad Cache", pdf_url="http://127.0.0.1:1/fail.pdf")
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="network disabled"):
         fetcher.download_pdf(paper)
     assert not bad_cache.exists()
 
@@ -857,16 +861,32 @@ def test_poc_v5_chunker_word_boundaries_and_no_lost_words():
 # --- v6 Colab / GPU / LightRAG / Qwen3-VL Runtime Fixes ---
 
 
-def test_config_sets_tf_onednn_suppression(monkeypatch):
-    import importlib
+def test_config_sets_tf_onednn_suppression(tmp_path: Path):
     import os
-    import src.config as cfg_mod
+    import subprocess
+    import sys
 
-    monkeypatch.delenv("TF_ENABLE_ONEDNN_OPTS", raising=False)
-    monkeypatch.delenv("TF_CPP_MIN_LOG_LEVEL", raising=False)
-    importlib.reload(cfg_mod)
-    assert os.environ.get("TF_ENABLE_ONEDNN_OPTS") == "0"
-    assert os.environ.get("TF_CPP_MIN_LOG_LEVEL") == "3"
+    env = dict(os.environ)
+    env.pop("TF_ENABLE_ONEDNN_OPTS", None)
+    env.pop("TF_CPP_MIN_LOG_LEVEL", None)
+    env["DATA_DIR"] = str(tmp_path)
+    env["RAW_PDF_DIR"] = str(tmp_path / "raw_pdfs")
+    env["PARSED_MD_DIR"] = str(tmp_path / "parsed_md")
+    env["MODELS_CACHE_DIR"] = str(tmp_path / "models_cache")
+    env["CITATION_GRAPH_PATH"] = str(tmp_path / "citation_graph" / "graph.json")
+    env["LIGHTRAG_WORKING_DIR"] = str(tmp_path / "lightrag_storage")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, src.config; print(os.environ.get('TF_ENABLE_ONEDNN_OPTS'), os.environ.get('TF_CPP_MIN_LOG_LEVEL'))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "0 3"
 
 
 def test_ollama_qwen3_reasoning_off_sends_think_false_and_no_think_with_400_retry():

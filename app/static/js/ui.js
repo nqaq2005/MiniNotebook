@@ -180,22 +180,27 @@ function updateLlmStatusBadge() {
   const badge = _el('llm-status-badge'), dot = _el('llm-dot');
   if (!badge || !dot) return;
   const serverCfg = window.globalState?.serverConfig || {};
-  const prov = _el('cfg-provider')?.value || serverCfg.llm_provider || 'gemini';
-  const model = (_el('cfg-model')?.value || serverCfg.llm_model || '').trim();
-  const baseUrl = (_el('cfg-base-url')?.value || serverCfg.llm_base_url || '').trim();
-  const apiKey = (_el('cfg-api-key')?.value || '').trim();
+  const hasInputs = Boolean(_el('cfg-provider'));
+  const activeCfg = hasInputs ? getActiveLlmConfig() : {};
+  const prov = hasInputs ? activeCfg.llm_provider : (serverCfg.llm_provider || 'gemini');
+  const model = (hasInputs ? (activeCfg.llm_model || '') : (serverCfg.llm_model || '')).trim();
+  const baseUrl = hasInputs
+    ? (activeCfg.llm_base_url === null ? (serverCfg.llm_base_url || '') : (activeCfg.llm_base_url || ''))
+    : (serverCfg.llm_base_url || '').trim();
+  const apiKey = (hasInputs ? (activeCfg.api_key || '') : '').trim();
   const clientConfigured = Boolean(
     prov === 'ollama' ||
     (prov === 'custom' && baseUrl) ||
     apiKey ||
-    (serverCfg.llm_configured && prov === (serverCfg.llm_provider || 'gemini'))
+    (serverCfg.llm_configured && prov === (serverCfg.llm_provider || 'gemini') && prov !== 'custom') ||
+    (serverCfg.llm_configured && prov === 'custom' && serverCfg.llm_provider === 'custom' && baseUrl)
   );
   const provLabel = _PROVIDER_LABELS[prov] || prov;
   const chip = badge.closest('button, .chip');
   if (clientConfigured) {
     dot.style.background = 'var(--ok)';
     dot.style.boxShadow = '0 0 8px var(--ok)';
-    const modelShort = (model || serverCfg.llm_model || '').replace(/^hf\.co\/unsloth\//i, '').replace(/^hf\.co\//i, '');
+    const modelShort = (model || (prov === serverCfg.llm_provider ? serverCfg.llm_model : '') || '').replace(/^hf\.co\/unsloth\//i, '').replace(/^hf\.co\//i, '');
     badge.textContent = modelShort ? `${provLabel} • ${modelShort}` : provLabel;
     if (chip) chip.setAttribute('data-tooltip', `${provLabel}${model ? ` (${model})` : ''}${baseUrl ? ` • ${baseUrl}` : ''}`);
   } else {

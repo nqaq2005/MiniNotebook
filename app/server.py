@@ -1,6 +1,6 @@
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 import hashlib
 import hmac
@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -32,7 +32,7 @@ from src.models.schemas import ChatTurn, PaperMetadata
 from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.reranker import CrossEncoderReranker
 from src.storage.drive_sync import DriveSync
-from src.storage.notebook_manager import NotebookManager, NotebookWorkspace, validate_notebook_id
+from src.storage.notebook_manager import DEFAULT_NOTEBOOK_ID, NotebookManager, NotebookWorkspace, validate_notebook_id
 
 drive_sync: Optional[DriveSync] = DriveSync.from_settings()
 active_engine: str = "lightrag"
@@ -45,7 +45,7 @@ notebook_manager = NotebookManager(
     shared_reranker=shared_reranker,
 )
 _upload_file_lock = threading.Lock()
-_active_upload_refs: Dict[Path, int] = {}
+_upload_records: Dict[Path, Dict[str, Any]] = {}
 
 if drive_sync is not None:
     drive_sync.register_lock("citation_graph", citation_graph._lock)
@@ -76,12 +76,33 @@ class _BackgroundJobManager:
 
     def __init__(self, max_workers: int = 2) -> None:
         self._lock = threading.Lock()
+        self._sync_cond = threading.Condition(self._lock)
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._futures: Dict[str, Future[Any]] = {}
         self._cancel_cleanups: Dict[str, Callable[[], None]] = {}
         self._deleting_notebooks: Set[str] = set()
+        self._active_sync_ops: Dict[str, int] = {}
         self._accepting: bool = True
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="mininotebook-job")
+
+    @contextmanager
+    def track_sync_op(self, notebook_id: str) -> Iterator[None]:
+        with self._lock:
+            if not self._accepting:
+                raise HTTPException(status_code=503, detail="Server is shutting down; not accepting requests.")
+            if notebook_id in self._deleting_notebooks:
+                raise HTTPException(status_code=409, detail=f"Notebook '{notebook_id}' is being deleted.")
+            self._active_sync_ops[notebook_id] = self._active_sync_ops.get(notebook_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                rem = max(0, self._active_sync_ops.get(notebook_id, 0) - 1)
+                if rem == 0:
+                    self._active_sync_ops.pop(notebook_id, None)
+                else:
+                    self._active_sync_ops[notebook_id] = rem
+                self._sync_cond.notify_all()
 
     def _prune_locked(self) -> None:
         if len(self._jobs) <= self.MAX_HISTORY:
@@ -127,20 +148,6 @@ class _BackgroundJobManager:
             "error": None,
             "status_code": None,
         }
-        with self._lock:
-            if not self._accepting:
-                raise HTTPException(status_code=503, detail="Server is shutting down; not accepting new jobs.")
-            if notebook_id in self._deleting_notebooks:
-                raise HTTPException(status_code=409, detail=f"Notebook '{notebook_id}' is being deleted.")
-            active_count = sum(1 for j in self._jobs.values() if j["status"] in ("queued", "running"))
-            if active_count >= self.MAX_PENDING:
-                raise HTTPException(status_code=429, detail="Too many pending background jobs; please retry shortly.")
-            self._jobs[job_id] = record
-            if on_cancel is not None:
-                self._cancel_cleanups[job_id] = on_cancel
-            self._prune_locked()
-            snapshot = dict(record)
-
         def _worker() -> None:
             with self._lock:
                 if not self._accepting or notebook_id in self._deleting_notebooks or self._jobs.get(job_id, {}).get("status") == "failed":
@@ -200,8 +207,20 @@ class _BackgroundJobManager:
                     self._jobs[job_id]["status_code"] = 500
                     self._jobs[job_id]["updated_at"] = time.time()
 
-        fut = self._executor.submit(_worker)
         with self._lock:
+            if not self._accepting:
+                raise HTTPException(status_code=503, detail="Server is shutting down; not accepting new jobs.")
+            if notebook_id in self._deleting_notebooks:
+                raise HTTPException(status_code=409, detail=f"Notebook '{notebook_id}' is being deleted.")
+            active_count = sum(1 for j in self._jobs.values() if j["status"] in ("queued", "running"))
+            if active_count >= self.MAX_PENDING:
+                raise HTTPException(status_code=429, detail="Too many pending background jobs; please retry shortly.")
+            self._jobs[job_id] = record
+            if on_cancel is not None:
+                self._cancel_cleanups[job_id] = on_cancel
+            self._prune_locked()
+            snapshot = dict(record)
+            fut = self._executor.submit(_worker)
             self._futures[job_id] = fut
         return snapshot
 
@@ -226,6 +245,7 @@ class _BackgroundJobManager:
         return items
 
     def begin_notebook_delete(self, notebook_id: str, timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + max(0.1, float(timeout))
         with self._lock:
             self._deleting_notebooks.add(notebook_id)
             to_wait: List[Future[Any]] = []
@@ -250,7 +270,20 @@ class _BackgroundJobManager:
                 elif not fut.done():
                     to_wait.append(fut)
         if to_wait:
-            futures_wait(to_wait, timeout=timeout)
+            futures_wait(to_wait, timeout=max(0.05, deadline - time.monotonic()))
+        with self._lock:
+            while self._active_sync_ops.get(notebook_id, 0) > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._sync_cond.wait(timeout=rem)
+            still_running = any(not f.done() for f in to_wait) or self._active_sync_ops.get(notebook_id, 0) > 0
+            if still_running:
+                self._deleting_notebooks.discard(notebook_id)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Notebook '{notebook_id}' still has active jobs running; please retry deletion shortly.",
+                )
 
     def end_notebook_delete(self, notebook_id: str) -> None:
         with self._lock:
@@ -554,12 +587,14 @@ def _save_uploaded_pdf(file: UploadFile, raw_pdf_dir: Optional[Path] = None) -> 
         save_path = target_dir / f"{base_stem}.pdf"
         if save_path.exists():
             if _file_sha256_matches(save_path, len(content), digest):
-                _active_upload_refs[save_path] = _active_upload_refs.get(save_path, 0) + 1
+                rec = _upload_records.setdefault(save_path, {"refs": 0, "created_new": False, "committed": True})
+                rec["refs"] += 1
                 return save_path, False
             save_path = target_dir / f"{base_stem}_{digest[:6]}.pdf"
             if save_path.exists():
                 if _file_sha256_matches(save_path, len(content), digest):
-                    _active_upload_refs[save_path] = _active_upload_refs.get(save_path, 0) + 1
+                    rec = _upload_records.setdefault(save_path, {"refs": 0, "created_new": False, "committed": True})
+                    rec["refs"] += 1
                     return save_path, False
                 idx = 1
                 while True:
@@ -568,34 +603,42 @@ def _save_uploaded_pdf(file: UploadFile, raw_pdf_dir: Optional[Path] = None) -> 
                         save_path = cand
                         break
                     if _file_sha256_matches(cand, len(content), digest):
-                        _active_upload_refs[cand] = _active_upload_refs.get(cand, 0) + 1
+                        rec = _upload_records.setdefault(cand, {"refs": 0, "created_new": False, "committed": True})
+                        rec["refs"] += 1
                         return cand, False
                     idx += 1
         save_path.write_bytes(content)
-        _active_upload_refs[save_path] = _active_upload_refs.get(save_path, 0) + 1
+        _upload_records[save_path] = {"refs": 1, "created_new": True, "committed": False}
         return save_path, True
 
 
-def _release_upload_ref(save_path: Path) -> int:
+def _commit_upload_ref(save_path: Path) -> None:
     with _upload_file_lock:
-        rem = max(0, _active_upload_refs.get(save_path, 0) - 1)
-        if rem == 0:
-            _active_upload_refs.pop(save_path, None)
-        else:
-            _active_upload_refs[save_path] = rem
-        return rem
+        rec = _upload_records.get(save_path)
+        if rec is None:
+            return
+        rec["committed"] = True
+        rec["refs"] = max(0, int(rec.get("refs", 0)) - 1)
+        if rec["refs"] == 0:
+            _upload_records.pop(save_path, None)
 
 
-def _rollback_uploaded_pdf(save_path: Path, created_new: bool) -> None:
-    rem = _release_upload_ref(save_path)
-    if not created_new or rem > 0:
-        return
-    try:
-        with _upload_file_lock:
-            if _active_upload_refs.get(save_path, 0) == 0 and save_path.exists():
+def _rollback_uploaded_pdf(save_path: Path, _created_new: bool = False) -> None:
+    with _upload_file_lock:
+        rec = _upload_records.get(save_path)
+        if rec is None:
+            return
+        rem = max(0, int(rec.get("refs", 0)) - 1)
+        rec["refs"] = rem
+        if rem > 0:
+            return
+        should_unlink = bool(rec.get("created_new") and not rec.get("committed"))
+        _upload_records.pop(save_path, None)
+        if should_unlink and save_path.exists():
+            try:
                 save_path.unlink()
-    except OSError:
-        pass
+            except OSError:
+                pass
 
 
 @app.get("/healthz")
@@ -643,6 +686,10 @@ def delete_notebook(notebook_id: str):
         nb_id = validate_notebook_id(notebook_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if nb_id == DEFAULT_NOTEBOOK_ID:
+        raise HTTPException(status_code=400, detail="Cannot delete the default notebook.")
+    if not any(n.get("notebook_id") == nb_id for n in notebook_manager.list_notebooks()):
+        raise HTTPException(status_code=404, detail=f"Notebook '{nb_id}' not found.")
     job_manager.begin_notebook_delete(nb_id)
     try:
         res = notebook_manager.delete_notebook(notebook_id=nb_id)
@@ -708,12 +755,13 @@ def ingest_papers(req: IngestRequest, request: Request):
         reasoning_effort=req.reasoning_effort,
     )
     try:
-        kwargs: Dict[str, Any] = {"query": query, "max_papers": max(1, min(req.max_papers, 10))}
-        if override_llm is not None:
-            kwargs["llm_client"] = override_llm
-        stats = ws.engine.ingest_topic(**kwargs)
-        _trigger_drive_sync()
-        return stats
+        with job_manager.track_sync_op(ws.notebook_id):
+            kwargs: Dict[str, Any] = {"query": query, "max_papers": max(1, min(req.max_papers, 10))}
+            if override_llm is not None:
+                kwargs["llm_client"] = override_llm
+            stats = ws.engine.ingest_topic(**kwargs)
+            _trigger_drive_sync()
+            return stats
     except HTTPException:
         raise
     except ImportError as exc:
@@ -776,28 +824,29 @@ def upload_pdf(
         api_key=api_key,
         reasoning_effort=reasoning_effort,
     )
-    save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
-    clean_title = title.strip() if title and title.strip() else None
-    try:
-        kwargs: Dict[str, Any] = {"pdf_path": save_path, "title": clean_title}
-        if override_llm is not None:
-            kwargs["llm_client"] = override_llm
-        info = ws.engine.ingest_local_pdf(**kwargs)
-    except Exception as exc:
-        _rollback_uploaded_pdf(save_path, created_new)
-        if isinstance(exc, HTTPException):
-            raise
-        if isinstance(exc, ImportError):
-            raise HTTPException(
-                status_code=503,
-                detail=f"Thiếu thư viện Graph-RAG ({exc}). Cài đặt: pip install lightrag-hku raganything numpy",
-            ) from exc
-        if isinstance(exc, ValueError):
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}") from exc
-    _release_upload_ref(save_path)
-    _trigger_drive_sync()
-    return info
+    with job_manager.track_sync_op(ws.notebook_id):
+        save_path, created_new = _save_uploaded_pdf(file, raw_pdf_dir=ws.raw_pdf_dir)
+        clean_title = title.strip() if title and title.strip() else None
+        try:
+            kwargs: Dict[str, Any] = {"pdf_path": save_path, "title": clean_title}
+            if override_llm is not None:
+                kwargs["llm_client"] = override_llm
+            info = ws.engine.ingest_local_pdf(**kwargs)
+        except Exception as exc:
+            _rollback_uploaded_pdf(save_path, created_new)
+            if isinstance(exc, HTTPException):
+                raise
+            if isinstance(exc, ImportError):
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Thiếu thư viện Graph-RAG ({exc}). Cài đặt: pip install lightrag-hku raganything numpy",
+                ) from exc
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {exc}") from exc
+        _commit_upload_ref(save_path)
+        _trigger_drive_sync()
+        return info
 
 
 @app.post("/api/upload/async", status_code=202)
@@ -833,17 +882,21 @@ def upload_pdf_async(
         except Exception:
             _rollback_uploaded_pdf(save_path, created_new)
             raise
-        _release_upload_ref(save_path)
+        _commit_upload_ref(save_path)
         _trigger_drive_sync()
         return info
 
-    return job_manager.submit(
-        kind="upload",
-        stage=f"Đang phân tích & lập chỉ mục '{save_path.name}'...",
-        fn=_run,
-        notebook_id=ws.notebook_id,
-        on_cancel=lambda: _rollback_uploaded_pdf(save_path, created_new),
-    )
+    try:
+        return job_manager.submit(
+            kind="upload",
+            stage=f"Đang phân tích & lập chỉ mục '{save_path.name}'...",
+            fn=_run,
+            notebook_id=ws.notebook_id,
+            on_cancel=lambda: _rollback_uploaded_pdf(save_path, created_new),
+        )
+    except Exception:
+        _rollback_uploaded_pdf(save_path, created_new)
+        raise
 
 
 @app.get("/api/jobs")
@@ -877,7 +930,8 @@ def delete_paper(paper_id: str, request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not _paper_exists(paper_id, ws=ws):
         raise HTTPException(status_code=404, detail=f"Paper '{paper_id}' not found.")
-    removed_chunks = ws.engine.delete_paper(paper_id)
+    with job_manager.track_sync_op(ws.notebook_id):
+        removed_chunks = ws.engine.delete_paper(paper_id)
     _trigger_drive_sync()
     return {"paper_id": paper_id, "removed_chunks": removed_chunks}
 

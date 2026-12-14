@@ -63,7 +63,7 @@ docker exec -it mininotebook_ollama ollama pull hf.co/unsloth/Qwen3-4B-GGUF:Q4_K
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d --build
 ```
 
-*(Nếu dùng Ollama cài trực tiếp trên máy host, hãy khởi chạy Ollama với `OLLAMA_CONTEXT_LENGTH=16384` và đặt `LLM_BASE_URL=http://host.docker.internal:11434/v1` trong `.env`.)*
+*(Nếu dùng Ollama cài trực tiếp trên máy host, hãy khởi chạy Ollama với `OLLAMA_CONTEXT_LENGTH=16384` và đặt `LLM_BASE_URL=http://host.docker.internal:11434/v1` trong `.env`. Trên Linux, Ollama mặc định chỉ lắng nghe `127.0.0.1:11434`, nên cần đặt thêm `OLLAMA_HOST=<địa_chỉ_bridge_Docker>` — vd `172.17.0.1:11434`, tránh mở `0.0.0.0` trên mạng công cộng — để container Docker kết nối được tới host.)*
 
 Sau khi khởi động, truy cập các địa chỉ sau:
 

@@ -28,16 +28,44 @@ class _ThinkTagRouter:
 
     OPEN, CLOSE = "<think>", "</think>"
 
-    def __init__(self, start_in_thinking: bool = False) -> None:
+    def __init__(self, start_in_thinking: bool = False, defer_stray_close: bool = False) -> None:
         self.in_think = start_in_thinking
+        self._awaiting_framing = (not start_in_thinking) and defer_stray_close
         self.buf = ""
 
     def _channel(self) -> str:
         return "thinking" if self.in_think else "token"
 
+    def disable_stray_close(self) -> List[StreamEvent]:
+        """Cancel deferred stray-</think> detection (e.g., once a separate reasoning field is seen)."""
+        if not self._awaiting_framing:
+            return []
+        self._awaiting_framing = False
+        if not self.buf:
+            return []
+        pending = self.buf
+        self.buf = ""
+        return self.feed(pending)
+
     def feed(self, text: str) -> List[StreamEvent]:
         self.buf += text
         out: List[StreamEvent] = []
+        if self._awaiting_framing:
+            open_idx = self.buf.find(self.OPEN)
+            close_idx = self.buf.find(self.CLOSE)
+            if close_idx >= 0 and (open_idx < 0 or close_idx < open_idx):
+                self._awaiting_framing = False
+                if close_idx > 0:
+                    out.append(("thinking", self.buf[:close_idx]))
+                self.buf = self.buf[close_idx + len(self.CLOSE):]
+            elif open_idx >= 0:
+                self._awaiting_framing = False
+                if open_idx > 0:
+                    out.append(("token", self.buf[:open_idx]))
+                self.buf = self.buf[open_idx + len(self.OPEN):]
+                self.in_think = True
+            else:
+                return out
         while self.buf:
             if self.in_think:
                 idx = self.buf.find(self.CLOSE)
@@ -80,8 +108,13 @@ class _ThinkTagRouter:
 
     def flush(self) -> List[StreamEvent]:
         if not self.buf:
+            self._awaiting_framing = False
             return []
-        out = [(self._channel(), self.buf)]
+        if self._awaiting_framing:
+            self._awaiting_framing = False
+            out = [("token", self.buf)]
+        else:
+            out = [(self._channel(), self.buf)]
         self.buf = ""
         return out
 
@@ -403,10 +436,10 @@ class LLMClient:
             payload["think"] = False
             sent_think_off = True
 
-        start_in_thinking = bool(is_ollama and sent_reasoning and ("qwen3" in self.model_name.lower() or "deepseek" in self.model_name.lower()))
+        defer_stray_close = bool(is_ollama and sent_reasoning and ("qwen3" in self.model_name.lower() or "deepseek" in self.model_name.lower()))
 
         def _do_stream(req_payload: Dict) -> Iterator[StreamEvent]:
-            router = _ThinkTagRouter(start_in_thinking=start_in_thinking)
+            router = _ThinkTagRouter(start_in_thinking=False, defer_stray_close=defer_stray_close)
             with client.stream("POST", url, json=req_payload, headers=headers) as resp:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")[:300]
@@ -421,6 +454,7 @@ class LLMClient:
                     msg = choice.get("message", {}) or {}
                     reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
                     if reasoning:
+                        yield from router.disable_stray_close()
                         yield ("thinking", reasoning)
                     for ev in router.feed(msg.get("content") or choice.get("text") or ""):
                         yield ev
@@ -440,9 +474,10 @@ class LLMClient:
                     if not choices:
                         continue
                     delta = choices[0].get("delta") or {}
-                    # vLLM / DeepSeek use `reasoning_content`, OpenRouter uses `reasoning`
+                    # vLLM / DeepSeek use `reasoning_content`, OpenRouter/Ollama use `reasoning`
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                     if reasoning:
+                        yield from router.disable_stray_close()
                         yield ("thinking", reasoning)
                     content = delta.get("content") or ""
                     if content:
@@ -603,15 +638,25 @@ NON_CITATION_PREFIXES = {
 
 
 def extract_citation_spans(text: str) -> List[Tuple[int, int, str]]:
-    """Extract top-level `[...]` spans (supporting nested brackets like `[3.2 [CLS]]`) on single lines."""
+    """Extract top-level `[...]` spans (supporting nested brackets and soft line breaks, resetting on blank lines)."""
     spans: List[Tuple[int, int, str]] = []
     depth = 0
     start = -1
-    for i, ch in enumerate(text or ""):
+    s = text or ""
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
         if ch == "\n":
-            depth = 0
-            start = -1
-            continue
+            # Reset only across blank-line paragraph boundaries so soft wraps inside `[id: sec,\np.1]` still parse
+            j = i + 1
+            while j < n and s[j] in (" ", "\t"):
+                j += 1
+            if j < n and s[j] == "\n":
+                depth = 0
+                start = -1
+                i = j + 1
+                continue
         if ch == "[":
             if depth == 0:
                 start = i
@@ -619,8 +664,9 @@ def extract_citation_spans(text: str) -> List[Tuple[int, int, str]]:
         elif ch == "]" and depth > 0:
             depth -= 1
             if depth == 0 and start >= 0:
-                spans.append((start, i + 1, text[start + 1 : i]))
+                spans.append((start, i + 1, " ".join(s[start + 1 : i].split())))
                 start = -1
+        i += 1
     return spans
 
 
@@ -741,6 +787,9 @@ class AgentNodes:
         "versus", "between", "paper", "papers", "method", "methods", "model", "models",
         "approach", "results", "architecture", "system", "framework", "table", "figure",
         "section", "abstract", "introduction", "conclusion", "experiments", "user", "assistant",
+        "can", "could", "would", "should", "will", "may", "might", "must", "please",
+        "tell", "explain", "describe", "show", "list", "give", "does", "did", "are", "is",
+        "was", "were", "have", "has", "had", "yes", "no", "hey", "hi",
         "của", "các", "những", "trong", "cho", "với", "như", "thế", "nào", "phương", "pháp",
     }
 
@@ -786,7 +835,15 @@ class AgentNodes:
                 t for t in reversed(history) if t.role != "user"
             ]
             for turn in ordered_turns:
-                ents = _extract_entities(turn.content)
+                # Prefer entities inside explicit comparison clauses (e.g. "compare X vs Y" / "between X and Y")
+                comp_m = re.search(
+                    r"(?:\bcompare\b|\bcomparing\b|\bbetween\b|\bso sánh\b)(.+)",
+                    strip_citation_spans(turn.content),
+                    re.IGNORECASE,
+                )
+                ents = _extract_entities(comp_m.group(1)) if comp_m else []
+                if len(ents) < 2:
+                    ents = _extract_entities(turn.content)
                 if len(ents) >= 2:
                     anchors.append(ents[0] if prefer_first else ents[1])
                     break

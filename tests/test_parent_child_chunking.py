@@ -1,10 +1,12 @@
 from pathlib import Path
 
+from src.agent.nodes import LLMClient
 from src.indexing.citation_graph import CitationGraphStore
 from src.indexing.vector_store import HashingEmbedder
 from src.ingestion.chunker import SectionAwareChunker
 from src.models.schemas import PaperMetadata
 from src.rag_engines.lightrag_engine import LightRAGEngine
+from src.retrieval.reranker import CrossEncoderReranker
 
 
 def test_hierarchical_breadcrumbs_and_parent_child_chunking():
@@ -88,7 +90,9 @@ def test_lightrag_parent_child_reduces_llm_docs_and_expands_on_retrieval(tmp_pat
     engine = LightRAGEngine(
         working_dir=tmp_path / "lr",
         embedder=HashingEmbedder(),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
         citation_graph=CitationGraphStore(graph_path=tmp_path / "g.json"),
+        llm_client=LLMClient(provider="gemini", api_key=""),
         lightrag_instance=fake_lr,
         chunker=SectionAwareChunker(chunking_mode="parent_child", parent_max_chars=3000, child_max_chars=800, overlap_chars=100),
     )

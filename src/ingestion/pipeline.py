@@ -21,15 +21,102 @@ def sanitize_local_paper_id(stem: str) -> str:
     return cleaned
 
 
-def stable_local_paper_id(stem: str, colliding_stems: Optional[Collection[str]] = None) -> str:
-    """Return a safe paper ID, disambiguating distinct raw stems (e.g. `a+b` vs `a_b`) deterministically."""
+def stable_local_paper_id(
+    stem: str,
+    colliding_stems: Optional[Collection[str]] = None,
+    reserved_ids: Optional[Collection[str]] = None,
+) -> str:
+    """Return a safe paper ID, disambiguating distinct raw stems without colliding with plain IDs."""
     base = sanitize_local_paper_id(stem)
-    if colliding_stems:
-        others = [s for s in colliding_stems if s != stem and sanitize_local_paper_id(s) == base]
-        if others:
-            digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:6]
-            return f"{base}_{digest}"
+    reserved = set(reserved_ids or ())
+    others = [s for s in (colliding_stems or ()) if s != stem and sanitize_local_paper_id(s) == base]
+    if others or base in reserved:
+        if colliding_stems:
+            for s in colliding_stems:
+                if s != stem and not any(o != s and sanitize_local_paper_id(o) == sanitize_local_paper_id(s) for o in colliding_stems):
+                    reserved.add(sanitize_local_paper_id(s))
+        digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()
+        cand = f"{base}_{digest[:6]}"
+        ext_len = 8
+        while cand in reserved and ext_len <= len(digest):
+            cand = f"{base}_{digest[:ext_len]}"
+            ext_len += 2
+        return cand
     return base
+
+
+def allocate_local_paper_ids(
+    pdf_paths: Collection[Path],
+    existing_ids: Collection[str] = (),
+    source_files_by_paper: Optional[Dict[str, str]] = None,
+) -> Dict[Path, str]:
+    """Deterministically assign paper IDs to local PDFs, preserving existing `source_file` ownership."""
+    assigned: Dict[Path, str] = {}
+    used: set[str] = set(existing_ids)
+    paths = sorted(Path(p) for p in pdf_paths)
+
+    src_map = source_files_by_paper or {}
+    path_by_resolved: Dict[Path, str] = {}
+    for pid, spath in src_map.items():
+        if spath:
+            try:
+                path_by_resolved[Path(spath).resolve()] = pid
+            except OSError:
+                pass
+
+    unmatched: List[Path] = []
+    for p in paths:
+        try:
+            owner_pid = path_by_resolved.get(p.resolve())
+        except OSError:
+            owner_pid = None
+        if owner_pid is not None:
+            assigned[p] = owner_pid
+            used.add(owner_pid)
+        else:
+            unmatched.append(p)
+
+    # Backwards compatibility: match exact normalized IDs not claimed by a different recorded source_file
+    still_new: List[Path] = []
+    base_counts: Dict[str, int] = {}
+    for p in unmatched:
+        b = sanitize_local_paper_id(p.stem)
+        base_counts[b] = base_counts.get(b, 0) + 1
+
+    for p in unmatched:
+        b = sanitize_local_paper_id(p.stem)
+        recorded_owner_src = src_map.get(b)
+        if b in existing_ids and not recorded_owner_src:
+            assigned[p] = b
+            used.add(b)
+        else:
+            still_new.append(p)
+
+    # Reserve unique plain bases of remaining new files so generated hashes never steal another file's plain ID
+    reserved_plain = set(used)
+    for p in still_new:
+        b = sanitize_local_paper_id(p.stem)
+        if b not in used and base_counts.get(b, 0) == 1:
+            reserved_plain.add(b)
+
+    for p in still_new:
+        b = sanitize_local_paper_id(p.stem)
+        if b not in used and base_counts.get(b, 0) == 1:
+            cand = b
+        else:
+            digest = hashlib.sha256(p.stem.encode("utf-8")).hexdigest()
+            cand = f"{b}_{digest[:6]}"
+            ext_len = 8
+            while cand in reserved_plain or cand in used:
+                if ext_len <= len(digest):
+                    cand = f"{b}_{digest[:ext_len]}"
+                    ext_len += 2
+                else:
+                    cand = f"{b}_{digest}_{len(used)}"
+        assigned[p] = cand
+        used.add(cand)
+        reserved_plain.add(cand)
+    return assigned
 
 
 def infer_pdf_title(

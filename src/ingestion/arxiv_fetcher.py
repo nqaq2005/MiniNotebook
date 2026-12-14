@@ -56,7 +56,7 @@ class ArxivFetcher:
             cleaned = cleaned[:-4]
         elif lower.endswith(".html"):
             cleaned = cleaned[:-5]
-        cleaned = re.sub(r"v\d+$", "", cleaned)
+        cleaned = re.sub(r"v\d+$", "", cleaned, flags=re.IGNORECASE)
         return cleaned.strip()
 
     @classmethod
@@ -107,7 +107,7 @@ class ArxivFetcher:
         # Keep page_size small and retries low so rate-limited IPs (e.g. Colab) fall back fast
         client = arxiv.Client(
             page_size=max(min(max_results, 10), 1),
-            delay_seconds=1.5,
+            delay_seconds=3.0,
             num_retries=1,
         )
 

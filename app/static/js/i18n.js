@@ -147,13 +147,14 @@ const UI_TRANSLATIONS = {
   'Tạo sổ tay mới': 'New notebook',
   'Đổi tên sổ tay': 'Rename notebook',
   'Xóa sổ tay': 'Delete notebook',
-  'Sổ tay': 'Notebooks'
+  'Sổ tay': 'Notebooks',
+  'Không thể lưu ghi chú hiện tại (bộ nhớ trình duyệt đầy). Vui lòng sao chép ghi chú trước khi chuyển sổ tay.': 'Cannot save the current note (browser storage is full). Please copy your notes before switching notebooks.'
 };
 
 const UI_ENGLISH_TO_VI = Object.fromEntries(Object.entries(UI_TRANSLATIONS).map(([vi, en]) => [en, vi]));
 const uiOriginalTextNodes = new WeakMap();
 const uiOriginalAttributes = new WeakMap();
-const I18N_SKIP_SELECTOR = 'script,style,textarea,input,code,pre,[contenteditable="true"],#md-editor,#md-preview,#md-editor-pane,#md-preview-pane,[data-role="answer"],[data-role="thinking"],.user-bubble';
+const I18N_SKIP_SELECTOR = 'script,style,textarea,input,code,pre,[contenteditable="true"],[data-no-i18n],#md-editor,#md-preview,#md-editor-pane,#md-preview-pane,[data-role="answer"],[data-role="thinking"],.user-bubble';
 
 export function t(key) {
   if (!key) return '';
@@ -179,6 +180,7 @@ function translateElementAttributes(root) {
   if (!root || root.nodeType !== 1) return;
   const attrs = ['title', 'placeholder', 'aria-label', 'data-tooltip'];
   for (const el of [root, ...root.querySelectorAll('*')]) {
+    if (el.closest(I18N_SKIP_SELECTOR)) continue;
     for (const attr of attrs) {
       const value = el.getAttribute?.(attr);
       if (!value) continue;

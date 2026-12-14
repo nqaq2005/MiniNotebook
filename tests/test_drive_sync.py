@@ -98,11 +98,10 @@ def test_tracked_deletion_removes_only_manifest_files_after_pull(tmp_path: Path)
     (raw_dir / "remove_me.pdf").write_bytes(b"remove")
     assert sync.push().ok
 
-    # Untracked remote file added directly on Drive must not be deleted
+    # Untracked remote file added directly on Drive AFTER pull (must stay absent locally during push)
     remote_raw = tmp_path / "drive" / "MiniNotebook" / "raw_pdfs"
-    (remote_raw / "untracked_remote.pdf").write_bytes(b"manual")
-
     assert sync.pull().ok
+    (remote_raw / "untracked_remote.pdf").write_bytes(b"manual")
     (raw_dir / "remove_me.pdf").unlink()
 
     rep = sync.push()
@@ -130,7 +129,34 @@ def test_fresh_vm_safety_blocks_deletion_without_pull_or_nonempty_local(tmp_path
     assert (tmp_path / "drive" / "MiniNotebook" / "raw_pdfs" / "important.pdf").exists()
 
 
-def test_schedule_push_debounce_and_flush(tmp_path: Path):
+def test_schedule_push_debounce_and_flush(tmp_path: Path, monkeypatch):
+    import src.storage.drive_sync as ds_mod
+
+    created_timers = []
+
+    class _FakeTimer:
+        def __init__(self, interval, fn, args=(), kwargs=None):
+            self.interval = interval
+            self.fn = fn
+            self.args = args
+            self.kwargs = kwargs or {}
+            self.daemon = False
+            self._alive = False
+            self.cancelled = False
+            created_timers.append(self)
+
+        def start(self):
+            self._alive = True
+
+        def cancel(self):
+            self.cancelled = True
+            self._alive = False
+
+        def is_alive(self):
+            return self._alive and not self.cancelled
+
+    monkeypatch.setattr(ds_mod.threading, "Timer", _FakeTimer)
+
     sync = _make_sync(tmp_path, debounce_seconds=0.5)
     raw_dir = tmp_path / "local" / "raw_pdfs"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -138,6 +164,8 @@ def test_schedule_push_debounce_and_flush(tmp_path: Path):
 
     sync.schedule_push()
     sync.schedule_push()
+    assert len(created_timers) == 2
+    assert created_timers[0].cancelled is True
     assert sync.status()["pending"] is True
 
     rep = sync.flush()

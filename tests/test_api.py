@@ -123,6 +123,9 @@ def test_api_lightrag_engine_dispatch_and_stream(tmp_path, monkeypatch):
     from src.retrieval.reranker import CrossEncoderReranker
     from tests.test_lightrag_engine import FakeLightRAG
 
+    monkeypatch.setattr(server.settings, "gemini_api_key", "")
+    monkeypatch.setattr(server.settings, "openai_api_key", "")
+    monkeypatch.setattr(server.settings, "custom_api_key", "")
     fake = FakeLightRAG()
     cg = CitationGraphStore(graph_path=tmp_path / "graph.json")
     engine = LightRAGEngine(

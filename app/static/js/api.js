@@ -145,11 +145,11 @@ export const Api = {
     return await this.pollJob(data.job_id, onUpdate);
   },
 
-  async deletePaper(paperId) {
+  async deletePaper(paperId, notebookId = null) {
     const encodedPath = String(paperId).split('/').map(encodeURIComponent).join('/');
     const res = await fetch(`/api/papers/${encodedPath}`, {
       method: 'DELETE',
-      headers: _authHeaders()
+      headers: _authHeaders(notebookId ? { 'X-Notebook-Id': notebookId } : {})
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw _apiError(data, res.status);

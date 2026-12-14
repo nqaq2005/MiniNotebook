@@ -71,6 +71,8 @@ class AcademicPDFParser:
                     pages_data.append({"page": page_num, "text": text})
                     full_md_parts.append(f"<!-- PAGE {page_num} -->\n{text}")
         except Exception as exc:
+            pages_data.clear()
+            full_md_parts.clear()
             logging.getLogger(__name__).warning(
                 "pymupdf4llm failed for '%s' (%s); falling back to plain PyMuPDF text extraction.",
                 pdf_path.name,

@@ -1,4 +1,5 @@
 import gc
+import inspect
 import logging
 import re
 from pathlib import Path
@@ -412,23 +413,31 @@ class QwenReranker:
             return query, document
         try:
             framing = len(self._tokenizer.encode(self._format_text_prompt("", ""), add_special_tokens=False))
-            avail = max(64, self.max_length - framing - extra_reserved_tokens - 16)
+            if self.max_length <= framing + 2:
+                raise ValueError(
+                    f"max_length ({self.max_length}) is too small for prompt framing ({framing} tokens)."
+                )
+            avail = self.max_length - framing - extra_reserved_tokens - 4
+            if avail <= 0:
+                return "", ""
             q_ids = self._tokenizer.encode(query, add_special_tokens=False) if query else []
-            max_q = max(32, avail // 3)
+            max_q = min(len(q_ids), max(1, avail // 3)) if q_ids else 0
             safe_q = (
                 query
                 if len(q_ids) <= max_q
                 else self._tokenizer.decode(q_ids[:max_q], skip_special_tokens=True)
             )
             q_used = min(len(q_ids), max_q)
-            doc_budget = max(32, avail - q_used)
+            doc_budget = max(0, avail - q_used)
             doc_ids = self._tokenizer.encode(document, add_special_tokens=False) if document else []
             safe_doc = (
                 document
                 if len(doc_ids) <= doc_budget
-                else self._tokenizer.decode(doc_ids[:doc_budget], skip_special_tokens=True)
+                else (self._tokenizer.decode(doc_ids[:doc_budget], skip_special_tokens=True) if doc_budget > 0 else "")
             )
             return safe_q, safe_doc
+        except ValueError:
+            raise
         except Exception:
             return query, document
 
@@ -444,6 +453,10 @@ class QwenReranker:
     ) -> List[float]:
         if not documents:
             return []
+        if image_paths is not None and len(image_paths) != len(documents):
+            raise ValueError(
+                f"image_paths length ({len(image_paths)}) must match documents length ({len(documents)})."
+            )
         self._ensure_loaded()
         torch, _ = _require_ml_deps()
         assert self._token_true_id is not None and self._token_false_id is not None
@@ -457,7 +470,13 @@ class QwenReranker:
                 assert self._processor is not None
                 rendered, pil_images = [], []
                 for doc, img in zip(doc_batch, img_batch):
-                    pil_img = _load_rgb_image(img) if img is not None else None
+                    pil_img = None
+                    if img is not None:
+                        try:
+                            pil_img = _load_rgb_image(img)
+                        except (OSError, ValueError) as exc:
+                            logger.warning("Skipping unreadable figure image '%s' during rerank (%s); using text-only scoring.", img, exc)
+                            pil_img = None
                     img_tok_reserve = 0
                     if pil_img is not None:
                         pil_images.append(pil_img)
@@ -487,8 +506,20 @@ class QwenReranker:
                 inputs = self._tokenizer(prompts, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt")
 
             inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            supports_logits_to_keep = False
+            try:
+                fwd_params = inspect.signature(self._model.forward).parameters
+                supports_logits_to_keep = "logits_to_keep" in fwd_params
+            except (TypeError, ValueError, AttributeError):
+                supports_logits_to_keep = False
             with torch.no_grad():
-                logits = self._model(**inputs).logits[:, -1, :]
+                if supports_logits_to_keep:
+                    try:
+                        logits = self._model(**inputs, logits_to_keep=1).logits[:, -1, :]
+                    except TypeError:
+                        logits = self._model(**inputs).logits[:, -1, :]
+                else:
+                    logits = self._model(**inputs).logits[:, -1, :]
                 stacked = torch.stack([logits[:, self._token_false_id], logits[:, self._token_true_id]], dim=1).float()
                 scores.extend(torch.softmax(stacked, dim=1)[:, 1].cpu().tolist())
         return [float(s) for s in scores]

@@ -75,7 +75,7 @@ def content_list_to_parent_child_items(
         if not pending_parts:
             return
         body = "\n\n".join(pending_parts).strip()
-        pages = sorted(set(pending_pages)) or [1]
+        pages = sorted({p for p in pending_pages if p is not None})
         sec_title = pending_section
         sec_path = list(pending_path)
         pending_parts, pending_pages = [], []
@@ -98,7 +98,7 @@ def content_list_to_parent_child_items(
                 tagged_items.append({
                     "type": "text",
                     "text": format_provenance_chunk(parent_stub, paper.title),
-                    "page_idx": max(0, pages[0] - 1),
+                    "page_idx": max(0, pages[0] - 1) if pages else 0,
                 })
                 return
 
@@ -108,11 +108,21 @@ def content_list_to_parent_child_items(
         tagged_items.append({
             "type": "text",
             "text": format_provenance_chunk(chunk, paper.title),
-            "page_idx": max(0, pages[0] - 1),
+            "page_idx": max(0, pages[0] - 1) if pages else 0,
         })
 
+    any_known_page = any(
+        isinstance(r, dict)
+        and (
+            (r.get("page_idx") is not None)
+            or (r.get("page") is not None)
+            or (r.get("page_number") is not None)
+        )
+        for r in content_list
+    )
     if paper.abstract:
-        abs_c = _make_chunk(f"{safe_pid}_abstract_0", "Abstract", ["Abstract"], [1], paper.abstract.strip())
+        abs_pages = [1] if (any_known_page or not content_list) else []
+        abs_c = _make_chunk(f"{safe_pid}_abstract_0", "Abstract", ["Abstract"], abs_pages, paper.abstract.strip())
         chunks.append(abs_c)
         tagged_items.append({"type": "text", "text": format_provenance_chunk(abs_c, paper.title), "page_idx": 0})
 
@@ -132,14 +142,18 @@ def content_list_to_parent_child_items(
         btype = str(item.get("type") or "text").lower()
         if btype == "discarded":
             continue
+        page_num: Optional[int]
         try:
-            page_num = (
-                max(1, int(item["page_idx"]) + 1)
-                if item.get("page_idx") is not None
-                else max(1, int(item.get("page") or item.get("page_number") or 1))
-            )
+            if "page_idx" in item and item["page_idx"] is None:
+                page_num = None
+            elif item.get("page_idx") is not None:
+                page_num = max(1, int(item["page_idx"]) + 1)
+            elif item.get("page") is not None or item.get("page_number") is not None:
+                page_num = max(1, int(item.get("page") or item.get("page_number") or 1))
+            else:
+                page_num = None
         except (TypeError, ValueError):
-            page_num = 1
+            page_num = None
 
         text_val = str(item.get("text") or "").strip()
         if btype == "text" and item.get("text_level") and text_val:
@@ -197,7 +211,8 @@ def content_list_to_parent_child_items(
                 pending_section = current_section
                 pending_path = list(current_path)
                 pending_parts.append(piece)
-                pending_pages.append(page_num)
+                if page_num is not None:
+                    pending_pages.append(page_num)
             continue
 
         _flush_pending()
@@ -217,7 +232,10 @@ def content_list_to_parent_child_items(
             if text_val:
                 body_parts.append(text_val)
             if not body_parts and img_path_val:
-                body_parts.append(f"Figure on page {page_num} ({Path(img_path_val).name})")
+                if page_num is not None:
+                    body_parts.append(f"Figure on page {page_num} ({Path(img_path_val).name})")
+                else:
+                    body_parts.append(f"Figure ({Path(img_path_val).name})")
         elif btype == "table":
             sec_label = f"{current_section} (Table)"
             caps, foots = item.get("table_caption") or [], item.get("table_footnote") or []
@@ -239,7 +257,8 @@ def content_list_to_parent_child_items(
         body = "\n".join(p for p in body_parts if p).strip()
         if not body:
             continue
-        chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, current_path, [page_num], body, image_path=img_path_val)
+        mm_pages = [page_num] if page_num is not None else []
+        chunk = _make_chunk(f"{safe_pid}_mm_{counter}", sec_label, current_path, mm_pages, body, image_path=img_path_val)
         counter += 1
         chunks.append(chunk)
         header = f"[SOURCE_TAG: {RetrievedPassage(chunk=chunk).citation_tag} | Title: {paper.title} | chunk_id: {chunk.chunk_id}]"
@@ -382,6 +401,30 @@ class ChunkSidecarStore:
     def snapshot(self) -> Tuple[Dict[str, SectionChunk], Dict[str, str]]:
         with self._lock:
             return dict(self.chunks_by_id), dict(self.parents_by_id)
+
+    def export_snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "chunks_by_id": dict(self.chunks_by_id),
+                "parents_by_id": dict(self.parents_by_id),
+                "doc_ids_by_paper": {k: list(v) for k, v in self.doc_ids_by_paper.items()},
+                "pending_deletions": list(self.pending_deletions),
+                "source_files_by_paper": dict(self.source_files_by_paper),
+            }
+
+    def restore_snapshot(self, snap: Dict[str, Any]) -> None:
+        with self._lock:
+            chunks = dict(snap["chunks_by_id"])
+            parents = dict(snap["parents_by_id"])
+            doc_ids = {k: list(v) for k, v in snap["doc_ids_by_paper"].items()}
+            pending = list(snap["pending_deletions"])
+            sources = dict(snap["source_files_by_paper"])
+            self._write_snapshot(chunks, parents, doc_ids, pending, sources)
+            self.chunks_by_id = chunks
+            self.parents_by_id = parents
+            self.doc_ids_by_paper = doc_ids
+            self.pending_deletions = pending
+            self.source_files_by_paper = sources
 
     def register_paper_chunks(
         self,

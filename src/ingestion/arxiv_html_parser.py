@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
+import uuid
 
 import httpx
 
@@ -23,6 +24,8 @@ logger = logging.getLogger(__name__)
 ARXIV_HTML_BASE = "https://arxiv.org/html"
 _ARXIV_ID_RE = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$", re.IGNORECASE)
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB safety cap per downloaded figure
+_MAX_TABLE_SPAN = 100
+_MAX_TABLE_CELLS = 5000
 _SKIP_TAGS = {"script", "style", "noscript", "nav", "header", "footer", "svg", "button", "form"}
 _VOID_HTML_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img",
@@ -112,6 +115,13 @@ class _LatexmlContentParser(HTMLParser):
         self._table_occupied: Dict[Tuple[int, int], str] = {}
         self._cur_row_idx: int = 0
         self._cur_col_idx: int = 0
+        self._table_cells_used: int = 0
+
+        # List state (<ul> / <ol> / <li>)
+        self._list_depth: int = 0
+        self._list_items: List[str] = []
+        self._in_li: bool = False
+        self._li_buf: List[str] = []
 
         # Code block state
         self._in_pre: bool = False
@@ -139,6 +149,8 @@ class _LatexmlContentParser(HTMLParser):
             self._heading_buf.append(text)
         elif self._in_pre:
             self._pre_buf.append(text)
+        elif self._in_li:
+            self._li_buf.append(text)
         elif self._in_p:
             self._p_buf.append(text)
 
@@ -173,8 +185,8 @@ class _LatexmlContentParser(HTMLParser):
             if alt:
                 if self._eq_depth > 0:
                     self._eq_buf.append(alt)
-                elif display and not self._in_p and not self._in_caption and self._cur_cell is None:
-                    self.blocks.append({"type": "equation", "latex": f"$${alt}$$", "text": f"$${alt}$$", "page_idx": 0})
+                elif display and not self._in_p and not self._in_li and not self._in_caption and self._cur_cell is None:
+                    self.blocks.append({"type": "equation", "latex": f"$${alt}$$", "text": f"$${alt}$$", "page_idx": None})
                 else:
                     self._append_text_target(f"${alt}$")
             return
@@ -227,7 +239,7 @@ class _LatexmlContentParser(HTMLParser):
                         "type": "image",
                         "img_path": src,
                         "image_caption": [alt] if alt else [],
-                        "page_idx": 0,
+                        "page_idx": None,
                     })
             return
 
@@ -237,6 +249,7 @@ class _LatexmlContentParser(HTMLParser):
                 self._table_rows = []
                 self._table_occupied = {}
                 self._cur_row_idx = 0
+                self._table_cells_used = 0
             self._table_depth += 1
             return
         if self._table_depth > 0:
@@ -246,11 +259,11 @@ class _LatexmlContentParser(HTMLParser):
             elif t in ("td", "th"):
                 self._cur_cell = []
                 try:
-                    rs = max(1, int(attr_map.get("rowspan") or 1))
+                    rs = min(_MAX_TABLE_SPAN, max(1, int(attr_map.get("rowspan") or 1)))
                 except ValueError:
                     rs = 1
                 try:
-                    cs = max(1, int(attr_map.get("colspan") or 1))
+                    cs = min(_MAX_TABLE_SPAN, max(1, int(attr_map.get("colspan") or 1)))
                 except ValueError:
                     cs = 1
                 self._cur_cell_span = (rs, cs)
@@ -268,9 +281,28 @@ class _LatexmlContentParser(HTMLParser):
             self._pre_buf = []
             return
 
+        if t in ("ul", "ol") and self._figure_depth == 0 and self._table_depth == 0:
+            if self._list_depth == 0:
+                self._list_items = []
+            self._list_depth += 1
+            return
+
+        if t == "li" and self._list_depth > 0 and self._figure_depth == 0 and self._table_depth == 0:
+            if self._in_li:
+                prev_li = _clean_ws("".join(self._li_buf))
+                if prev_li:
+                    self._list_items.append(prev_li)
+            self._in_li = True
+            self._li_buf = []
+            return
+
         if t == "p" and self._figure_depth == 0 and self._table_depth == 0:
-            self._in_p = True
-            self._p_buf = []
+            if self._in_li:
+                if self._li_buf and not self._li_buf[-1].endswith((" ", "\n")):
+                    self._li_buf.append(" ")
+            else:
+                self._in_p = True
+                self._p_buf = []
             return
 
     def handle_endtag(self, tag: str) -> None:
@@ -297,7 +329,7 @@ class _LatexmlContentParser(HTMLParser):
                 eq = _clean_ws(" ".join(self._eq_buf))
                 self._eq_buf = []
                 if eq:
-                    self.blocks.append({"type": "equation", "latex": f"$${eq}$$", "text": f"$${eq}$$", "page_idx": 0})
+                    self.blocks.append({"type": "equation", "latex": f"$${eq}$$", "text": f"$${eq}$$", "page_idx": None})
             return
 
         if self._caption_depth > 0:
@@ -312,8 +344,18 @@ class _LatexmlContentParser(HTMLParser):
                         self._cur_row.append(self._table_occupied.pop((self._cur_row_idx, self._cur_col_idx)))
                         self._cur_col_idx += 1
                     rs, cs = self._cur_cell_span
+                    remaining_budget = max(0, _MAX_TABLE_CELLS - self._table_cells_used)
+                    if remaining_budget == 0:
+                        self._cur_cell = None
+                        return
+                    if rs * cs > remaining_budget:
+                        cs = max(1, min(cs, remaining_budget))
+                        rs = max(1, min(rs, remaining_budget // max(cs, 1)))
                     for r_off in range(rs):
                         for c_off in range(cs):
+                            if self._table_cells_used >= _MAX_TABLE_CELLS:
+                                break
+                            self._table_cells_used += 1
                             if r_off == 0 and c_off == 0:
                                 self._cur_row.append(val)
                             elif r_off == 0:
@@ -337,9 +379,10 @@ class _LatexmlContentParser(HTMLParser):
                 if self._table_depth == 0 and self._figure_depth == 0:
                     md = _table_rows_to_markdown(self._table_rows)
                     if md:
-                        self.blocks.append({"type": "table", "table_body": md, "table_caption": [], "page_idx": 0})
+                        self.blocks.append({"type": "table", "table_body": md, "table_caption": [], "page_idx": None})
                     self._table_rows = []
                     self._table_occupied = {}
+                    self._table_cells_used = 0
                 return
 
         if t == "figure" and self._figure_depth > 0:
@@ -353,7 +396,7 @@ class _LatexmlContentParser(HTMLParser):
                             "type": "table",
                             "table_body": md,
                             "table_caption": [caption] if caption else [],
-                            "page_idx": 0,
+                            "page_idx": None,
                         })
                 else:
                     if self._figure_imgs:
@@ -362,10 +405,10 @@ class _LatexmlContentParser(HTMLParser):
                                 "type": "image",
                                 "img_path": img_src,
                                 "image_caption": [caption] if caption else [],
-                                "page_idx": 0,
+                                "page_idx": None,
                             })
                     elif caption:
-                        self.blocks.append({"type": "text", "text": f"Figure Caption: {caption}", "page_idx": 0})
+                        self.blocks.append({"type": "text", "text": f"Figure Caption: {caption}", "page_idx": None})
                 self._figure_kind = None
                 self._caption_buf = []
                 self._figure_imgs = []
@@ -379,7 +422,7 @@ class _LatexmlContentParser(HTMLParser):
             self._heading_level = 0
             self._heading_buf = []
             if text:
-                self.blocks.append({"type": "text", "text": text, "text_level": level, "page_idx": 0})
+                self.blocks.append({"type": "text", "text": text, "text_level": level, "page_idx": None})
             return
 
         if t == "pre" and self._in_pre:
@@ -387,7 +430,29 @@ class _LatexmlContentParser(HTMLParser):
             self._in_pre = False
             self._pre_buf = []
             if code:
-                self.blocks.append({"type": "code", "code_body": code, "page_idx": 0})
+                self.blocks.append({"type": "code", "code_body": code, "page_idx": None})
+            return
+
+        if t == "li" and self._in_li:
+            li_txt = _clean_ws("".join(self._li_buf))
+            self._in_li = False
+            self._li_buf = []
+            if li_txt:
+                self._list_items.append(li_txt)
+            return
+
+        if t in ("ul", "ol") and self._list_depth > 0:
+            if self._in_li:
+                li_txt = _clean_ws("".join(self._li_buf))
+                self._in_li = False
+                self._li_buf = []
+                if li_txt:
+                    self._list_items.append(li_txt)
+            self._list_depth -= 1
+            if self._list_depth == 0:
+                if self._list_items:
+                    self.blocks.append({"type": "list", "list_items": list(self._list_items), "page_idx": None})
+                self._list_items = []
             return
 
         if t == "p" and self._in_p:
@@ -395,7 +460,7 @@ class _LatexmlContentParser(HTMLParser):
             self._in_p = False
             self._p_buf = []
             if text:
-                self.blocks.append({"type": "text", "text": text, "page_idx": 0})
+                self.blocks.append({"type": "text", "text": text, "page_idx": None})
             return
 
     def handle_data(self, data: str) -> None:
@@ -477,7 +542,11 @@ class ArxivHTMLParser:
         parser.close()
 
         if min_text_blocks > 0:
-            text_blocks = [b for b in parser.blocks if b.get("type") == "text" and not b.get("text_level")]
+            text_blocks = [
+                b for b in parser.blocks
+                if (b.get("type") == "text" and not b.get("text_level"))
+                or (b.get("type") == "list" and b.get("list_items"))
+            ]
             if len(text_blocks) < min_text_blocks:
                 return []
 
@@ -497,7 +566,7 @@ class ArxivHTMLParser:
                     # Keep caption as text even if image binary could not be downloaded
                     cap = " ".join(item["image_caption"]).strip()
                     if cap:
-                        blocks.append({"type": "text", "text": f"Figure Caption: {cap}", "page_idx": 0})
+                        blocks.append({"type": "text", "text": f"Figure Caption: {cap}", "page_idx": None})
             else:
                 blocks.append(item)
         return blocks
@@ -517,6 +586,11 @@ class ArxivHTMLParser:
                     parts.append(f"{'#' * max(1, min(int(lvl), 6))} {txt}")
                 else:
                     parts.append(txt)
+            elif btype == "list":
+                items_raw = item.get("list_items") or []
+                lines = [f"- {str(it).strip()}" for it in items_raw if str(it).strip()]
+                if lines:
+                    parts.append("\n".join(lines))
             elif btype == "equation":
                 eq = str(item.get("latex") or item.get("text") or "").strip()
                 if eq:
@@ -568,7 +642,7 @@ class ArxivHTMLParser:
                 if "No HTML for" in html_text[:2000] or len(html_text) < 500:
                     return None
                 final_url = str(resp.url)
-                img_dir = (output_dir / "html_images") if output_dir is not None else None
+                img_dir = (output_dir / f"images_{uuid.uuid4().hex[:8]}") if output_dir is not None else None
                 blocks = self.parse_html(
                     html_text=html_text,
                     base_url=final_url,

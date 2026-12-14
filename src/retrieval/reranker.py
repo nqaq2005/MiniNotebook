@@ -116,7 +116,8 @@ class CrossEncoderReranker:
                         raw_scores = self._qwen_reranker.score_pairs(
                             query=query, documents=docs, image_paths=img_paths
                         )
-                    except TypeError:
+                    except (TypeError, OSError) as exc:
+                        logger.warning("Multimodal rerank failed (%s); falling back to text-only Qwen rerank.", exc)
                         raw_scores = self._qwen_reranker.score_pairs(query=query, documents=docs)
                 else:
                     raw_scores = self._qwen_reranker.score_pairs(query=query, documents=docs)

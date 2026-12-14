@@ -134,14 +134,12 @@ class Settings(BaseSettings):
             ("lightrag_working_dir", "lightrag_storage"),
         ]
         for field_name, relative in derived:
-            cur = Path(getattr(self, field_name))
-            # Treat default relative .env.example values ('data/<relative>') as derived from data_dir
-            # Comparing Path objects directly preserves explicit '../data/<relative>' overrides.
-            is_example_default = not cur.is_absolute() and cur == Path("data") / relative
-            if field_name not in self.model_fields_set or is_example_default:
+            if field_name not in self.model_fields_set:
                 setattr(self, field_name, Path(self.data_dir) / relative)
-            elif not cur.is_absolute():
-                setattr(self, field_name, (BASE_DIR / cur).resolve())
+            else:
+                cur = Path(getattr(self, field_name))
+                if not cur.is_absolute():
+                    setattr(self, field_name, (BASE_DIR / cur).resolve())
         return self
 
     def ensure_dirs(self) -> None:

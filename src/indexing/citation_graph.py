@@ -74,6 +74,7 @@ class CitationGraphStore:
                 "citation_count": paper.citation_count,
                 "categories": paper.categories,
                 "ingested": True,
+                "canonical_paper_id": paper.paper_id,
             }
             if getattr(paper, "openalex_id", None):
                 node_attrs["openalex_id"] = paper.openalex_id
@@ -81,6 +82,9 @@ class CitationGraphStore:
 
             if getattr(paper, "openalex_id", None):
                 self._reconcile_alias_locked(str(paper.openalex_id), paper.paper_id)
+            for nid, attr in list(self.graph.nodes(data=True)):
+                if str(nid) != paper.paper_id and not attr.get("ingested", False) and attr.get("canonical_paper_id") == paper.paper_id:
+                    self._reconcile_alias_locked(str(nid), paper.paper_id)
 
             oa_to_pid: Dict[str, str] = {}
             ingested_pids: Set[str] = set()
@@ -111,16 +115,24 @@ class CitationGraphStore:
                 # Downgrade to a non-ingested reference node so remaining papers keep their citations
                 out_edges = list(self.graph.out_edges(paper_id))
                 self.graph.remove_edges_from(out_edges)
-                ref_id = str(attrs.get("openalex_id") or paper_id)
+                oa_id = str(attrs.get("openalex_id") or "").strip()
+                oa_is_other_ingested = bool(
+                    oa_id
+                    and oa_id != paper_id
+                    and self.graph.has_node(oa_id)
+                    and self.graph.nodes[oa_id].get("ingested", False)
+                )
+                ref_id = oa_id if (oa_id and oa_id != paper_id and not oa_is_other_ingested) else paper_id
                 title = attrs.get("title") or f"External Reference ({ref_id})"
                 if ref_id != paper_id:
-                    self.graph.add_node(ref_id, title=title, ingested=False)
+                    self.graph.add_node(ref_id, title=title, ingested=False, canonical_paper_id=paper_id)
                     for citer_id in citers:
                         self.graph.add_edge(citer_id, ref_id)
                     self.graph.remove_node(paper_id)
                 else:
                     self.graph.nodes[paper_id]["ingested"] = False
                     self.graph.nodes[paper_id]["title"] = title
+                    self.graph.nodes[paper_id]["canonical_paper_id"] = paper_id
             else:
                 self.graph.remove_node(paper_id)
             for nb in neighbors:

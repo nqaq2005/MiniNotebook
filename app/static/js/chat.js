@@ -155,6 +155,50 @@ export function formatInlineCitations(htmlStr) {
     const frag = _buildCitationFragment(node.nodeValue, papers);
     if (frag && node.parentNode) node.parentNode.replaceChild(frag, node);
   }
+
+  // Second pass: handle citations spanning inline Markdown tags (e.g., [2305.14314: <strong>Methods</strong>, p.4])
+  if (typeof tpl.querySelectorAll !== 'function' || typeof document.createRange !== 'function') {
+    return tpl.innerHTML;
+  }
+  const blocks = tpl.querySelectorAll('p, li, td, th, blockquote, dd, h1, h2, h3, h4, h5, h6');
+  for (const blk of blocks) {
+    const w = document.createTreeWalker(blk, NodeFilter.SHOW_TEXT);
+    const segments = [];
+    let full = '';
+    for (let tn; (tn = w.nextNode()); ) {
+      if (tn.parentElement && tn.parentElement.closest('code, pre, a, script, style, .cite-chip')) continue;
+      const val = tn.nodeValue || '';
+      if (!val) continue;
+      segments.push({ node: tn, start: full.length, end: full.length + val.length });
+      full += val;
+    }
+    if (!full.includes('[') || !full.includes(':')) continue;
+    const matches = _findInlineCitations(full);
+    if (!matches.length) continue;
+    const findLoc = (pos, isEnd = false) => {
+      for (const seg of segments) {
+        if (isEnd ? pos <= seg.end : pos < seg.end) {
+          return { node: seg.node, offset: Math.max(0, Math.min(seg.node.nodeValue.length, pos - seg.start)) };
+        }
+      }
+      const last = segments[segments.length - 1];
+      return last ? { node: last.node, offset: last.node.nodeValue.length } : null;
+    };
+    for (let k = matches.length - 1; k >= 0; k--) {
+      const m = matches[k];
+      const startLoc = findLoc(m.start, false);
+      const endLoc = findLoc(m.end, true);
+      const frag = _buildCitationFragment(full.slice(m.start, m.end), papers);
+      if (!startLoc || !endLoc || !frag || typeof document.createRange !== 'function') continue;
+      try {
+        const range = document.createRange();
+        range.setStart(startLoc.node, startLoc.offset);
+        range.setEnd(endLoc.node, endLoc.offset);
+        range.deleteContents();
+        range.insertNode(frag);
+      } catch (e) {}
+    }
+  }
   return tpl.innerHTML;
 }
 

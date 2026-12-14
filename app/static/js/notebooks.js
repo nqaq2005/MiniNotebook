@@ -21,11 +21,11 @@ export function renderNotebookSelector(notebooks = []) {
       ? ''
       : `<button type="button" data-nb-del="${escapeHtml(nb.notebook_id)}" class="icon-btn sm hover:!text-[color:var(--danger)]" title="${t('Xóa sổ tay')}">✕</button>`;
     return `
-      <div class="cs-opt ${selected ? 'selected' : ''}" data-nb-select="${escapeHtml(nb.notebook_id)}">
-        <div class="min-w-0 flex-1 pr-2">
-          <div class="truncate text-xs font-medium">${escapeHtml(nb.title)}</div>
+      <div class="cs-opt ${selected ? 'selected' : ''}">
+        <button type="button" data-nb-select="${escapeHtml(nb.notebook_id)}" class="min-w-0 flex-1 pr-2 text-left cursor-pointer">
+          <div data-no-i18n="true" class="truncate text-xs font-medium">${escapeHtml(nb.title)}</div>
           <div class="text-[10px] t-faint font-mono">${nb.ingested_papers ?? 0} ${unit}</div>
-        </div>
+        </button>
         <div class="flex items-center gap-0.5 shrink-0">
           <button type="button" data-nb-rename="${escapeHtml(nb.notebook_id)}" class="icon-btn sm" title="${t('Đổi tên sổ tay')}">✎</button>
           ${delBtn}
@@ -68,10 +68,15 @@ export function closeNotebookMenu() {
 export async function selectNotebook(notebookId) {
   const nextId = notebookId || 'default';
   if (nextId === window.globalState.currentNotebookId) return;
-  if (typeof window.flushPendingMarkdownSave === 'function') {
-    window.flushPendingMarkdownSave();
+  if (typeof window.flushPendingMarkdownSave === 'function' && window.flushPendingMarkdownSave() === false) {
+    alert(t('Không thể lưu ghi chú hiện tại (bộ nhớ trình duyệt đầy). Vui lòng sao chép ghi chú trước khi chuyển sổ tay.'));
+    return;
   }
   window.globalState.currentNotebookId = nextId;
+  window.globalState.papers = [];
+  if (typeof window.renderSourcesList === 'function') {
+    window.renderSourcesList();
+  }
   try { localStorage.setItem('mininotebook_active_notebook', nextId); } catch (e) {}
 
   if (typeof window.clearConversation === 'function') {

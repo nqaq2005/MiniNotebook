@@ -49,7 +49,8 @@ services:
       - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
       - ALLOW_PRIVATE_LLM_URLS=${ALLOW_PRIVATE_LLM_URLS:-false}
     volumes:
-      - ./data:/app/data
+      - mininotebook_data:/app/data
+      # To bind-mount a host directory instead, run `mkdir -p data && chown -R 1000:1000 data` and use `./data:/app/data`
     restart: unless-stopped
 
   ollama:
@@ -57,7 +58,7 @@ services:
     container_name: mininotebook_ollama
     profiles: ["ollama"]
     ports:
-      - "${BIND_HOST:-127.0.0.1}:11434:11434"
+      - "${OLLAMA_BIND_HOST:-127.0.0.1}:11434:11434"
     environment:
       - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-16384}
       - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-10m}
@@ -72,4 +73,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  mininotebook_data:
   ollama_models:

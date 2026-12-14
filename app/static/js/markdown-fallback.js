@@ -15,20 +15,72 @@ function _isSafeUrl(rawUrl) {
   return /^https?:\/\//i.test(u);
 }
 
+function _formatInlineStyles(s) {
+  let res = String(s ?? '').replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  res = res.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  return res;
+}
+
+function _replaceMarkdownLinks(text, linkSpans) {
+  let out = '';
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch !== '[') {
+      const next = text.indexOf('[', i);
+      if (next === -1) { out += text.slice(i); break; }
+      out += text.slice(i, next);
+      i = next;
+      continue;
+    }
+    // Scan linearly to matching ']' without allowing nested '[' to reset O(n^2)
+    let j = i + 1;
+    let valid = false;
+    while (j < n && text[j] !== '\n') {
+      if (text[j] === '[') { valid = false; break; }
+      if (text[j] === ']') { valid = j > i + 1 && text[j + 1] === '('; break; }
+      j++;
+    }
+    if (!valid) {
+      out += text.slice(i, j > i + 1 && text[j] === '[' ? j : i + 1);
+      i = j > i + 1 && text[j] === '[' ? j : i + 1;
+      continue;
+    }
+    const urlStart = j + 2;
+    let k = urlStart;
+    while (k < n && text[k] !== ')' && text[k] !== '\n' && !/\s/.test(text[k])) k++;
+    if (k === urlStart || k >= n || text[k] !== ')') {
+      out += text.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    const label = text.slice(i + 1, j);
+    const url = text.slice(urlStart, k);
+    if (!_isSafeUrl(url)) {
+      out += label;
+    } else {
+      const idx = linkSpans.length;
+      linkSpans.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${_formatInlineStyles(label)}</a>`);
+      out += `\u0000LINK${idx}\u0000`;
+    }
+    i = k + 1;
+  }
+  return out;
+}
+
 function _formatInline(text) {
   const escaped = _escHtml(text);
   const codeSpans = [];
+  const linkSpans = [];
   let out = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
     const idx = codeSpans.length;
     codeSpans.push(`<code>${code}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-    if (!_isSafeUrl(url)) return label;
-    return `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-  });
-  out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  out = _replaceMarkdownLinks(out, linkSpans);
+  out = _formatInlineStyles(out);
+  out = out.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => linkSpans[Number(idx)] || '');
   out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSpans[Number(idx)] || '');
   return out;
 }

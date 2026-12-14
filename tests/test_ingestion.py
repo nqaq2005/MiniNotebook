@@ -139,7 +139,10 @@ def test_semantic_scholar_fallback_parses_arxiv_and_open_access_pdf(monkeypatch,
 def test_download_pdf_rejects_html_and_falls_back_to_valid_pdf(monkeypatch, tmp_path):
     import httpx
 
+    seen_urls = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
         if "export.arxiv.org" in str(request.url):
             return httpx.Response(200, content=b"%PDF-1.4 real pdf bytes")
         return httpx.Response(200, content=b"<html><body>Rate limited</body></html>")
@@ -157,3 +160,6 @@ def test_download_pdf_rejects_html_and_falls_back_to_valid_pdf(monkeypatch, tmp_
     out_path = fetcher.download_pdf(paper)
     assert out_path.exists()
     assert out_path.read_bytes().startswith(b"%PDF-")
+    assert len(seen_urls) >= 2
+    assert "arxiv.org/pdf/2305.14314" in seen_urls[0]
+    assert any("export.arxiv.org" in u for u in seen_urls[1:])

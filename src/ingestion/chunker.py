@@ -308,6 +308,20 @@ class SectionAwareChunker:
         return sections
 
     @staticmethod
+    def _rfind_ws(text: str, start: int, end: int) -> int:
+        for idx in range(end - 1, start - 1, -1):
+            if text[idx].isspace():
+                return idx
+        return -1
+
+    @staticmethod
+    def _find_ws(text: str, start: int, end: int) -> int:
+        for idx in range(start, end):
+            if text[idx].isspace():
+                return idx
+        return -1
+
+    @staticmethod
     def _tail_on_word_boundary(text: str, n: int) -> str:
         if n <= 0 or not text:
             return ""
@@ -316,6 +330,29 @@ class SectionAwareChunker:
             m = re.search(r"\s", tail)
             tail = tail[m.end():] if m else ""
         return tail.lstrip()
+
+    def _tail_segments_on_word_boundary(self, segs: List[Tuple[int, str]], max_chars: int) -> List[Tuple[int, str]]:
+        """Retain up to `max_chars` from the tail of `(page_num, text)` segments, trimming on a word boundary."""
+        if max_chars <= 0 or not segs:
+            return []
+        kept: List[Tuple[int, str]] = []
+        used = 0
+        for pnum, txt in reversed(segs):
+            if not txt:
+                continue
+            sep = 2 if kept else 0
+            if used + sep + len(txt) <= max_chars:
+                kept.append((pnum, txt))
+                used += sep + len(txt)
+            else:
+                avail = max_chars - used - sep
+                if avail > 0:
+                    tail = self._tail_on_word_boundary(txt, avail)
+                    if tail:
+                        kept.append((pnum, tail))
+                break
+        kept.reverse()
+        return kept
 
     def _slice_long_paragraph(self, para: str, effective_overlap: int, limit: Optional[int] = None) -> List[str]:
         max_len = self.max_chars if limit is None else limit
@@ -343,7 +380,7 @@ class SectionAwareChunker:
                 if sent_cut > start:
                     cut = sent_cut + 1
                 else:
-                    sp = para.rfind(" ", start, end)
+                    sp = self._rfind_ws(para, start, end)
                     if sp > start:
                         cut = sp
             piece = para[start:cut].strip()
@@ -354,7 +391,7 @@ class SectionAwareChunker:
             if effective_overlap > 0:
                 ov_start = max(start + 1, cut - effective_overlap)
                 if ov_start > 0 and not para[ov_start - 1].isspace():
-                    sp_after = para.find(" ", ov_start, cut)
+                    sp_after = self._find_ws(para, ov_start, cut)
                     nxt = sp_after + 1 if sp_after != -1 else cut
                 else:
                     nxt = ov_start
@@ -406,18 +443,17 @@ class SectionAwareChunker:
             else:
                 if current:
                     _emit(current, current_segs)
-                    overlap_txt = self._tail_on_word_boundary(current, effective_overlap)
-                    overlap_page = current_segs[-1][0] if current_segs else pnum
+                    ov_segs = self._tail_segments_on_word_boundary(current_segs, effective_overlap)
                 else:
-                    overlap_txt = ""
-                    overlap_page = pnum
+                    ov_segs = []
 
                 if len(para) <= max_len:
                     max_ov = max_len - len(para) - 2
-                    ov_fit = self._tail_on_word_boundary(overlap_txt, max_ov) if overlap_txt and max_ov > 0 else ""
-                    if ov_fit:
+                    fitted_ov_segs = self._tail_segments_on_word_boundary(ov_segs, max_ov) if (ov_segs and max_ov > 0) else []
+                    if fitted_ov_segs:
+                        ov_fit = "\n\n".join(txt for _, txt in fitted_ov_segs)
                         current = f"{ov_fit}\n\n{para}".strip()
-                        current_segs = [(overlap_page, ov_fit), (pnum, para)]
+                        current_segs = fitted_ov_segs + [(pnum, para)]
                     else:
                         current = para
                         current_segs = [(pnum, para)]

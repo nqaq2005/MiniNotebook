@@ -6,7 +6,7 @@ import { t } from './i18n.js';
 import { escapeHtml } from './ui.js';
 
 const _mdGet = (k, legacy, fb) => { try { return localStorage.getItem(k) || localStorage.getItem(legacy) || fb; } catch (e) { return fb; } };
-const _mdSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+const _mdSet = (k, v) => { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } };
 const _$ = id => document.getElementById(id);
 
 function _mdContentKey(nbId) {
@@ -61,10 +61,13 @@ export function flushPendingMarkdownSave() {
     mdSaveTimer = null;
   }
   if (_pendingSaveKey && _pendingSaveText !== null) {
-    _mdSet(_pendingSaveKey, _pendingSaveText);
+    if (!_mdSet(_pendingSaveKey, _pendingSaveText)) {
+      return false;
+    }
     _pendingSaveKey = null;
     _pendingSaveText = null;
   }
+  return true;
 }
 
 export function initMarkdownEditor() {

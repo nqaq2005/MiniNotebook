@@ -140,7 +140,12 @@ def test_llm_client_custom_url_and_gemini_resolution():
     assert custom_client.resolve_endpoint_url() == "http://localhost:11434/v1/chat/completions"
 
 
-def test_llm_client_reasoning_effort_propagation():
+def test_llm_client_reasoning_effort_propagation(monkeypatch):
+    from src.config import Settings
+
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    assert Settings(_env_file=None).llm_reasoning_effort == "off"
+
     # 1. Default should be 'off' (safe for OpenAI-compatible servers that reject reasoning_effort)
     client_default = LLMClient(provider="custom", base_url="http://localhost:11434/v1")
     assert client_default.reasoning_effort == "off"

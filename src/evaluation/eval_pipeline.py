@@ -234,10 +234,15 @@ class RAGEvaluator:
             answer_relevance=round(answer_relevance, 3),
         )
 
-    @staticmethod
-    def _infer_sample_language(question: str) -> str:
-        """Infer 'vi' if question contains non-ASCII Vietnamese diacritics, else 'en'."""
-        return "vi" if any(ord(ch) > 127 for ch in (question or "")) else "en"
+    _VIETNAMESE_DIACRITIC_RE = re.compile(
+        r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _infer_sample_language(cls, question: str) -> str:
+        """Infer 'vi' only if question contains Vietnamese diacritics, else 'en' (preserving en-dash English titles)."""
+        return "vi" if cls._VIETNAMESE_DIACRITIC_RE.search(question or "") else "en"
 
     def run_benchmark(
         self,
@@ -272,9 +277,16 @@ class RAGEvaluator:
         samples: Optional[List[EvalSample]] = None,
     ) -> Dict[str, Dict[str, object]]:
         """Compare LightRAG retrieval modes (naive, local, global, hybrid, mix) side-by-side."""
+        valid_modes = {"naive", "local", "global", "hybrid", "mix"}
+        norm_modes: List[str] = []
+        for mode in modes:
+            cand = str(mode or "").strip().lower()
+            if cand not in valid_modes:
+                raise ValueError(f"Unsupported LightRAG ablation mode '{mode}'; choose from {sorted(valid_modes)}.")
+            norm_modes.append(cand)
         active_samples = samples or build_dynamic_benchmark(engine)
         eff_lang = "en" if samples is None else None
         results: Dict[str, Dict[str, object]] = {}
-        for mode in modes:
+        for mode in norm_modes:
             results[mode] = self.run_benchmark(agent=engine, samples=active_samples, language=eff_lang, mode=mode)
         return results
