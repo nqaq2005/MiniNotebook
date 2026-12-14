@@ -65,9 +65,18 @@ data/raw_pdfs/*
 data/parsed_md/*
 !data/parsed_md/.gitkeep
 
-# Vector DB & Citation Graph persistence
+# Vector DB, LightRAG & Citation Graph persistence
 data/vector_db/*
 !data/vector_db/.gitkeep
+
+data/lightrag_storage/*
+!data/lightrag_storage/.gitkeep
+
+data/notebooks/
+data/notebooks_registry.json
+data/.notebooks_registry.lock
+
+data/qdrant_server_storage/
 
 data/citation_graph/*.json
 data/citation_graph/*.gpickle
@@ -77,8 +86,6 @@ data/citation_graph/*.gpickle
 data/models_cache/
 
 # Qdrant Docker Server storage volume
-data/qdrant_server_storage/*
-!data/qdrant_server_storage/.gitkeep
 
 # General database files
 *.sqlite3
@@ -141,3 +148,6 @@ node_modules/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# Local GitHub Ruleset JSON exports
+github-rulesets/

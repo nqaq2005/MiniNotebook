@@ -1,131 +1,212 @@
+import hashlib
+import re
+import shutil
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List, Optional
 
-from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HybridVectorStore
-from src.ingestion.arxiv_fetcher import ArxivFetcher
-from src.ingestion.chunker import SectionAwareChunker
-from src.ingestion.pdf_parser import AcademicPDFParser
-from src.models.schemas import PaperMetadata
+from src.config import settings
 
 
-class IngestionPipeline:
-    """
-    End-to-end Ingestion & Indexing Pipeline:
-    1. Search ArXiv & enrich citation metadata via OpenAlex (or ingest local PDF)
-    2. Download PDF & parse multi-column layout into page-level Markdown
-    3. Split into section-aware chunks (skipping noisy References)
-    4. Index chunks into HybridVectorStore (Qdrant + BM25) and update CitationGraphStore
-    """
+_ARXIV_LIKE_ID = re.compile(r"^(?:\d{4}\.\d{4,5}|[A-Za-z\-]+(?:\.[A-Za-z]{2})?_\d{7})(?:v\d+)?$")
 
-    def __init__(
-        self,
-        vector_store: HybridVectorStore,
-        citation_graph: CitationGraphStore,
-        fetcher: Optional[ArxivFetcher] = None,
-        parser: Optional[AcademicPDFParser] = None,
-        chunker: Optional[SectionAwareChunker] = None,
-    ):
-        self.vector_store = vector_store
-        self.citation_graph = citation_graph
-        self.fetcher = fetcher or ArxivFetcher()
-        self.parser = parser or AcademicPDFParser()
-        self.chunker = chunker or SectionAwareChunker()
 
-    def ingest_topic(self, query: str, max_papers: int = 3) -> Dict[str, object]:
-        """Search ArXiv for a topic, download, parse, chunk, and index all papers."""
-        papers = self.fetcher.search_papers(query=query, max_results=max_papers)
-        total_chunks = 0
-        success_count = 0
-        failed: List[Dict[str, str]] = []
+def sanitize_local_paper_id(stem: str) -> str:
+    """Normalize local PDF stems into safe paper IDs (no spaces, brackets, slashes, or arXiv ID collision)."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (stem or "").strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    if not cleaned:
+        return "local_paper"
+    if _ARXIV_LIKE_ID.match(cleaned):
+        cleaned = f"local_{cleaned}"
+    return cleaned
 
-        for paper in papers:
+
+def stable_local_paper_id(
+    stem: str,
+    colliding_stems: Optional[Collection[str]] = None,
+    reserved_ids: Optional[Collection[str]] = None,
+) -> str:
+    """Return a safe paper ID, disambiguating distinct raw stems without colliding with plain IDs."""
+    base = sanitize_local_paper_id(stem)
+    reserved = set(reserved_ids or ())
+    others = [s for s in (colliding_stems or ()) if s != stem and sanitize_local_paper_id(s) == base]
+    if others or base in reserved:
+        if colliding_stems:
+            for s in colliding_stems:
+                if s != stem and not any(o != s and sanitize_local_paper_id(o) == sanitize_local_paper_id(s) for o in colliding_stems):
+                    reserved.add(sanitize_local_paper_id(s))
+        digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()
+        cand = f"{base}_{digest[:6]}"
+        ext_len = 8
+        while cand in reserved and ext_len <= len(digest):
+            cand = f"{base}_{digest[:ext_len]}"
+            ext_len += 2
+        return cand
+    return base
+
+
+def allocate_local_paper_ids(
+    pdf_paths: Collection[Path],
+    existing_ids: Collection[str] = (),
+    source_files_by_paper: Optional[Dict[str, str]] = None,
+) -> Dict[Path, str]:
+    """Deterministically assign paper IDs to local PDFs, preserving existing `source_file` ownership."""
+    assigned: Dict[Path, str] = {}
+    used: set[str] = set(existing_ids)
+    paths = sorted(Path(p) for p in pdf_paths)
+
+    src_map = source_files_by_paper or {}
+    path_by_resolved: Dict[Path, str] = {}
+    basenames: Dict[str, List[str]] = {}
+    for pid, spath in src_map.items():
+        if spath:
             try:
-                total_chunks += self.ingest_single_paper(paper)
-                success_count += 1
-            except Exception as e:
-                failed.append({"paper_id": paper.paper_id, "error": str(e)})
+                p_src = Path(spath)
+                path_by_resolved[p_src.resolve()] = pid
+                if p_src.name:
+                    basenames.setdefault(p_src.name, []).append(pid)
+            except OSError:
+                pass
+    unique_by_basename: Dict[str, str] = {
+        name: pids[0] for name, pids in basenames.items() if len(pids) == 1
+    }
 
-        if success_count > 0:
-            self.citation_graph.resolve_reference_titles(max_nodes=40)
-            self.citation_graph.save()
+    unmatched: List[Path] = []
+    for p in paths:
+        try:
+            owner_pid = path_by_resolved.get(p.resolve())
+        except OSError:
+            owner_pid = None
+        if owner_pid is None:
+            owner_pid = unique_by_basename.get(p.name)
+        if owner_pid is not None:
+            assigned[p] = owner_pid
+            used.add(owner_pid)
+        else:
+            unmatched.append(p)
 
-        return {
-            "papers_ingested": success_count,
-            "chunks_indexed": total_chunks,
-            "failed": failed,
-        }
+    # Backwards compatibility: match exact normalized IDs not claimed by a recorded source_file,
+    # allowing at most one file per legacy ID (prefer exact stem match over sanitized variant).
+    still_new: List[Path] = []
+    claimed_legacy: set[str] = set()
+    base_counts: Dict[str, int] = {}
+    for p in unmatched:
+        b = sanitize_local_paper_id(p.stem)
+        base_counts[b] = base_counts.get(b, 0) + 1
 
-    def ingest_single_paper(self, paper: PaperMetadata, force: bool = False) -> int:
-        """Download, enrich, parse, chunk, and index a single paper (skipping or replacing existing chunks)."""
-        if not force and self.citation_graph.graph.has_node(paper.paper_id):
-            if self.citation_graph.graph.nodes[paper.paper_id].get("ingested", False):
-                existing = sum(1 for c in self.vector_store.chunks_by_id.values() if c.paper_id == paper.paper_id)
-                if existing > 0:
-                    return 0
+    legacy_ordered = sorted(unmatched, key=lambda p: (0 if p.stem == sanitize_local_paper_id(p.stem) else 1, str(p)))
+    legacy_matched: set[Path] = set()
+    for p in legacy_ordered:
+        b = sanitize_local_paper_id(p.stem)
+        recorded_owner_src = src_map.get(b)
+        if b in existing_ids and not recorded_owner_src and b not in claimed_legacy:
+            assigned[p] = b
+            used.add(b)
+            claimed_legacy.add(b)
+            legacy_matched.add(p)
+    for p in unmatched:
+        if p not in legacy_matched:
+            still_new.append(p)
 
-        # Clear old chunks if re-indexing to avoid duplicates (COR-05)
-        self.vector_store.delete_paper_chunks(paper.paper_id)
+    # Reserve unique plain bases of remaining new files so generated hashes never steal another file's plain ID
+    reserved_plain = set(used)
+    for p in still_new:
+        b = sanitize_local_paper_id(p.stem)
+        if b not in used and base_counts.get(b, 0) == 1:
+            reserved_plain.add(b)
 
-        paper = self.fetcher.enrich_citations_openalex(paper)
-        pdf_path = self.fetcher.download_pdf(paper)
-        pages_data = self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper.paper_id)
-        chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
+    for p in still_new:
+        b = sanitize_local_paper_id(p.stem)
+        if b not in used and base_counts.get(b, 0) == 1:
+            cand = b
+        else:
+            digest = hashlib.sha256(p.stem.encode("utf-8")).hexdigest()
+            cand = f"{b}_{digest[:6]}"
+            ext_len = 8
+            suffix = 1
+            while cand in reserved_plain or cand in used:
+                if ext_len <= len(digest):
+                    cand = f"{b}_{digest[:ext_len]}"
+                    ext_len += 2
+                else:
+                    cand = f"{b}_{digest}_{suffix}"
+                    suffix += 1
+        assigned[p] = cand
+        used.add(cand)
+        reserved_plain.add(cand)
+    return assigned
 
-        indexed_count = self.vector_store.index_chunks(chunks)
-        self.citation_graph.add_paper(paper)
-        return indexed_count
 
-    def ingest_local_pdf(self, pdf_path: Path, title: Optional[str] = None) -> Dict[str, object]:
-        """Parse, chunk, and index a user-uploaded local PDF file."""
-        paper_id = pdf_path.stem.replace(" ", "_")
-        # Clear old chunks if this paper was previously uploaded (COR-05)
-        self.vector_store.delete_paper_chunks(paper_id)
+def infer_pdf_title(
+    pdf_path: Path,
+    pages_data: Optional[List[Dict]],
+    explicit_title: Optional[str] = None,
+) -> str:
+    """Infer a paper title from explicit input, first parsed Markdown line, or PDF filename."""
+    if explicit_title:
+        return explicit_title
+    inferred = pdf_path.stem.replace("_", " ").replace("-", " ")
+    if pages_data:
+        for line in pages_data[0].get("text", "").splitlines():
+            cleaned = line.lstrip("#* ").strip()
+            if cleaned and not cleaned.startswith("<!--"):
+                return cleaned[:140]
+    return inferred
 
-        pages_data = self.parser.parse_pdf_to_pages(pdf_path=pdf_path, paper_id=paper_id)
 
-        inferred_title = title or pdf_path.stem.replace("_", " ").replace("-", " ")
-        if not title and pages_data:
-            first_lines = [
-                line.lstrip("#* ").strip()
-                for line in pages_data[0]["text"].splitlines()
-                if line.strip() and not line.strip().startswith("<!--")
-            ]
-            if first_lines:
-                inferred_title = first_lines[0][:140]
+def validate_paper_id(paper_id: str) -> str:
+    """Validate paper_id against path traversal or empty/dot segments."""
+    pid = (paper_id or "").strip()
+    if not pid or pid in (".", "..") or "\\" in pid or "\x00" in pid:
+        raise ValueError(f"Invalid paper_id: '{paper_id}'")
+    parts = pid.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Invalid paper_id: '{paper_id}'")
+    return pid
 
-        paper = PaperMetadata(
-            paper_id=paper_id,
-            title=inferred_title,
-            authors=["Local Upload"],
-            local_pdf_path=str(pdf_path),
-            categories=["local-pdf"],
-        )
-        chunks = self.chunker.chunk_paper(paper=paper, pages_data=pages_data)
-        indexed_count = self.vector_store.index_chunks(chunks)
-        self.citation_graph.add_paper(paper)
-        self.citation_graph.save()
-        return {
-            "paper_id": paper_id,
-            "title": inferred_title,
-            "chunks_indexed": indexed_count,
-        }
 
-    def delete_paper(self, paper_id: str) -> int:
-        """Remove a paper from Vector Store, Citation Graph, and delete cached raw/parsed files."""
-        removed_chunks = self.vector_store.delete_paper_chunks(paper_id)
-        self.citation_graph.remove_paper(paper_id)
+def _is_within_dir(target: Path, base_dir: Path) -> bool:
+    try:
+        target.resolve().relative_to(base_dir.resolve())
+        return target.resolve() != base_dir.resolve()
+    except ValueError:
+        return False
 
-        # Clean up cached files from disk (COR-09)
-        safe_id = paper_id.replace("/", "_")
-        for pdf_file in settings.raw_pdf_dir.glob(f"{safe_id}.pdf"):
+
+def cleanup_paper_disk_files(
+    paper_id: str,
+    raw_pdf_dir: Optional[Path] = None,
+    parsed_md_dir: Optional[Path] = None,
+    source_file: Optional[str] = None,
+) -> None:
+    """Delete cached raw PDF, parsed Markdown, and multimodal output directory safely within data dirs."""
+    pid = validate_paper_id(paper_id)
+    safe_id = pid.replace("/", "_")
+    if safe_id in ("", ".", ".."):
+        return
+    target_raw_dir = raw_pdf_dir or settings.raw_pdf_dir
+    target_parsed_dir = parsed_md_dir or settings.parsed_md_dir
+    if source_file:
+        src_p = Path(source_file)
+        if src_p.exists() and src_p.is_file() and _is_within_dir(src_p, target_raw_dir):
             try:
-                pdf_file.unlink(missing_ok=True)
+                src_p.unlink(missing_ok=True)
             except Exception:
                 pass
-        for md_file in settings.parsed_md_dir.glob(f"{safe_id}*.md"):
-            try:
-                md_file.unlink(missing_ok=True)
-            except Exception:
-                pass
-        return removed_chunks
+    pdf_file = target_raw_dir / f"{safe_id}.pdf"
+    if pdf_file.exists() and _is_within_dir(pdf_file, target_raw_dir):
+        try:
+            pdf_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+    md_re = re.compile(rf"^{re.escape(safe_id)}(?:_page\d+|_html)?\.md$")
+    if target_parsed_dir.is_dir():
+        for fpath in target_parsed_dir.iterdir():
+            if fpath.is_file() and md_re.match(fpath.name) and _is_within_dir(fpath, target_parsed_dir):
+                try:
+                    fpath.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    parsed_subdir = target_parsed_dir / safe_id
+    if parsed_subdir.is_dir() and _is_within_dir(parsed_subdir, target_parsed_dir):
+        shutil.rmtree(parsed_subdir, ignore_errors=True)

@@ -1,53 +1,79 @@
+# =====================================================================
+# MiniNotebook Local Docker Compose
+#
+# Quick start (Gemini / OpenAI / Host Ollama):
+#   cp .env.example .env   # then set GEMINI_API_KEY (or LLM_PROVIDER=ollama)
+#   docker compose up -d --build
+#
+# Quick start with bundled Ollama inside Docker (100% offline/local):
+#   LLM_PROVIDER=ollama LLM_BASE_URL=http://ollama:11434/v1 LLM_MODEL=hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M docker compose --profile ollama up -d --build
+#   docker exec -it mininotebook_ollama ollama pull hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M
+#
+# With NVIDIA GPU (requires nvidia-container-toolkit):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d --build
+# =====================================================================
 services:
-  qdrant:
-    image: qdrant/qdrant:v1.12.6
-    container_name: mininotebook_qdrant
-    ports:
-      - "6333:6333"
-      - "6334:6334"
-    volumes:
-      - ./data/qdrant_server_storage:/qdrant/storage
-    healthcheck:
-      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/6333' || exit 1"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-      start_period: 3s
-    restart: unless-stopped
-    networks:
-      - mininotebook_net
-
   app:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: mininotebook_app
     ports:
-      - "8000:8000"
-    depends_on:
-      qdrant:
-        condition: service_healthy
+      - "${BIND_HOST:-127.0.0.1}:8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
     environment:
-      - QDRANT_URL=http://qdrant:6333
-      - QDRANT_COLLECTION_NAME=research_papers
       - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
       - LLM_MODEL=${LLM_MODEL:-gemini-2.5-flash}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - CUSTOM_API_KEY=${CUSTOM_API_KEY:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-}
-      - LLM_REASONING_EFFORT=${LLM_REASONING_EFFORT:-medium}
+      - LLM_REASONING_EFFORT=${LLM_REASONING_EFFORT:-off}
       - LLM_LANGUAGE=${LLM_LANGUAGE:-vi}
+      - RAG_ENGINE=lightrag
+      - EMBEDDING_BACKEND=${EMBEDDING_BACKEND:-fastembed}
+      - RERANKER_BACKEND=${RERANKER_BACKEND:-fastembed}
+      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-intfloat/multilingual-e5-large}
+      - RERANKER_MODEL=${RERANKER_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+      - LIGHTRAG_QUERY_MODE=${LIGHTRAG_QUERY_MODE:-hybrid}
+      - ARXIV_PREFER_HTML=${ARXIV_PREFER_HTML:-true}
+      - ARXIV_HTML_DOWNLOAD_IMAGES=${ARXIV_HTML_DOWNLOAD_IMAGES:-true}
+      - VLM_MODEL=${VLM_MODEL:-}
+      - VLM_BASE_URL=${VLM_BASE_URL:-}
+      - DRIVE_SYNC_DIR=${DRIVE_SYNC_DIR:-}
+      - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
+      - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
+      - ALLOW_PRIVATE_LLM_URLS=${ALLOW_PRIVATE_LLM_URLS:-false}
     volumes:
-      - ./data/raw_pdfs:/app/data/raw_pdfs
-      - ./data/parsed_md:/app/data/parsed_md
-      - ./data/models_cache:/app/data/models_cache
-      - ./data/citation_graph:/app/data/citation_graph
-      - ./data/vector_db:/app/data/vector_db
+      - mininotebook_data:/app/data
+      # Upgrade note (named volume vs bind mount):
+      # - Migrating existing host `./data`: `docker compose up -d --no-start && docker compose cp ./data/. app:/app/data && docker compose up -d`
+      # - Or to bind-mount `./data` directly, run `mkdir -p data && chown -R 1000:1000 data` and switch to `./data:/app/data`.
     restart: unless-stopped
-    networks:
-      - mininotebook_net
 
-networks:
-  mininotebook_net:
-    driver: bridge
+  ollama:
+    image: ollama/ollama:latest
+    container_name: mininotebook_ollama
+    profiles: ["ollama"]
+    ports:
+      - "${OLLAMA_BIND_HOST:-127.0.0.1}:11434:11434"
+    environment:
+      - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-16384}
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-10m}
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    restart: unless-stopped
+
+volumes:
+  mininotebook_data:
+  ollama_models:

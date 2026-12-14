@@ -5,7 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="application-name" content="MiniNotebook" />
   <title>MiniNotebook</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect x=%274%27 y=%274%27 width=%2756%27 height=%2756%27 rx=%2715%27 fill=%27%234f7cff%27/%3E%3Cpath d=%27M20 16h23a5 5 0 015 5v28H25a5 5 0 01-5-5V16zm0 0v28a5 5 0 005 5m-5-28h28M28 25v16m8-16v16%27 fill=%27none%27 stroke=%27white%27 stroke-width=%273.5%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="/static/img/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon-32.png" />
+  <link rel="icon" type="image/png" sizes="16x16" href="/static/img/favicon-16.png" />
+  <link rel="shortcut icon" href="/static/img/favicon.ico" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/img/apple-touch-icon.png" />
+  <link rel="manifest" href="/static/img/site.webmanifest" />
+  <meta name="theme-color" content="#3a5bd9" />
   <script>
     // Apply saved theme before first paint (no flash)
     (function () {
@@ -19,9 +25,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/css/offline-utilities.css">
   <script src="https://cdn.tailwindcss.com/3.4.16"></script>
-  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js" integrity="sha384-XQqX/4yiUGu+oyr87jvWzRuqBUK/adrY0DunhL+tID9m/9dwSpV8h9Fk/Sg6ifVQ" crossorigin="anonymous"></script>
 
   <script>
     tailwind.config = {
@@ -45,19 +52,27 @@
   <!-- ================= TOP BAR ================= -->
   <header class="h-16 px-4 flex items-center justify-between shrink-0 gap-4">
     <div class="flex items-center gap-3 min-w-0">
-      <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 shadow-sm" style="background: linear-gradient(145deg, #5b8cff, #7656d6);">
-        <svg class="w-[21px] h-[21px] text-white" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M5 4.75A1.75 1.75 0 016.75 3H20v17H6.75A1.75 1.75 0 015 18.25v-13.5zM5 6h15M9 3v17m4-12h4m-4 4h4"/>
-        </svg>
-      </div>
+      <img src="/static/img/favicon.svg" alt="MiniNotebook" width="36" height="36" class="w-9 h-9 rounded-xl shrink-0 shadow-sm select-none" />
       <span id="system-name" class="text-lg font-semibold tracking-tight t-strong select-none">MiniNotebook</span>
+      <div id="notebook-switcher" class="cs relative">
+        <button id="notebook-select-btn" type="button" onclick="toggleNotebookMenu(event)" class="chip cursor-pointer hover:opacity-90">
+          <span id="notebook-current-label" data-no-i18n="true" data-notebook-id="default" data-raw-title="Sổ tay nghiên cứu" class="truncate text-xs font-medium t-strong">Sổ tay nghiên cứu</span>
+          <svg class="cs-chev" viewBox="0 0 20 20" fill="currentColor"><path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/></svg>
+        </button>
+        <div id="notebook-menu" class="cs-menu" style="min-width: 240px;">
+          <div id="notebook-menu-list"></div>
+          <div class="border-t hairline mt-1 pt-1">
+            <button type="button" onclick="promptCreateNotebook()" class="cs-opt text-xs font-medium t-accent">+ Tạo sổ tay mới</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="flex items-center gap-1.5 shrink-0">
-      <div class="chip hidden sm:inline-flex">
+      <button type="button" onclick="openSettingsModal()" class="chip hidden sm:inline-flex cursor-pointer hover:opacity-90" title="Loại kết nối & Cấu hình LLM (Ctrl+I)">
         <span id="llm-dot" class="w-2 h-2 rounded-full" style="background: var(--faint)"></span>
         <span id="llm-status-badge" class="font-mono text-[11px]">Checking...</span>
-      </div>
+      </button>
       <button onclick="toggleTheme()" id="btn-theme" class="icon-btn" title="Chuyển Dark / Light">
         <svg id="icon-theme-sun" class="w-[18px] h-[18px] hidden" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
         <svg id="icon-theme-moon" class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3a7 7 0 009.79 9.79z"/></svg>
@@ -119,6 +134,7 @@
           <span id="center-title" class="text-[15px] font-medium t-strong px-1">Trò chuyện</span>
         </div>
         <div class="flex items-center gap-1">
+          <span id="chat-context-badge" class="hidden chip !py-0.5 !px-2 font-mono !text-[10px]"></span>
           <button onclick="clearConversation()" id="btn-clear" class="icon-btn" title="Xóa cuộc trò chuyện">
             <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M10 11v6m4-6v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg>
           </button>
@@ -136,9 +152,9 @@
 
             <!-- Notebook overview (empty state) -->
             <div id="notebook-overview" class="pt-6 pb-4 space-y-5">
-              <div class="text-5xl">📚</div>
+              <img src="/static/img/favicon.svg" alt="" width="48" height="48" class="w-12 h-12 rounded-xl shadow-sm select-none" aria-hidden="true" />
               <div>
-                <h2 id="overview-title" class="text-[28px] leading-tight font-medium t-strong">Sổ tay nghiên cứu</h2>
+                <h2 id="overview-title" data-no-i18n="true" data-notebook-id="default" data-raw-title="Sổ tay nghiên cứu" class="text-[28px] leading-tight font-medium t-strong">Sổ tay nghiên cứu</h2>
                 <div id="overview-sub" class="text-xs t-muted mt-1.5 font-mono">0 nguồn</div>
               </div>
               <p class="text-sm t-muted leading-relaxed max-w-xl">
@@ -340,7 +356,7 @@
             <input id="pdf-title" type="text" placeholder="Tự nhận diện từ PDF nếu để trống" class="field-lg" />
           </div>
 
-          <button onclick="uploadLocalPdf()" id="btn-do-upload" class="btn-fill w-full !py-3 !text-sm">Phân tích bằng RapidOCR & lập chỉ mục</button>
+          <button onclick="uploadLocalPdf()" id="btn-do-upload" class="btn-fill w-full !py-3 !text-sm">Phân tích PDF & lập chỉ mục</button>
         </div>
 
         <div id="ingest-msg" class="hidden mt-4 text-xs font-mono rounded-xl px-4 py-3 surface"></div>
@@ -368,27 +384,41 @@
       <div class="flex-1 overflow-y-auto px-7 pb-2 space-y-7">
         <section>
           <div class="section-title">Truy xuất</div>
-          <input type="hidden" id="cfg-search-mode" value="hybrid" />
-          <div class="space-y-2">
-            <button type="button" class="opt-card" data-retrieval="hybrid" onclick="setRetrieval('hybrid')">
+          <input type="hidden" id="cfg-lightrag-mode" value="hybrid" />
+          <div id="retrieval-lightrag-group" class="space-y-2">
+            <button type="button" class="opt-card" data-lightrag-mode="hybrid" onclick="setLightragMode('hybrid')">
               <span class="opt-radio"></span>
               <span class="min-w-0 text-left">
                 <span class="block text-[13px] font-medium t-strong">Hybrid <span class="chip !py-0 !px-2 !text-[10px] ml-1" style="color: var(--accent)">Khuyên dùng</span></span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Qdrant Dense + BM25 + CrossEncoder rerank</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Kết hợp thực thể cục bộ & tổng quan đồ thị tri thức</span>
               </span>
             </button>
-            <button type="button" class="opt-card" data-retrieval="dense" onclick="setRetrieval('dense')">
+            <button type="button" class="opt-card" data-lightrag-mode="mix" onclick="setLightragMode('mix')">
               <span class="opt-radio"></span>
               <span class="min-w-0 text-left">
-                <span class="block text-[13px] font-medium t-strong">Dense</span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ vector ngữ nghĩa (BGE-Small ONNX)</span>
+                <span class="block text-[13px] font-medium t-strong">Mix</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Đồ thị tri thức kết hợp truy xuất vector trực tiếp</span>
               </span>
             </button>
-            <button type="button" class="opt-card" data-retrieval="sparse" onclick="setRetrieval('sparse')">
+            <button type="button" class="opt-card" data-lightrag-mode="local" onclick="setLightragMode('local')">
               <span class="opt-radio"></span>
               <span class="min-w-0 text-left">
-                <span class="block text-[13px] font-medium t-strong">Sparse</span>
-                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ từ khóa (BM25Okapi)</span>
+                <span class="block text-[13px] font-medium t-strong">Local</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Tập trung vào thực thể và ngữ cảnh chi tiết</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-lightrag-mode="global" onclick="setLightragMode('global')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Global</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Tổng hợp quan hệ cấp cao trên toàn bộ kho tài liệu</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-lightrag-mode="naive" onclick="setLightragMode('naive')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Naive</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Truy xuất đoạn văn bản cơ bản không qua đồ thị</span>
               </span>
             </button>
           </div>
@@ -427,6 +457,10 @@
               </button>
             </div>
           </div>
+          <div class="mt-3">
+            <label class="field-label" for="cfg-api-auth-token">Server Auth Token <span class="t-faint font-normal">(nếu server bật API_AUTH_TOKEN)</span></label>
+            <input id="cfg-api-auth-token" type="password" placeholder="Để trống nếu server không yêu cầu token" autocomplete="off" oninput="saveApiAuthToken(this.value)" class="field-lg font-mono" />
+          </div>
         </section>
 
         <section>
@@ -460,14 +494,6 @@
     </div>
   </div>
 
-  <script src="/static/js/state.js"></script>
-  <script src="/static/js/api.js"></script>
-  <script src="/static/js/i18n.js"></script>
-  <script src="/static/js/theme.js"></script>
-  <script src="/static/js/ui.js"></script>
-  <script src="/static/js/sources.js"></script>
-  <script src="/static/js/chat.js"></script>
-  <script src="/static/js/markdown-editor.js"></script>
-  <script src="/static/js/main.js"></script>
+  <script type="module" src="/static/js/main.js"></script>
 </body>
 </html>

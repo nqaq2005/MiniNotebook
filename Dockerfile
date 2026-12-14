@@ -1,14 +1,18 @@
 # =====================================================================
-# Dockerfile for MiniNotebook Application
+# Dockerfile for MiniNotebook Application (Standalone Local / Docker)
 # =====================================================================
 FROM python:3.11-slim-bookworm
 
-# Python environment hardening
+# Python & model cache environment hardening
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    HF_HOME=/app/data/models_cache \
+    FASTEMBED_CACHE_PATH=/app/data/models_cache \
+    TF_ENABLE_ONEDNN_OPTS=0 \
+    TF_CPP_MIN_LOG_LEVEL=3
 
 # Install system runtime libraries needed by PyMuPDF, RapidOCR (OpenCV/ONNX), and curl
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -30,10 +34,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Pre-create data directories with correct permissions
 RUN mkdir -p /app/data/raw_pdfs \
              /app/data/parsed_md \
-             /app/data/vector_db \
              /app/data/models_cache \
              /app/data/citation_graph \
-             /app/data/qdrant_server_storage && \
+             /app/data/lightrag_storage && \
     chown -R appuser:appgroup /app
 
 # Copy application codebase
@@ -44,7 +47,7 @@ USER appuser
 EXPOSE 8000
 
 # Container liveness check
-HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -f http://localhost:8000/healthz || exit 1
 
 # Launch production ASGI server

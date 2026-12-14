@@ -1,23 +1,17 @@
 from pathlib import Path
 
 from src.agent.nodes import LLMClient
-from src.agent.workflow import LiteratureReviewAgent
 from src.evaluation.eval_pipeline import EvalSample, RAGEvaluator
 from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HashingEmbedder, HybridVectorStore
+from src.indexing.vector_store import HashingEmbedder
 from src.models.schemas import PaperMetadata, SectionChunk
-from src.retrieval.hybrid_retriever import HybridGraphRetriever
+from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.reranker import CrossEncoderReranker
+from tests.test_lightrag_engine import FakeLightRAG
 
 
-def build_mock_literature_agent(tmp_path: Path) -> LiteratureReviewAgent:
-    vector_store = HybridVectorStore(
-        embedder=HashingEmbedder(dimension=128),
-        collection_name="test_agent_collection",
-        in_memory=True,
-    )
+def build_mock_literature_agent(tmp_path: Path) -> LightRAGEngine:
     citation_graph = CitationGraphStore(graph_path=tmp_path / "graph.json")
-
     citation_graph.add_paper(
         PaperMetadata(
             paper_id="2106.09685",
@@ -33,66 +27,77 @@ def build_mock_literature_agent(tmp_path: Path) -> LiteratureReviewAgent:
         )
     )
 
-    vector_store.index_chunks(
-        [
-            SectionChunk(
-                chunk_id="2106.09685_sec1_0",
-                paper_id="2106.09685",
-                paper_title="LoRA: Low-Rank Adaptation of Large Language Models",
-                section_title="2 Low-Rank Parametrization",
-                page_numbers=[2],
-                content="LoRA freezes the pretrained model weights and injects trainable rank decomposition matrices into each layer of the Transformer architecture.",
-            ),
-            SectionChunk(
-                chunk_id="2305.14314_sec1_0",
-                paper_id="2305.14314",
-                paper_title="QLoRA: Efficient Finetuning of Quantized LLMs",
-                section_title="3 QLoRA Finetuning",
-                page_numbers=[3],
-                content="QLoRA backpropagates gradients through a frozen 4-bit quantized pretrained language model into Low Rank Adapters using 4-bit NormalFloat (NF4).",
-            ),
-        ]
-    )
-
-    retriever = HybridGraphRetriever(
-        vector_store=vector_store,
-        citation_graph=citation_graph,
+    fake_lr = FakeLightRAG()
+    engine = LightRAGEngine(
+        working_dir=tmp_path / "lr",
+        embedder=HashingEmbedder(dimension=128),
         reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=citation_graph,
+        llm_client=LLMClient(provider="gemini", api_key=""),
+        lightrag_instance=fake_lr,
     )
-    return LiteratureReviewAgent(retriever=retriever)
+    chunks = [
+        SectionChunk(
+            chunk_id="2106.09685_sec1_0",
+            paper_id="2106.09685",
+            paper_title="LoRA: Low-Rank Adaptation of Large Language Models",
+            section_title="2 Low-Rank Parametrization",
+            page_numbers=[2],
+            content="LoRA freezes the pretrained model weights and injects trainable rank decomposition matrices into each layer of the Transformer architecture.",
+        ),
+        SectionChunk(
+            chunk_id="2305.14314_sec1_0",
+            paper_id="2305.14314",
+            paper_title="QLoRA: Efficient Finetuning of Quantized LLMs",
+            section_title="3 QLoRA Finetuning",
+            page_numbers=[3],
+            content="QLoRA backpropagates gradients through a frozen 4-bit quantized pretrained language model into Low Rank Adapters using 4-bit NormalFloat (NF4).",
+        ),
+    ]
+    for c in chunks:
+        fake_lr.docs[c.chunk_id] = engine._format_provenance_chunk(c, c.paper_title)
+        engine.chunks_by_id[c.chunk_id] = c
+        engine.doc_ids_by_paper.setdefault(c.paper_id, []).append(c.chunk_id)
+    return engine
 
 
 def test_agentic_query_decomposition_and_grounded_synthesis(tmp_path: Path):
     agent = build_mock_literature_agent(tmp_path)
-    question = "Compare LoRA vs QLoRA for finetuning large language models"
+    try:
+        question = "Compare LoRA vs QLoRA for finetuning large language models"
 
-    response = agent.run(question)
+        response = agent.run(question)
 
-    assert len(response.sub_queries) >= 2
-    assert len(response.citations) == 2
-    assert response.is_grounded is True
-    assert "2106.09685" in response.answer
-    assert "2305.14314" in response.answer
+        assert len(response.sub_queries) >= 2
+        assert len(response.citations) == 2
+        assert response.is_grounded is True
+        assert "2106.09685" in response.answer
+        assert "2305.14314" in response.answer
+    finally:
+        agent.close()
 
 
 def test_rag_evaluation_pipeline(tmp_path: Path):
     agent = build_mock_literature_agent(tmp_path)
-    evaluator = RAGEvaluator()
+    try:
+        evaluator = RAGEvaluator()
 
-    samples = [
-        EvalSample(
-            question="Compare LoRA vs QLoRA quantization and rank decomposition",
-            expected_paper_ids=["2106.09685", "2305.14314"],
-            expected_keywords=["4-bit", "NormalFloat", "rank"],
-        )
-    ]
+        samples = [
+            EvalSample(
+                question="Compare LoRA vs QLoRA quantization and rank decomposition",
+                expected_paper_ids=["2106.09685", "2305.14314"],
+                expected_keywords=["4-bit", "NormalFloat", "rank"],
+            )
+        ]
 
-    summary = evaluator.run_benchmark(agent=agent, samples=samples)
-    assert summary["num_samples"] == 1
-    assert summary["mean_context_precision"] == 1.0
-    assert summary["mean_context_recall"] == 1.0
-    assert summary["mean_citation_faithfulness"] >= 0.85
-    assert summary["mean_answer_relevance"] > 0.5
+        summary = evaluator.run_benchmark(agent=agent, samples=samples)
+        assert summary["num_samples"] == 1
+        assert summary["mean_context_precision"] == 1.0
+        assert summary["mean_context_recall"] == 1.0
+        assert summary["mean_citation_faithfulness"] >= 0.85
+        assert summary["mean_answer_relevance"] > 0.5
+    finally:
+        agent.close()
 
 
 def test_llm_client_custom_url_and_gemini_resolution():
@@ -135,10 +140,15 @@ def test_llm_client_custom_url_and_gemini_resolution():
     assert custom_client.resolve_endpoint_url() == "http://localhost:11434/v1/chat/completions"
 
 
-def test_llm_client_reasoning_effort_propagation():
-    # 1. Default should be 'medium'
+def test_llm_client_reasoning_effort_propagation(monkeypatch):
+    from src.config import Settings
+
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
+    assert Settings(_env_file=None).llm_reasoning_effort == "off"
+
+    # 1. Default should be 'off' (safe for OpenAI-compatible servers that reject reasoning_effort)
     client_default = LLMClient(provider="custom", base_url="http://localhost:11434/v1")
-    assert client_default.reasoning_effort == "medium"
+    assert client_default.reasoning_effort == "off"
 
     # 2. Explicit custom effort
     client_low = LLMClient(

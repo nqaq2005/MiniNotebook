@@ -1,6 +1,13 @@
 from datetime import date
-from typing import List, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
+
+
+class ChatTurn(BaseModel):
+    """A single user or assistant turn in a multi-turn research conversation."""
+
+    role: Literal["user", "assistant"] = Field(default="user", description="Speaker role")
+    content: str = Field(..., description="Plain or Markdown message content")
 
 
 class PaperMetadata(BaseModel):
@@ -9,16 +16,20 @@ class PaperMetadata(BaseModel):
     paper_id: str = Field(..., description="Unique identifier (e.g., ArXiv ID like '2305.14314')")
     title: str = Field(..., description="Full title of the paper")
     authors: List[str] = Field(default_factory=list, description="List of author names")
-    published_date: Optional[date] = Field(None, description="Publication date")
-    abstract: str = Field("", description="Paper abstract")
+    published_date: Optional[date] = Field(default=None, description="Publication date")
+    abstract: str = Field(default="", description="Paper abstract")
     categories: List[str] = Field(default_factory=list, description="ArXiv/subject categories")
-    pdf_url: Optional[str] = Field(None, description="Direct URL to the PDF")
-    local_pdf_path: Optional[str] = Field(None, description="Local path to downloaded PDF")
+    pdf_url: Optional[str] = Field(default=None, description="Direct URL to the PDF")
+    local_pdf_path: Optional[str] = Field(default=None, description="Local path to downloaded PDF")
     references: List[str] = Field(
         default_factory=list,
         description="List of referenced paper IDs or titles for the citation graph",
     )
-    citation_count: int = Field(0, description="Number of incoming citations (if available)")
+    citation_count: int = Field(default=0, description="Number of incoming citations (if available)")
+    openalex_id: Optional[str] = Field(
+        default=None,
+        description="Optional OpenAlex Work ID (e.g., 'W2963403868') for citation reconciliation",
+    )
 
 
 class SectionChunk(BaseModel):
@@ -27,18 +38,29 @@ class SectionChunk(BaseModel):
     chunk_id: str = Field(..., description="Unique chunk identifier (e.g. '2305.14314_sec2_0')")
     paper_id: str = Field(..., description="Parent paper identifier")
     paper_title: str = Field(..., description="Parent paper title")
-    section_title: str = Field(..., description="Section heading (e.g., '3. Methodology')")
+    section_title: str = Field(..., description="Section heading or breadcrumb (e.g., '3. Method > 3.2 Loss')")
+    section_path: List[str] = Field(
+        default_factory=list,
+        description="Hierarchical section breadcrumb path from top-level heading to current subsection",
+    )
+    parent_id: Optional[str] = Field(
+        default=None,
+        description="Optional parent chunk identifier for Parent-Child (Small-to-Big) retrieval",
+    )
     page_numbers: List[int] = Field(default_factory=list, description="Pages covered by this chunk")
     content: str = Field(..., description="Markdown text content of the chunk")
-    token_estimate: int = Field(0, description="Approximate token count")
+    token_estimate: int = Field(default=0, description="Approximate token count")
+    image_path: Optional[str] = Field(
+        default=None,
+        description="Optional path to extracted figure image for multimodal reranking",
+    )
 
 
 class RetrievedPassage(BaseModel):
     """A retrieved chunk along with relevance scores and citation info."""
 
     chunk: SectionChunk
-    dense_score: float = 0.0
-    sparse_score: float = 0.0
+    retrieval_score: float = 0.0
     rerank_score: float = 0.0
 
     @property

@@ -1,14 +1,23 @@
 /**
- * state.js - Centralized application state and localStorage helpers
+ * state.js - Centralized application state and storage helpers
  */
 
-window.globalState = {
-  papers: [],
-  lastCitations: []
+const _lsGet = (k, fb = '') => {
+  try { return localStorage.getItem(k) || fb; } catch (e) { return fb; }
 };
 
-window.showAllLabels = true;
-window.currentLanguage = localStorage.getItem('mininotebook_lang') || localStorage.getItem('scholar_lang') || 'vi';
+export const globalState = {
+  papers: [],
+  notebooks: [],
+  currentNotebookId: _lsGet('mininotebook_active_notebook', 'default'),
+  chatHistory: [],
+  lastCitations: [],
+  serverConfig: {},
+  ragEngine: 'lightrag'
+};
 
+window.globalState = globalState;
+window.showAllLabels = true;
+window.currentLanguage = _lsGet('mininotebook_lang') || _lsGet('scholar_lang') || 'vi';
 window.currentIngestTab = 'arxiv';
 window.activeController = null;

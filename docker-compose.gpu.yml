@@ -1,0 +1,14 @@
+# =====================================================================
+# NVIDIA GPU Override for MiniNotebook Docker Compose
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml --profile ollama up -d --build
+# =====================================================================
+services:
+  ollama:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

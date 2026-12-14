@@ -20,6 +20,9 @@ __pycache__
 *.zip
 mininotebook.zip
 BAO_CAO_DANH_GIA_MA_NGUON.md
+MiniNotebook_slim_codebase_*/
+*.excalidraw
+*.ipynb
 
 # Runtime data (mounted dynamically via Docker volumes)
 data/
