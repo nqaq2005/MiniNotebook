@@ -76,13 +76,13 @@ class FastEmbedder:
 
     def _format_passage(self, text: str) -> str:
         s = str(text or "")
-        if self._is_e5 and not s.lstrip().lower().startswith(("passage:", "query:")):
+        if self._is_e5 and not s.lstrip().lower().startswith("passage:"):
             return f"passage: {s}"
         return s
 
     def _format_query(self, text: str) -> str:
         s = str(text or "")
-        if self._is_e5 and not s.lstrip().lower().startswith(("query:", "passage:")):
+        if self._is_e5 and not s.lstrip().lower().startswith("query:"):
             return f"query: {s}"
         return s
 
@@ -100,9 +100,17 @@ class FastEmbedder:
                 cache_dir=str(cache_dir),
                 local_files_only=has_cached,
             )
-        except ValueError:
-            # Unsupported model name in fastembed — fail immediately instead of retrying
-            raise
+        except ValueError as exc:
+            msg = str(exc).lower()
+            if has_cached and ("could not load model" in msg or "from any source" in msg):
+                self.model = TextEmbedding(
+                    model_name=model_name,
+                    cache_dir=str(cache_dir),
+                    local_files_only=False,
+                )
+            else:
+                # Unsupported model name in fastembed — fail immediately instead of retrying
+                raise
         except Exception:
             self.model = TextEmbedding(
                 model_name=model_name,
@@ -188,4 +196,6 @@ def get_default_embedder(
         RuntimeWarning,
         stacklevel=2,
     )
-    return HashingEmbedder()
+    fallback_emb = HashingEmbedder()
+    setattr(fallback_emb, "_is_auto_fallback", True)
+    return fallback_emb

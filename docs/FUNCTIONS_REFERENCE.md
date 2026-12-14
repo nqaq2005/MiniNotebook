@@ -151,7 +151,7 @@ Engine Graph-RAG đa phương thức cốt lõi (kết hợp LightRAG + RAG-Anyt
   - `_query_raw_contexts_async(sub_queries, active_mode) -> List[str]`: Truy vấn LightRAG ở chế độ `hybrid`/`mix`/`local`/`global`/`naive` trong ngữ cảnh `_EMBED_IS_QUERY=True`.
   - `_reconstruct_passages_and_kg(question, sub_queries, raw_contexts, paper_id_filter=None)`: Khôi phục `RetrievedPassage` từ thẻ `chunk_id`, chấm điểm bằng `CrossEncoderReranker` và lọc theo bài báo.
   - `run(question, language='vi', paper_id_filter=None, mode=None, llm_client=None) -> SynthesisResponse`: Thực thi đồng bộ toàn bộ 4 bước Agentic RAG.
-  - `run_stream(...) -> Iterator[Dict[str, Any]]`: Thực thi dạng streaming NDJSON (`meta` → `thinking`/`token`/`fallback` → `done`).
+  - `run_stream(...) -> Iterator[Dict[str, Any]]`: Thực thi dạng streaming NDJSON (`status` → `sources` → `status` → `thinking`/`token`/`fallback` → `done`).
 
 ---
 

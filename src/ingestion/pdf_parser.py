@@ -39,9 +39,26 @@ class AcademicPDFParser:
         try:
             page_chunks = pymupdf4llm.to_markdown(str(pdf_path), **kwargs)
             if isinstance(page_chunks, str):
-                text = page_chunks.strip()
-                pages_data.append({"page": 1, "text": text})
-                full_md_parts.append(f"<!-- PAGE 1 -->\n{text}")
+                import pymupdf
+
+                with pymupdf.open(str(pdf_path)) as doc:
+                    n_pages = len(doc)
+                    if n_pages <= 1:
+                        text = page_chunks.strip()
+                        pages_data.append({"page": 1, "text": text})
+                        full_md_parts.append(f"<!-- PAGE 1 -->\n{text}")
+                    else:
+                        for idx in range(n_pages):
+                            page_num = idx + 1
+                            text = ""
+                            if "pages" in inspect.signature(pymupdf4llm.to_markdown).parameters:
+                                res_p = pymupdf4llm.to_markdown(str(pdf_path), pages=[idx], **{k: v for k, v in kwargs.items() if k != "page_chunks"})
+                                if isinstance(res_p, str):
+                                    text = res_p.strip()
+                            if not text:
+                                text = str(doc[idx].get_text("text") or "").strip()
+                            pages_data.append({"page": page_num, "text": text})
+                            full_md_parts.append(f"<!-- PAGE {page_num} -->\n{text}")
             else:
                 for idx, page in enumerate(page_chunks):
                     if isinstance(page, dict):

@@ -31,7 +31,8 @@ class _FakeKVStore:
         self.persisted += 1
 
 
-def test_default_equation_processing_disabled():
+def test_default_equation_processing_disabled(monkeypatch):
+    monkeypatch.delenv("RAG_ANYTHING_ENABLE_EQUATION", raising=False)
     fresh = Settings(_env_file=None)
     assert fresh.rag_anything_enable_equation is False
 

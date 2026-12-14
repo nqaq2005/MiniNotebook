@@ -2,7 +2,7 @@ import json
 import logging
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, cast
 import httpx
 import networkx as nx
 
@@ -100,12 +100,29 @@ class CitationGraphStore:
                 self.graph.add_edge(paper.paper_id, target_id)
 
     def remove_paper(self, paper_id: str) -> None:
-        """Remove an ingested paper and prune any orphaned external reference nodes."""
+        """Remove an ingested paper while preserving incoming citations from remaining papers."""
         with self._lock:
             if not self.graph.has_node(paper_id):
                 return
+            attrs = dict(self.graph.nodes[paper_id])
+            citers = [c for c in self.graph.predecessors(paper_id) if c != paper_id]
             neighbors = list(self.graph.successors(paper_id))
-            self.graph.remove_node(paper_id)
+            if citers:
+                # Downgrade to a non-ingested reference node so remaining papers keep their citations
+                out_edges = list(self.graph.out_edges(paper_id))
+                self.graph.remove_edges_from(out_edges)
+                ref_id = str(attrs.get("openalex_id") or paper_id)
+                title = attrs.get("title") or f"External Reference ({ref_id})"
+                if ref_id != paper_id:
+                    self.graph.add_node(ref_id, title=title, ingested=False)
+                    for citer_id in citers:
+                        self.graph.add_edge(citer_id, ref_id)
+                    self.graph.remove_node(paper_id)
+                else:
+                    self.graph.nodes[paper_id]["ingested"] = False
+                    self.graph.nodes[paper_id]["title"] = title
+            else:
+                self.graph.remove_node(paper_id)
             for nb in neighbors:
                 if (
                     self.graph.has_node(nb)
@@ -188,7 +205,7 @@ class CitationGraphStore:
                     try:
                         self.graph = nx.node_link_graph(raw, directed=True, edges=edge_key)
                     except TypeError:
-                        self.graph = nx.node_link_graph(raw, directed=True)
+                        self.graph = cast(Any, nx.node_link_graph)(raw, directed=True, link=edge_key)
                 except (ValueError, KeyError, TypeError, AttributeError, nx.NetworkXError) as exc:
                     corrupt_backup = self.graph_path.with_suffix(".json.corrupt")
                     logger.warning("Corrupt citation graph at '%s' (%s); backing up to '%s' and resetting.", self.graph_path, exc, corrupt_backup)

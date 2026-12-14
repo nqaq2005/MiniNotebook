@@ -4,7 +4,7 @@ import logging
 import re
 import socket
 import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 import httpx
 
@@ -28,8 +28,8 @@ class _ThinkTagRouter:
 
     OPEN, CLOSE = "<think>", "</think>"
 
-    def __init__(self) -> None:
-        self.in_think = False
+    def __init__(self, start_in_thinking: bool = False) -> None:
+        self.in_think = start_in_thinking
         self.buf = ""
 
     def _channel(self) -> str:
@@ -139,7 +139,7 @@ class LLMClient:
             b.strip().rstrip("/")
             for b in (
                 self.PROVIDER_DEFAULT_BASE_URLS.get(self.provider, ""),
-                env_base,
+                env_base if (self.provider == env_provider or self.provider in ("custom", "openai_compatible")) else "",
                 self.DEFAULT_GEMINI_BASE_URL if self.provider == "gemini" else "",
             )
             if b and b.strip()
@@ -360,7 +360,13 @@ class LLMClient:
             return True
         return ":11434" in (url or self.base_url or "").lower()
 
-    def _stream_openai(self, client: httpx.Client, messages: List[Dict], temperature: float) -> Iterator[StreamEvent]:
+    def _stream_openai(
+        self,
+        client: httpx.Client,
+        messages: List[Dict],
+        temperature: float,
+        max_tokens: Optional[int] = None,
+    ) -> Iterator[StreamEvent]:
         url = self.resolve_endpoint_url(stream=True)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if self._is_valid_key(self.api_key):
@@ -381,14 +387,15 @@ class LLMClient:
             else:
                 req_messages.insert(0, {"role": "system", "content": "/no_think"})
 
+        eff_max_tokens = max_tokens if (max_tokens is not None and max_tokens > 0) else self.max_tokens
         payload: Dict = {
             "model": self.model_name,
             "messages": req_messages,
             "temperature": temperature,
             "stream": True,
         }
-        if self.max_tokens and self.max_tokens > 0:
-            payload["max_tokens"] = self.max_tokens
+        if eff_max_tokens and eff_max_tokens > 0:
+            payload["max_tokens"] = eff_max_tokens
         sent_think_off = False
         if sent_reasoning:
             payload["reasoning_effort"] = self.reasoning_effort
@@ -396,8 +403,10 @@ class LLMClient:
             payload["think"] = False
             sent_think_off = True
 
+        start_in_thinking = bool(is_ollama and sent_reasoning and ("qwen3" in self.model_name.lower() or "deepseek" in self.model_name.lower()))
+
         def _do_stream(req_payload: Dict) -> Iterator[StreamEvent]:
-            router = _ThinkTagRouter()
+            router = _ThinkTagRouter(start_in_thinking=start_in_thinking)
             with client.stream("POST", url, json=req_payload, headers=headers) as resp:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")[:300]
@@ -450,14 +459,22 @@ class LLMClient:
             else:
                 raise
 
-    def _stream_gemini(self, client: httpx.Client, system: Optional[str], prompt: str, temperature: float) -> Iterator[StreamEvent]:
+    def _stream_gemini(
+        self,
+        client: httpx.Client,
+        system: Optional[str],
+        prompt: str,
+        temperature: float,
+        max_tokens: Optional[int] = None,
+    ) -> Iterator[StreamEvent]:
         url = self.resolve_endpoint_url(stream=True)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if self._is_valid_key(self.api_key):
             headers["x-goog-api-key"] = self.api_key
         gen_cfg: Dict = {"temperature": temperature}
-        if self.max_tokens and self.max_tokens > 0:
-            gen_cfg["maxOutputTokens"] = self.max_tokens
+        eff_max_tokens = max_tokens if (max_tokens is not None and max_tokens > 0) else self.max_tokens
+        if eff_max_tokens and eff_max_tokens > 0:
+            gen_cfg["maxOutputTokens"] = eff_max_tokens
         sent_thinking = False
         if self.reasoning_effort:
             effort = self.reasoning_effort.lower()
@@ -506,6 +523,7 @@ class LLMClient:
         prompt: str,
         temperature: float = 0.2,
         system: Optional[str] = None,
+        max_tokens: Optional[int] = None,
     ) -> Iterator[StreamEvent]:
         """
         Yield ("thinking", text) / ("token", text) events as soon as the model produces them.
@@ -521,9 +539,9 @@ class LLMClient:
                     if system:
                         messages.append({"role": "system", "content": system})
                     messages.append({"role": "user", "content": prompt})
-                    yield from self._stream_openai(client, messages, temperature)
+                    yield from self._stream_openai(client, messages, temperature, max_tokens=max_tokens)
                 else:
-                    yield from self._stream_gemini(client, system, prompt, temperature)
+                    yield from self._stream_gemini(client, system, prompt, temperature, max_tokens=max_tokens)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             logger.warning(f"{self.provider} request failed: {self.last_error}")
@@ -535,8 +553,6 @@ class LLMClient:
             return None
         try:
             text = "".join(t for kind, t in self.stream(prompt, temperature, system) if kind == "token").strip()
-            if "</think>" in text:
-                text = text.rsplit("</think>", 1)[-1].strip()
             return text or None
         except Exception:
             return None
@@ -608,19 +624,53 @@ def extract_citation_spans(text: str) -> List[Tuple[int, int, str]]:
     return spans
 
 
-def extract_citation_ids(text: str) -> List[str]:
+_ARXIV_CIT_ID_RE = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$", re.IGNORECASE)
+_LIKELY_PAPER_ID_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$")
+
+
+def normalize_arxiv_citation_id(paper_id: str) -> str:
+    """Strip `vN` version suffix only when `paper_id` is an arXiv ID (preserving local IDs like `studyv2`)."""
+    pid = (paper_id or "").strip()
+    if _ARXIV_CIT_ID_RE.match(pid):
+        return re.sub(r"v\d+$", "", pid, flags=re.IGNORECASE)
+    return pid
+
+
+def extract_citation_ids(text: str, valid_ids: Optional[Set[str]] = None) -> List[str]:
     """Extract cited paper IDs from `[paper_id: Section, p.X]` and semicolon multi-citations."""
     cited: List[str] = []
+    known = valid_ids or set()
+    known_norm = {normalize_arxiv_citation_id(x) for x in known} | known
     for _, _, raw_bracket in extract_citation_spans(text):
         if ":" not in raw_bracket:
             continue
-        for seg in raw_bracket.split(";"):
+        segs = [s for s in raw_bracket.split(";")]
+        if len(segs) == 1:
+            prefix = segs[0].split(":", 1)[0].strip()
+            if prefix and (prefix in known or prefix.lower() not in NON_CITATION_PREFIXES):
+                cited.append(prefix)
+            continue
+
+        # Multi-segment `[id1: sec1; id2: sec2]` — avoid splitting section headings that contain `;` and `:`
+        first_prefix = segs[0].split(":", 1)[0].strip()
+        extra_prefixes: List[str] = []
+        for seg in segs[1:]:
             if ":" not in seg:
                 continue
-            prefix = seg.split(":", 1)[0].strip()
-            if not prefix or prefix.lower() in NON_CITATION_PREFIXES:
-                continue
-            cited.append(prefix)
+            cand = seg.split(":", 1)[0].strip()
+            if cand and (
+                cand in known
+                or normalize_arxiv_citation_id(cand) in known_norm
+                or (
+                    _LIKELY_PAPER_ID_RE.match(cand)
+                    and cand.lower() not in NON_CITATION_PREFIXES
+                    and bool(re.search(r"[\d_./-]", cand))
+                )
+            ):
+                extra_prefixes.append(cand)
+        if first_prefix and (first_prefix in known or first_prefix.lower() not in NON_CITATION_PREFIXES):
+            cited.append(first_prefix)
+        cited.extend(extra_prefixes)
     return cited
 
 
@@ -743,10 +793,31 @@ class AgentNodes:
             for turn in reversed(history):
                 pids = list(dict.fromkeys(extract_citation_ids(turn.content)))
                 if len(pids) >= 2:
-                    anchors.append(pids[0] if prefer_first else pids[1])
-                    break
-                if len(pids) >= 2:
-                    anchors.append(pids[0] if prefer_first else pids[1])
+                    if anchors:
+                        ent_re = re.compile(rf"(?<!\w){re.escape(anchors[0])}(?!\w)", re.IGNORECASE)
+                        best_pre: Optional[Tuple[int, str]] = None
+                        best_post: Optional[Tuple[int, str]] = None
+                        for pid in pids:
+                            pos = turn.content.find(pid)
+                            if pos < 0:
+                                continue
+                            pre = turn.content[max(0, pos - 60) : pos]
+                            pre_matches = list(ent_re.finditer(pre))
+                            if pre_matches:
+                                dist = len(pre) - pre_matches[-1].end()
+                                if best_pre is None or dist < best_pre[0]:
+                                    best_pre = (dist, pid)
+                                continue
+                            post = turn.content[pos : pos + 40]
+                            post_match = ent_re.search(post)
+                            if post_match:
+                                dist = post_match.start()
+                                if best_post is None or dist < best_post[0]:
+                                    best_post = (dist, pid)
+                        matched_pid = (best_pre[1] if best_pre else (best_post[1] if best_post else None))
+                        anchors.append(matched_pid or pids[0 if prefer_first else 1])
+                    else:
+                        anchors.append(pids[0] if prefer_first else pids[1])
                     break
 
         if not anchors:
@@ -770,9 +841,10 @@ class AgentNodes:
         """Format recent conversation turns with old citation tags stripped so claims stay grounded in current passages."""
         if not history:
             return ""
-        lines: List[str] = []
+        selected_rev: List[str] = []
         used = 0
-        for turn in history[-6:]:
+        # Select newest turns first within the budget, then restore chronological order
+        for turn in reversed(history[-6:]):
             clean = " ".join(strip_citation_spans(turn.content).split()).strip()
             if not clean:
                 continue
@@ -781,10 +853,11 @@ class AgentNodes:
             line = f"{turn.role.upper()}: {clean}"
             if used + len(line) > max_total_chars:
                 break
-            lines.append(line)
+            selected_rev.append(line)
             used += len(line) + 1
-        if not lines:
+        if not selected_rev:
             return ""
+        lines = list(reversed(selected_rev))
         return (
             "Recent Conversation History (use ONLY to resolve follow-up references/pronouns; "
             "every factual claim in your answer MUST still be backed by and cited from Context Passages above):\n"
@@ -972,8 +1045,6 @@ class AgentNodes:
             state["llm_ms"] = round((time.perf_counter() - t0) * 1000)
 
             answer = "".join(answer_parts).strip()
-            if "</think>" in answer:
-                answer = answer.rsplit("</think>", 1)[-1].strip()
             if answer:
                 state["draft_answer"] = answer
                 return
@@ -1005,9 +1076,9 @@ class AgentNodes:
             return state
 
         valid_paper_ids = {p.chunk.paper_id for p in passages}
-        valid_normalized = {re.sub(r"v\d+$", "", pid, flags=re.IGNORECASE) for pid in valid_paper_ids} | valid_paper_ids
+        valid_normalized = {normalize_arxiv_citation_id(pid) for pid in valid_paper_ids} | valid_paper_ids
 
-        cited_brackets = extract_citation_ids(answer)
+        cited_brackets = extract_citation_ids(answer, valid_ids=valid_paper_ids)
 
         if not cited_brackets:
             state["is_grounded"] = False
@@ -1017,7 +1088,7 @@ class AgentNodes:
 
         verified_citations = [
             cid for cid in cited_brackets
-            if cid in valid_paper_ids or re.sub(r"v\d+$", "", cid, flags=re.IGNORECASE) in valid_normalized
+            if cid in valid_paper_ids or normalize_arxiv_citation_id(cid) in valid_normalized
         ]
         id_score = len(verified_citations) / len(cited_brackets)
 

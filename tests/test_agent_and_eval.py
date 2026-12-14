@@ -63,35 +63,41 @@ def build_mock_literature_agent(tmp_path: Path) -> LightRAGEngine:
 
 def test_agentic_query_decomposition_and_grounded_synthesis(tmp_path: Path):
     agent = build_mock_literature_agent(tmp_path)
-    question = "Compare LoRA vs QLoRA for finetuning large language models"
+    try:
+        question = "Compare LoRA vs QLoRA for finetuning large language models"
 
-    response = agent.run(question)
+        response = agent.run(question)
 
-    assert len(response.sub_queries) >= 2
-    assert len(response.citations) == 2
-    assert response.is_grounded is True
-    assert "2106.09685" in response.answer
-    assert "2305.14314" in response.answer
+        assert len(response.sub_queries) >= 2
+        assert len(response.citations) == 2
+        assert response.is_grounded is True
+        assert "2106.09685" in response.answer
+        assert "2305.14314" in response.answer
+    finally:
+        agent.close()
 
 
 def test_rag_evaluation_pipeline(tmp_path: Path):
     agent = build_mock_literature_agent(tmp_path)
-    evaluator = RAGEvaluator()
+    try:
+        evaluator = RAGEvaluator()
 
-    samples = [
-        EvalSample(
-            question="Compare LoRA vs QLoRA quantization and rank decomposition",
-            expected_paper_ids=["2106.09685", "2305.14314"],
-            expected_keywords=["4-bit", "NormalFloat", "rank"],
-        )
-    ]
+        samples = [
+            EvalSample(
+                question="Compare LoRA vs QLoRA quantization and rank decomposition",
+                expected_paper_ids=["2106.09685", "2305.14314"],
+                expected_keywords=["4-bit", "NormalFloat", "rank"],
+            )
+        ]
 
-    summary = evaluator.run_benchmark(agent=agent, samples=samples)
-    assert summary["num_samples"] == 1
-    assert summary["mean_context_precision"] == 1.0
-    assert summary["mean_context_recall"] == 1.0
-    assert summary["mean_citation_faithfulness"] >= 0.85
-    assert summary["mean_answer_relevance"] > 0.5
+        summary = evaluator.run_benchmark(agent=agent, samples=samples)
+        assert summary["num_samples"] == 1
+        assert summary["mean_context_precision"] == 1.0
+        assert summary["mean_context_recall"] == 1.0
+        assert summary["mean_citation_faithfulness"] >= 0.85
+        assert summary["mean_answer_relevance"] > 0.5
+    finally:
+        agent.close()
 
 
 def test_llm_client_custom_url_and_gemini_resolution():

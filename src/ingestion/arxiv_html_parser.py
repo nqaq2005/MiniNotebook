@@ -108,6 +108,10 @@ class _LatexmlContentParser(HTMLParser):
         self._table_rows: List[List[str]] = []
         self._cur_row: Optional[List[str]] = None
         self._cur_cell: Optional[List[str]] = None
+        self._cur_cell_span: Tuple[int, int] = (1, 1)
+        self._table_occupied: Dict[Tuple[int, int], str] = {}
+        self._cur_row_idx: int = 0
+        self._cur_col_idx: int = 0
 
         # Code block state
         self._in_pre: bool = False
@@ -231,13 +235,25 @@ class _LatexmlContentParser(HTMLParser):
         if t == "table":
             if self._table_depth == 0:
                 self._table_rows = []
+                self._table_occupied = {}
+                self._cur_row_idx = 0
             self._table_depth += 1
             return
         if self._table_depth > 0:
             if t == "tr":
                 self._cur_row = []
+                self._cur_col_idx = 0
             elif t in ("td", "th"):
                 self._cur_cell = []
+                try:
+                    rs = max(1, int(attr_map.get("rowspan") or 1))
+                except ValueError:
+                    rs = 1
+                try:
+                    cs = max(1, int(attr_map.get("colspan") or 1))
+                except ValueError:
+                    cs = 1
+                self._cur_cell_span = (rs, cs)
             return
 
         # Headings (skip document <h1> title already in PaperMetadata)
@@ -291,12 +307,29 @@ class _LatexmlContentParser(HTMLParser):
         if self._table_depth > 0:
             if t in ("td", "th") and self._cur_cell is not None:
                 if self._cur_row is not None:
-                    self._cur_row.append(_clean_ws("".join(self._cur_cell)))
+                    val = _clean_ws("".join(self._cur_cell))
+                    while (self._cur_row_idx, self._cur_col_idx) in self._table_occupied:
+                        self._cur_row.append(self._table_occupied.pop((self._cur_row_idx, self._cur_col_idx)))
+                        self._cur_col_idx += 1
+                    rs, cs = self._cur_cell_span
+                    for r_off in range(rs):
+                        for c_off in range(cs):
+                            if r_off == 0 and c_off == 0:
+                                self._cur_row.append(val)
+                            elif r_off == 0:
+                                self._cur_row.append("")
+                            else:
+                                self._table_occupied[(self._cur_row_idx + r_off, self._cur_col_idx + c_off)] = ""
+                    self._cur_col_idx += cs
                 self._cur_cell = None
                 return
             if t == "tr" and self._cur_row is not None:
+                while (self._cur_row_idx, self._cur_col_idx) in self._table_occupied:
+                    self._cur_row.append(self._table_occupied.pop((self._cur_row_idx, self._cur_col_idx)))
+                    self._cur_col_idx += 1
                 if any(self._cur_row):
                     self._table_rows.append(self._cur_row)
+                    self._cur_row_idx += 1
                 self._cur_row = None
                 return
             if t == "table":
@@ -306,6 +339,7 @@ class _LatexmlContentParser(HTMLParser):
                     if md:
                         self.blocks.append({"type": "table", "table_body": md, "table_caption": [], "page_idx": 0})
                     self._table_rows = []
+                    self._table_occupied = {}
                 return
 
         if t == "figure" and self._figure_depth > 0:
@@ -400,19 +434,27 @@ class ArxivHTMLParser:
         if not (host == "arxiv.org" or host.endswith(".arxiv.org")):
             return None
         try:
-            resp = client.get(resolved)
-            if resp.status_code != 200 or not resp.content or len(resp.content) > _MAX_IMAGE_BYTES:
-                return None
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if "image/" not in ctype and not Path(parsed.path).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                return None
+            with client.stream("GET", resolved) as resp:
+                if resp.status_code != 200:
+                    return None
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if "image/" not in ctype and Path(parsed.path).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
+                    return None
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_IMAGE_BYTES:
+                        return None
+                if not buf:
+                    return None
+                raw_bytes = bytes(buf)
             ext = Path(parsed.path).suffix.lower()
             if ext not in (".png", ".jpg", ".jpeg", ".webp"):
                 ext = ".png" if "png" in ctype else (".webp" if "webp" in ctype else ".jpg")
             stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(parsed.path).stem)[:48] or f"fig_{index}"
             image_dir.mkdir(parents=True, exist_ok=True)
             out_path = image_dir / f"{index:03d}_{stem}{ext}"
-            out_path.write_bytes(resp.content)
+            out_path.write_bytes(raw_bytes)
             return str(out_path)
         except Exception as exc:
             logger.debug("ArXiv HTML image download skipped (%s): %s", resolved, exc)
@@ -425,6 +467,7 @@ class ArxivHTMLParser:
         image_dir: Optional[Path] = None,
         client: Optional[httpx.Client] = None,
         download_images: bool = True,
+        min_text_blocks: int = 0,
     ) -> List[Dict[str, Any]]:
         """Parse ArXiv LaTeXML HTML text into a MinerU/RAG-Anything-compatible content_list."""
         if not html_text or not html_text.strip():
@@ -432,6 +475,11 @@ class ArxivHTMLParser:
         parser = _LatexmlContentParser()
         parser.feed(html_text)
         parser.close()
+
+        if min_text_blocks > 0:
+            text_blocks = [b for b in parser.blocks if b.get("type") == "text" and not b.get("text_level")]
+            if len(text_blocks) < min_text_blocks:
+                return []
 
         blocks: List[Dict[str, Any]] = []
         img_counter = 0
@@ -527,14 +575,14 @@ class ArxivHTMLParser:
                     image_dir=img_dir,
                     client=client,
                     download_images=download_images,
+                    min_text_blocks=3,
                 )
         except Exception as exc:
             logger.info("ArXiv HTML fetch failed for '%s' (%s); falling back to PDF.", paper_id, exc)
             return None
 
-        text_blocks = [b for b in blocks if b.get("type") == "text" and not b.get("text_level")]
-        if len(text_blocks) < 3:
-            logger.info("ArXiv HTML for '%s' yielded too few text blocks (%d); falling back to PDF.", paper_id, len(text_blocks))
+        if not blocks:
+            logger.info("ArXiv HTML for '%s' yielded too few text blocks; falling back to PDF.", paper_id)
             return None
 
         if output_dir is not None:

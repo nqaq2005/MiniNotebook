@@ -1,7 +1,10 @@
 import asyncio
+import atexit
 import contextvars
+import hashlib
 import importlib.util
 import inspect
+import json
 import logging
 import os
 import re
@@ -58,6 +61,26 @@ _EMBED_IS_QUERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_mininotebook_embed_is_query", default=False
 )
 _ENGINE_REGISTRY: Dict[str, "weakref.ref[LightRAGEngine]"] = {}
+
+
+def _is_delete_ok(res: Any) -> bool:
+    """Return True if LightRAG deletion succeeded or the doc was already absent."""
+    if res is None:
+        return True
+    status = getattr(res, "status", None)
+    if status is None and isinstance(res, dict):
+        status = res.get("status")
+    if status is None:
+        return True
+    return str(status).strip().lower() in ("success", "not_found", "deleted", "ok")
+
+
+def _content_revision_suffix(texts: Sequence[str]) -> str:
+    h = hashlib.sha256()
+    for t in texts:
+        h.update(str(t).encode("utf-8", errors="replace"))
+        h.update(b"\x00")
+    return h.hexdigest()[:8]
 
 # Backward-compatible re-exports
 _detect_image_mime_and_b64 = detect_image_mime_and_b64
@@ -167,6 +190,14 @@ class _AsyncLoopRunner:
             thread.join(timeout=3.0)
 
 
+# Process-wide shared event loop & Ollama semaphore so multiple notebooks/engines
+# never hit LightRAG shared_storage asyncio.Lock cross-loop errors.
+_SHARED_LOOP_RUNNER = _AsyncLoopRunner()
+_SHARED_OLLAMA_SEM: Optional[asyncio.Semaphore] = None
+_SHARED_OLLAMA_SEM_LOCK = threading.Lock()
+atexit.register(_SHARED_LOOP_RUNNER.close)
+
+
 class LightRAGEngine:
     """Pluggable Multimodal Graph-RAG orchestrator wrapping LightRAG, RAG-Anything, VLM, and ChunkSidecarStore."""
 
@@ -185,8 +216,10 @@ class LightRAGEngine:
         chunker: Optional[SectionAwareChunker] = None,
         lightrag_instance: Optional[Any] = None,
         rag_anything_instance: Optional[Any] = None,
+        workspace: Optional[str] = None,
     ):
         self.embedder: EmbedderProtocol = embedder or get_default_embedder()
+        self.workspace: str = (workspace or "").strip()
         self.base_working_dir = Path(working_dir or settings.lightrag_working_dir)
         model_tag = getattr(self.embedder, "model_name", None) or type(self.embedder).__name__
         self.working_dir = self.base_working_dir / f"{sanitize_id_token(str(model_tag))}_{self.embedder.dimension}"
@@ -208,7 +241,11 @@ class LightRAGEngine:
         self._storage_io_lock = threading.RLock()
         self._async_init_lock: Optional[asyncio.Lock] = None
         self._ollama_sem: Optional[asyncio.Semaphore] = None
-        self._loop_runner = _AsyncLoopRunner()
+        self._loop_runner = _SHARED_LOOP_RUNNER
+        self._embed_role_lock = threading.Lock()
+        self._active_query_count: int = 0
+        self._active_ingest_count: int = 0
+        self._pending_query_texts: Dict[str, int] = {}
         self._engine_id = uuid.uuid4().hex
         _ENGINE_REGISTRY[self._engine_id] = weakref.ref(self)
 
@@ -264,7 +301,6 @@ class LightRAGEngine:
             except Exception as exc:
                 logger.debug("LightRAG finalize_storages() skipped during close: %s", exc)
         _ENGINE_REGISTRY.pop(self._engine_id, None)
-        self._loop_runner.close()
 
     def reload_storage(self, flush_existing: bool = False) -> None:
         """Reset in-memory LightRAG/RAG-Anything instances and reload sidecar after external disk updates."""
@@ -285,9 +321,51 @@ class LightRAGEngine:
         self._sidecar.save()
 
     def _get_ollama_sem(self) -> asyncio.Semaphore:
-        if self._ollama_sem is None:
-            self._ollama_sem = asyncio.Semaphore(1)
-        return self._ollama_sem
+        global _SHARED_OLLAMA_SEM
+        if self._ollama_sem is not None:
+            return self._ollama_sem
+        with _SHARED_OLLAMA_SEM_LOCK:
+            if _SHARED_OLLAMA_SEM is None:
+                _SHARED_OLLAMA_SEM = asyncio.Semaphore(1)
+            self._ollama_sem = _SHARED_OLLAMA_SEM
+            return self._ollama_sem
+
+    def _register_query_texts(self, texts: Sequence[str]) -> List[str]:
+        added: List[str] = []
+        with self._embed_role_lock:
+            for t in texts:
+                s = str(t or "").strip()
+                if s:
+                    self._pending_query_texts[s] = self._pending_query_texts.get(s, 0) + 1
+                    added.append(s)
+        return added
+
+    def _unregister_query_texts(self, texts: Sequence[str]) -> None:
+        with self._embed_role_lock:
+            for s in texts:
+                cnt = self._pending_query_texts.get(s, 0)
+                if cnt <= 1:
+                    self._pending_query_texts.pop(s, None)
+                else:
+                    self._pending_query_texts[s] = cnt - 1
+
+    def _should_use_query_embedding(self, text_list: List[str]) -> bool:
+        if _EMBED_IS_QUERY.get():
+            return True
+        with self._embed_role_lock:
+            if self._active_query_count > 0 and self._active_ingest_count == 0:
+                return True
+            if self._active_query_count > 0 and text_list and all(t.strip() in self._pending_query_texts for t in text_list):
+                return True
+        return False
+
+    def _guard_writable_embedder(self) -> None:
+        if getattr(self.embedder, "_is_auto_fallback", False) and not getattr(
+            settings, "allow_hashing_embedder_writes", False
+        ):
+            raise RuntimeError(
+                "Refusing to write to fallback HashingEmbedder index while the configured neural embedder failed to load."
+            )
 
     def _run_with_llm(self, coro_factory: Callable[[], Coroutine[Any, Any, T]], llm_client: Optional[LLMClient] = None) -> T:
         active = llm_client or self.llm_client
@@ -310,7 +388,7 @@ class LightRAGEngine:
         dim = self.embedder.dimension
         if not text_list:
             return np.zeros((0, dim), dtype=np.float32)
-        if _EMBED_IS_QUERY.get() and hasattr(self.embedder, "embed_query"):
+        if self._should_use_query_embedding(text_list) and hasattr(self.embedder, "embed_query"):
             vecs = await asyncio.to_thread(lambda: [self.embedder.embed_query(t) for t in text_list])
             arr = np.asarray(vecs, dtype=np.float32)
         else:
@@ -358,13 +436,26 @@ class LightRAGEngine:
 
         full_prompt = fold_history_into_prompt(prompt, history_messages)
         temperature = float(kwargs.get("temperature", 0.1))
+        req_max_tokens = kwargs.get("max_tokens")
+        eff_max_tokens: Optional[int] = None
+        if isinstance(req_max_tokens, int) and req_max_tokens > 0:
+            eff_max_tokens = req_max_tokens
+        elif not getattr(client, "max_tokens", 0):
+            cfg_cap = int(getattr(settings, "lightrag_max_tokens", 2048) or 0)
+            if cfg_cap > 0:
+                eff_max_tokens = cfg_cap
         call_exc: Optional[Exception] = None
         generated = ""
 
+        def _sync_stream() -> str:
+            try:
+                it = client.stream(full_prompt, temperature, system_prompt, max_tokens=eff_max_tokens)
+            except TypeError:
+                it = client.stream(full_prompt, temperature, system_prompt)
+            return "".join(t for k, t in it if k == "token").strip()
+
         async def _invoke() -> str:
-            return await asyncio.to_thread(
-                lambda: "".join(t for k, t in client.stream(full_prompt, temperature, system_prompt) if k == "token").strip()
-            )
+            return await asyncio.to_thread(_sync_stream)
 
         try:
             if is_local_ollama(client):
@@ -380,6 +471,25 @@ class LightRAGEngine:
             if is_kw:
                 return _EMPTY_KEYWORDS_JSON
             raise RuntimeError(f"LightRAG LLM call failed: {client.last_error or call_exc or 'empty response'}")
+        if is_kw:
+            with self._embed_role_lock:
+                q_active = self._active_query_count > 0
+            if q_active:
+                try:
+                    kw_obj = json.loads(generated)
+                    if isinstance(kw_obj, dict):
+                        kw_texts: List[str] = []
+                        for key in ("high_level_keywords", "low_level_keywords"):
+                            vals = kw_obj.get(key)
+                            if isinstance(vals, list):
+                                cleaned = [str(v).strip() for v in vals if str(v).strip()]
+                                kw_texts.extend(cleaned)
+                                if cleaned:
+                                    kw_texts.append(", ".join(cleaned))
+                        if kw_texts:
+                            self._register_query_texts(kw_texts)
+                except Exception:
+                    pass
         return generated
 
     async def _vision_model_func(
@@ -438,11 +548,19 @@ class LightRAGEngine:
             try:
                 sig_params = inspect.signature(LightRAG.__init__).parameters
                 accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if self.workspace and ("workspace" in sig_params or accepts_var_kw):
+                    lightrag_kwargs["workspace"] = self.workspace
                 if local_ollama:
                     if "llm_model_max_async" in sig_params or accepts_var_kw:
                         lightrag_kwargs["llm_model_max_async"] = 1
                     if "max_parallel_insert" in sig_params or accepts_var_kw:
                         lightrag_kwargs["max_parallel_insert"] = 1
+                cfg_lr_timeout = int(getattr(settings, "lightrag_llm_timeout", 0) or 0)
+                llm_timeout = cfg_lr_timeout if cfg_lr_timeout > 0 else (600 if local_ollama else 240)
+                if "default_llm_timeout" in sig_params or accepts_var_kw:
+                    lightrag_kwargs["default_llm_timeout"] = llm_timeout
+                if "default_embedding_timeout" in sig_params or accepts_var_kw:
+                    lightrag_kwargs["default_embedding_timeout"] = 180 if local_ollama else 90
                 desired_gleaning = settings.lightrag_max_gleaning
                 if desired_gleaning is None and local_ollama:
                     desired_gleaning = 0
@@ -587,13 +705,18 @@ class LightRAGEngine:
         return len(stale_ids)
 
     async def _insert_chunks_lightrag_async(
-        self, paper: PaperMetadata, chunks: List[SectionChunk], parents_by_id: Optional[Dict[str, str]] = None
+        self,
+        paper: PaperMetadata,
+        chunks: List[SectionChunk],
+        parents_by_id: Optional[Dict[str, str]] = None,
+        prior_doc_ids: Optional[Sequence[str]] = None,
     ) -> List[str]:
+        self._guard_writable_embedder()
         lr = await self._ensure_backends_async()
         if lr is None or not chunks:
             return []
         await self._prune_stuck_doc_status_async()
-        parents_map = parents_by_id or {}
+        parents_map = dict(parents_by_id or {})
         tagged_texts: List[str] = []
         chunk_ids: List[str] = []
         emitted_parents = set()
@@ -611,52 +734,89 @@ class LightRAGEngine:
                 tagged_texts.append(format_provenance_chunk(c, paper.title))
                 chunk_ids.append(c.chunk_id)
 
-        if hasattr(lr, "ainsert"):
-            try:
-                await lr.ainsert(tagged_texts, ids=chunk_ids)
-            except TypeError:
-                try:
-                    await lr.ainsert(tagged_texts)
-                except TypeError:
-                    for txt in tagged_texts:
-                        await lr.ainsert(txt)
-        elif hasattr(lr, "insert"):
-            try:
-                await asyncio.to_thread(lr.insert, tagged_texts, ids=chunk_ids)
-            except TypeError:
-                await asyncio.to_thread(lr.insert, tagged_texts)
-        else:
-            raise RuntimeError("Configured LightRAG instance does not expose 'ainsert' or 'insert'.")
+        # If replacing an existing revision and any ID collides with a prior processed ID,
+        # append a deterministic content-revision suffix so LightRAG does not skip changed text.
+        prior_set = set(prior_doc_ids or ())
+        if prior_set and any(cid in prior_set for cid in chunk_ids):
+            rev = _content_revision_suffix(tagged_texts)
+            new_chunk_ids: List[str] = []
+            for idx, (cid, txt) in enumerate(zip(chunk_ids, tagged_texts)):
+                if cid in prior_set:
+                    new_cid = f"{cid}_r{rev}"
+                    tagged_texts[idx] = txt.replace(f"chunk_id: {cid}]", f"chunk_id: {new_cid}]")
+                    new_chunk_ids.append(new_cid)
+                else:
+                    new_chunk_ids.append(cid)
+            chunk_ids = new_chunk_ids
 
-        statuses: Any = None
+        active_llm = _ACTIVE_LLM_CLIENT.get() or self.llm_client
+        batch_size = 3 if is_local_ollama(active_llm) and len(tagged_texts) > 3 else max(1, len(tagged_texts))
+        with self._embed_role_lock:
+            self._active_ingest_count += 1
         try:
-            doc_status = getattr(lr, "doc_status", None)
-            if doc_status is not None and hasattr(doc_status, "get_by_ids"):
-                statuses = await doc_status.get_by_ids(chunk_ids)
-        except Exception:
-            statuses = None
-        items = list(statuses.values()) if isinstance(statuses, dict) else (statuses if isinstance(statuses, list) else [])
-        failed = sum(1 for it in items if "failed" in str(it.get("status") if isinstance(it, dict) else getattr(it, "status", "")).lower())
-        if failed > 0:
-            if hasattr(lr, "adelete_by_doc_id"):
-                for cid in chunk_ids:
+            for start in range(0, len(tagged_texts), batch_size):
+                batch_texts = tagged_texts[start : start + batch_size]
+                batch_ids = chunk_ids[start : start + batch_size]
+                if hasattr(lr, "ainsert"):
                     try:
-                        await lr.adelete_by_doc_id(cid)
-                    except Exception:
-                        pass
-            raise RuntimeError(f"LightRAG failed to index {failed}/{len(chunk_ids)} chunks for '{paper.paper_id}'. Check LLM/VLM configuration.")
+                        await lr.ainsert(batch_texts, ids=batch_ids)
+                    except TypeError:
+                        try:
+                            await lr.ainsert(batch_texts)
+                        except TypeError:
+                            for txt in batch_texts:
+                                await lr.ainsert(txt)
+                elif hasattr(lr, "insert"):
+                    try:
+                        await asyncio.to_thread(lr.insert, batch_texts, ids=batch_ids)
+                    except TypeError:
+                        await asyncio.to_thread(lr.insert, batch_texts)
+                else:
+                    raise RuntimeError("Configured LightRAG instance does not expose 'ainsert' or 'insert'.")
+        finally:
+            with self._embed_role_lock:
+                self._active_ingest_count = max(0, self._active_ingest_count - 1)
+
+        doc_status = getattr(lr, "doc_status", None)
+        if doc_status is not None and hasattr(doc_status, "get_by_ids"):
+            statuses: Any = None
+            last_status_exc: Optional[Exception] = None
+            for _attempt in range(3):
+                try:
+                    statuses = await doc_status.get_by_ids(chunk_ids)
+                    last_status_exc = None
+                    break
+                except Exception as exc:
+                    last_status_exc = exc
+                    await asyncio.sleep(0.1)
+            if last_status_exc is not None:
+                raise RuntimeError(
+                    f"LightRAG failed to verify indexing status for '{paper.paper_id}': {last_status_exc}"
+                ) from last_status_exc
+            items = list(statuses.values()) if isinstance(statuses, dict) else (statuses if isinstance(statuses, list) else [])
+            failed = sum(1 for it in items if "failed" in str(it.get("status") if isinstance(it, dict) else getattr(it, "status", "")).lower())
+            if failed > 0:
+                if hasattr(lr, "adelete_by_doc_id"):
+                    for cid in chunk_ids:
+                        if cid not in prior_set:
+                            try:
+                                await lr.adelete_by_doc_id(cid)
+                            except Exception:
+                                pass
+                raise RuntimeError(f"LightRAG failed to index {failed}/{len(chunk_ids)} chunks for '{paper.paper_id}'. Check LLM/VLM configuration.")
         return chunk_ids
 
     async def _try_ingest_multimodal_async(
-        self, paper: PaperMetadata, pdf_path: Path
+        self, paper: PaperMetadata, pdf_path: Path, prior_doc_ids: Optional[Sequence[str]] = None
     ) -> Optional[Tuple[List[SectionChunk], List[str], Dict[str, str]]]:
         await self._ensure_backends_async()
         ra = self._rag_anything
         if ra is None or not (hasattr(ra, "parse_document") and hasattr(ra, "insert_content_list")):
             return None
+        self._guard_writable_embedder()
 
         output_dir = (getattr(self.parser, "output_dir", None) or settings.parsed_md_dir) / paper.paper_id.replace("/", "_")
-        doc_id = f"doc_{sanitize_id_token(paper.paper_id)}"
+        base_doc_id = f"doc_{sanitize_id_token(paper.paper_id)}"
 
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -681,7 +841,15 @@ class LightRAGEngine:
                     pass
             return None
 
+        prior_set = set(prior_doc_ids or ())
+        doc_id = base_doc_id
+        if doc_id in prior_set:
+            rev = _content_revision_suffix([str(it.get("text") or "") for it in tagged_items])
+            doc_id = f"{base_doc_id}_r{rev}"
+
         await self._prune_stuck_doc_status_async()
+        with self._embed_role_lock:
+            self._active_ingest_count += 1
         try:
             insert_fn = ra.insert_content_list
             try:
@@ -700,56 +868,92 @@ class LightRAGEngine:
         except Exception as exc:
             logger.warning("RAG-Anything indexing failed for '%s' after parsing succeeded (%s); aborting without re-parsing.", paper.paper_id, exc)
             lr = self._lightrag
-            if lr is not None and hasattr(lr, "adelete_by_doc_id"):
+            if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
                 try:
                     await lr.adelete_by_doc_id(doc_id)
                 except Exception:
                     pass
             raise _LightRAGIndexingError(f"LightRAG multimodal indexing failed for '{paper.paper_id}': {exc}") from exc
+        finally:
+            with self._embed_role_lock:
+                self._active_ingest_count = max(0, self._active_ingest_count - 1)
 
     def _register_paper_chunks(
-        self, paper_id: str, chunks: List[SectionChunk], doc_ids: List[str], parents_by_id: Optional[Dict[str, str]] = None
+        self,
+        paper_id: str,
+        chunks: List[SectionChunk],
+        doc_ids: List[str],
+        parents_by_id: Optional[Dict[str, str]] = None,
+        source_file: Optional[str] = None,
+        drop_old_cids: Optional[List[str]] = None,
+        extra_pending_deletions: Optional[List[str]] = None,
     ) -> int:
-        return self._sidecar.register_paper_chunks(paper_id, chunks, doc_ids, parents_by_id=parents_by_id)
+        return self._sidecar.register_paper_chunks(
+            paper_id,
+            chunks,
+            doc_ids,
+            parents_by_id=parents_by_id,
+            source_file=source_file,
+            drop_old_cids=drop_old_cids,
+            extra_pending_deletions=extra_pending_deletions,
+        )
 
     def _remove_paper_from_registry_and_lightrag(self, paper_id: str) -> int:
         with self._storage_io_lock, self._lock:
-            all_doc_ids, removed_count = self._sidecar.pop_paper(paper_id)
+            all_doc_ids, _ = self._sidecar.get_paper_deletion_ids(paper_id)
 
             if all_doc_ids and (self._lightrag is not None or importlib.util.find_spec("lightrag") is not None):
-                async def _del() -> None:
+                async def _del() -> List[str]:
                     try:
                         lr = await self._ensure_backends_async()
                     except ImportError:
-                        return
+                        return []
                     if lr is None or not hasattr(lr, "adelete_by_doc_id"):
-                        return
+                        return []
+                    failed_ids: List[str] = []
                     for did in all_doc_ids:
                         try:
-                            await lr.adelete_by_doc_id(did)
+                            res = await lr.adelete_by_doc_id(did)
+                            if not _is_delete_ok(res):
+                                failed_ids.append(did)
                         except Exception as exc:
                             logger.warning("LightRAG adelete_by_doc_id('%s') failed: %s", did, exc)
-                try:
-                    self._loop_runner.run(_del())
-                except Exception as exc:
-                    logger.warning("LightRAG deletion error for '%s': %s", paper_id, exc)
+                            failed_ids.append(did)
+                    return failed_ids
+
+                failed_ids = self._loop_runner.run(_del())
+                if failed_ids:
+                    raise RuntimeError(
+                        f"LightRAG failed to delete document(s) for '{paper_id}': {', '.join(failed_ids[:5])}"
+                    )
+
+            _, removed_count = self._sidecar.pop_paper(paper_id)
         return removed_count
 
-    def _cleanup_stale_paper_ids(self, paper_id: str, old_cids: List[str], old_doc_ids: List[str], keep_ids: set) -> None:
+    def _cleanup_stale_paper_ids(self, paper_id: str, old_cids: List[str], old_doc_ids: List[str], keep_ids: set) -> List[str]:
         stale_doc_ids = self._sidecar.collect_stale_doc_ids(old_cids, old_doc_ids, keep_ids)
+        targets = [d for d in dict.fromkeys(list(self._sidecar.pending_deletions) + stale_doc_ids) if d not in keep_ids]
         lr = self._lightrag
-        if stale_doc_ids and lr is not None and hasattr(lr, "adelete_by_doc_id"):
-            async def _del_stale() -> None:
-                for did in stale_doc_ids:
+        failed_deletions: List[str] = []
+        if targets and lr is not None and hasattr(lr, "adelete_by_doc_id"):
+            async def _del_stale() -> List[str]:
+                failed: List[str] = []
+                for did in targets:
                     try:
-                        await lr.adelete_by_doc_id(did)
+                        res = await lr.adelete_by_doc_id(did)
+                        if not _is_delete_ok(res):
+                            failed.append(did)
                     except Exception:
-                        pass
+                        failed.append(did)
+                return failed
             try:
-                self._loop_runner.run(_del_stale())
+                failed_deletions = self._loop_runner.run(_del_stale())
             except Exception:
-                pass
-        self._sidecar.drop_stale_entries(old_cids, keep_ids)
+                failed_deletions = list(targets)
+        else:
+            failed_deletions = [d for d in self._sidecar.pending_deletions if d not in keep_ids]
+        self._sidecar.set_pending_deletions(failed_deletions)
+        return failed_deletions
 
     def _index_pdf_for_paper(
         self,
@@ -758,11 +962,14 @@ class LightRAGEngine:
         preparsed_pages: Optional[List[Dict[str, Any]]] = None,
         replace_existing: bool = False,
         llm_client: Optional[LLMClient] = None,
+        source_file: Optional[str] = None,
     ) -> int:
-        old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
-
         with self._storage_io_lock:
-            mm_res = self._run_with_llm(lambda: self._try_ingest_multimodal_async(paper, pdf_path), llm_client=llm_client)
+            old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
+            mm_res = self._run_with_llm(
+                lambda: self._try_ingest_multimodal_async(paper, pdf_path, prior_doc_ids=old_doc_ids),
+                llm_client=llm_client,
+            )
             new_parents: Dict[str, str] = {}
             if mm_res is not None:
                 new_chunks, new_doc_ids, new_parents = mm_res
@@ -775,7 +982,9 @@ class LightRAGEngine:
                 if not new_chunks:
                     raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
                 new_doc_ids = self._run_with_llm(
-                    lambda: self._insert_chunks_lightrag_async(paper, new_chunks, parents_by_id=new_parents),
+                    lambda: self._insert_chunks_lightrag_async(
+                        paper, new_chunks, parents_by_id=new_parents, prior_doc_ids=old_doc_ids
+                    ),
                     llm_client=llm_client,
                 )
 
@@ -783,10 +992,19 @@ class LightRAGEngine:
                 raise ValueError(f"No extractable text chunks found in PDF '{pdf_path.name}' (possibly scanned or empty).")
 
             with self._lock:
-                if replace_existing and (old_cids or old_doc_ids):
+                failed_stale: List[str] = []
+                if replace_existing and (old_cids or old_doc_ids or self._sidecar.pending_deletions):
                     keep_ids = set(new_doc_ids) | set(new_parents.keys()) | {c.chunk_id for c in new_chunks}
-                    self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
-                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents)
+                    failed_stale = self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
+                return self._register_paper_chunks(
+                    paper.paper_id,
+                    new_chunks,
+                    new_doc_ids,
+                    parents_by_id=new_parents,
+                    source_file=source_file,
+                    drop_old_cids=old_cids if replace_existing else None,
+                    extra_pending_deletions=failed_stale,
+                )
 
     def ingest_topic(self, query: str, max_papers: int = 3, llm_client: Optional[LLMClient] = None) -> Dict[str, Any]:
         papers = self.fetcher.search_papers(query=query, max_results=max_papers)
@@ -803,17 +1021,29 @@ class LightRAGEngine:
         return {"papers_ingested": success, "chunks_indexed": total_chunks, "failed": failed}
 
     async def _ingest_content_list_async(
-        self, paper: PaperMetadata, content_list: List[Dict[str, Any]], source_label: str
+        self,
+        paper: PaperMetadata,
+        content_list: List[Dict[str, Any]],
+        source_label: str,
+        prior_doc_ids: Optional[Sequence[str]] = None,
     ) -> Tuple[List[SectionChunk], List[str], Dict[str, str]]:
+        self._guard_writable_embedder()
         await self._ensure_backends_async()
         chunks, tagged_items, parents_map = content_list_to_parent_child_items(paper, content_list, chunker=self.chunker)
         if not chunks:
             raise ValueError(f"No usable chunks extracted from '{source_label}'.")
+        prior_set = set(prior_doc_ids or ())
         ra = self._rag_anything
         if ra is not None and hasattr(ra, "insert_content_list"):
             await self._prune_stuck_doc_status_async()
-            doc_id = f"doc_{sanitize_id_token(paper.paper_id)}"
+            base_doc_id = f"doc_{sanitize_id_token(paper.paper_id)}"
+            doc_id = base_doc_id
+            if doc_id in prior_set:
+                rev = _content_revision_suffix([str(it.get("text") or "") for it in tagged_items])
+                doc_id = f"{base_doc_id}_r{rev}"
             insert_fn = ra.insert_content_list
+            with self._embed_role_lock:
+                self._active_ingest_count += 1
             try:
                 try:
                     await (
@@ -830,14 +1060,19 @@ class LightRAGEngine:
                 return chunks, [doc_id] + list(parents_map.keys()) + [c.chunk_id for c in chunks], parents_map
             except Exception as exc:
                 lr = self._lightrag
-                if lr is not None and hasattr(lr, "adelete_by_doc_id"):
+                if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
                     try:
                         await lr.adelete_by_doc_id(doc_id)
                     except Exception:
                         pass
                 raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
+            finally:
+                with self._embed_role_lock:
+                    self._active_ingest_count = max(0, self._active_ingest_count - 1)
         try:
-            new_doc_ids = await self._insert_chunks_lightrag_async(paper, chunks, parents_by_id=parents_map)
+            new_doc_ids = await self._insert_chunks_lightrag_async(
+                paper, chunks, parents_by_id=parents_map, prior_doc_ids=prior_doc_ids
+            )
         except Exception as exc:
             raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
         return chunks, new_doc_ids, parents_map
@@ -850,18 +1085,25 @@ class LightRAGEngine:
         replace_existing: bool = False,
         llm_client: Optional[LLMClient] = None,
     ) -> int:
-        old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
-
         with self._storage_io_lock:
+            old_cids, old_doc_ids = self._sidecar.get_paper_ids_for_replace(paper.paper_id) if replace_existing else ([], [])
             new_chunks, new_doc_ids, new_parents = self._run_with_llm(
-                lambda: self._ingest_content_list_async(paper, content_list, source_label),
+                lambda: self._ingest_content_list_async(paper, content_list, source_label, prior_doc_ids=old_doc_ids),
                 llm_client=llm_client,
             )
             with self._lock:
-                if replace_existing and (old_cids or old_doc_ids):
+                failed_stale: List[str] = []
+                if replace_existing and (old_cids or old_doc_ids or self._sidecar.pending_deletions):
                     keep_ids = set(new_doc_ids) | set(new_parents.keys()) | {c.chunk_id for c in new_chunks}
-                    self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
-                return self._register_paper_chunks(paper.paper_id, new_chunks, new_doc_ids, parents_by_id=new_parents)
+                    failed_stale = self._cleanup_stale_paper_ids(paper.paper_id, old_cids, old_doc_ids, keep_ids)
+                return self._register_paper_chunks(
+                    paper.paper_id,
+                    new_chunks,
+                    new_doc_ids,
+                    parents_by_id=new_parents,
+                    drop_old_cids=old_cids if replace_existing else None,
+                    extra_pending_deletions=failed_stale,
+                )
 
     def ingest_single_paper(self, paper: PaperMetadata, force: bool = False, llm_client: Optional[LLMClient] = None) -> int:
         if not force and self.citation_graph.has_ingested_paper(paper.paper_id):
@@ -898,10 +1140,17 @@ class LightRAGEngine:
 
         if indexed is None:
             pdf_path = self.fetcher.download_pdf(paper)
-            indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, replace_existing=True, llm_client=llm_client)
+            indexed = self._index_pdf_for_paper(
+                paper=paper,
+                pdf_path=pdf_path,
+                replace_existing=True,
+                llm_client=llm_client,
+                source_file=str(pdf_path),
+            )
 
-        self.citation_graph.add_paper(paper)
-        self.citation_graph.save()
+        with self._storage_io_lock:
+            self.citation_graph.add_paper(paper)
+            self.citation_graph.save()
         return indexed
 
     def ingest_local_pdf(
@@ -910,9 +1159,10 @@ class LightRAGEngine:
         title: Optional[str] = None,
         force: bool = False,
         llm_client: Optional[LLMClient] = None,
+        paper_id_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         pdf_path = Path(pdf_path)
-        paper_id = sanitize_local_paper_id(pdf_path.stem)
+        paper_id = paper_id_override or sanitize_local_paper_id(pdf_path.stem)
         if not force and self.citation_graph.has_ingested_paper(paper_id):
             with self._lock:
                 if any(c.paper_id == paper_id for c in self.chunks_by_id.values()):
@@ -934,18 +1184,28 @@ class LightRAGEngine:
             citation_count=0,
             openalex_id=None,
         )
-        indexed = self._index_pdf_for_paper(paper=paper, pdf_path=pdf_path, preparsed_pages=pages, replace_existing=True, llm_client=llm_client)
-        self.citation_graph.add_paper(paper)
-        self.citation_graph.save()
+        indexed = self._index_pdf_for_paper(
+            paper=paper,
+            pdf_path=pdf_path,
+            preparsed_pages=pages,
+            replace_existing=True,
+            llm_client=llm_client,
+            source_file=str(pdf_path),
+        )
+        with self._storage_io_lock:
+            self.citation_graph.add_paper(paper)
+            self.citation_graph.save()
         return {"paper_id": paper_id, "title": inferred_title, "chunks_indexed": indexed}
 
     def delete_paper(self, paper_id: str) -> int:
+        source_file = self._sidecar.get_source_file(paper_id)
         removed = self._remove_paper_from_registry_and_lightrag(paper_id)
         self.citation_graph.remove_paper(paper_id)
         cleanup_paper_disk_files(
             paper_id,
             raw_pdf_dir=getattr(self.fetcher, "download_dir", None) or settings.raw_pdf_dir,
             parsed_md_dir=getattr(self.parser, "output_dir", None) or settings.parsed_md_dir,
+            source_file=source_file,
         )
         return removed
 
@@ -995,6 +1255,9 @@ class LightRAGEngine:
         raw_contexts: List[str] = []
         for sq in sub_queries:
             q_tok = _EMBED_IS_QUERY.set(True)
+            with self._embed_role_lock:
+                self._active_query_count += 1
+            registered = self._register_query_texts([sq])
             try:
                 if hasattr(lr, "aquery"):
                     res = await lr.aquery(sq, param=param)
@@ -1009,6 +1272,11 @@ class LightRAGEngine:
             except Exception as exc:
                 logger.warning("LightRAG query failed for sub-query '%s': %s", sq, exc)
             finally:
+                self._unregister_query_texts(registered)
+                with self._embed_role_lock:
+                    self._active_query_count = max(0, self._active_query_count - 1)
+                    if self._active_query_count == 0:
+                        self._pending_query_texts.clear()
                 _EMBED_IS_QUERY.reset(q_tok)
         return raw_contexts
 

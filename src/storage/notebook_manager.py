@@ -17,6 +17,7 @@ from src.indexing.vector_store import EmbedderProtocol
 from src.ingestion.arxiv_fetcher import ArxivFetcher
 from src.ingestion.pdf_parser import AcademicPDFParser
 from src.rag_engines.lightrag_engine import LightRAGEngine
+from src.rag_engines.sidecar_store import sanitize_id_token
 from src.retrieval.reranker import CrossEncoderReranker
 
 logger = logging.getLogger(__name__)
@@ -183,10 +184,11 @@ class NotebookManager:
                         }
             self._registry = loaded
 
-    def _save_registry(self) -> None:
+    def _save_registry(self, registry_data: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         with self._lock:
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            payload = {"notebooks": self._registry, "updated_at": _utc_now_iso()}
+            data_to_save = registry_data if registry_data is not None else self._registry
+            payload = {"notebooks": data_to_save, "updated_at": _utc_now_iso()}
             tmp = self.registry_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.registry_path)
@@ -229,12 +231,24 @@ class NotebookManager:
                 pass
         chunks_count = 0
         if lr_base.is_dir():
-            for sidecar in lr_base.glob("*/mininotebook_chunks.json"):
-                try:
-                    raw_sc = json.loads(sidecar.read_text(encoding="utf-8"))
-                    chunks_count += len(raw_sc.get("chunks_by_id") or {})
-                except Exception:
-                    pass
+            active_emb = self._shared_embedder
+            if active_emb is not None:
+                model_tag = getattr(active_emb, "model_name", None) or type(active_emb).__name__
+                active_sub = lr_base / f"{sanitize_id_token(str(model_tag))}_{active_emb.dimension}"
+                sidecar = active_sub / LightRAGEngine.SIDECAR_FILENAME
+                if sidecar.is_file():
+                    try:
+                        raw_sc = json.loads(sidecar.read_text(encoding="utf-8"))
+                        chunks_count = len(raw_sc.get("chunks_by_id") or {})
+                    except Exception:
+                        pass
+            else:
+                for sidecar in lr_base.glob("*/mininotebook_chunks.json"):
+                    try:
+                        raw_sc = json.loads(sidecar.read_text(encoding="utf-8"))
+                        chunks_count += len(raw_sc.get("chunks_by_id") or {})
+                    except Exception:
+                        pass
         return papers_count, chunks_count
 
     def list_notebooks(self) -> List[Dict[str, Any]]:
@@ -270,20 +284,29 @@ class NotebookManager:
             else:
                 nb_id = slugify_notebook_id(clean_title, existing_ids=set(self._registry.keys()))
 
-            _, raw_dir, md_dir, cg_path, lr_dir = self._dirs_for(nb_id)
+            nb_root, raw_dir, md_dir, cg_path, lr_dir = self._dirs_for(nb_id)
+            existed = nb_root.exists()
             raw_dir.mkdir(parents=True, exist_ok=True)
             md_dir.mkdir(parents=True, exist_ok=True)
             cg_path.parent.mkdir(parents=True, exist_ok=True)
             lr_dir.mkdir(parents=True, exist_ok=True)
 
             now = _utc_now_iso()
-            self._registry[nb_id] = {
+            meta = {
                 "notebook_id": nb_id,
                 "title": clean_title,
                 "created_at": now,
                 "updated_at": now,
             }
-            self._save_registry()
+            candidate = dict(self._registry)
+            candidate[nb_id] = meta
+            try:
+                self._save_registry(candidate)
+            except Exception:
+                if not existed and nb_root.is_dir() and _is_within_dir(nb_root, self.notebooks_root):
+                    shutil.rmtree(nb_root, ignore_errors=True)
+                raise
+            self._registry = candidate
             return {
                 "notebook_id": nb_id,
                 "title": clean_title,
@@ -303,12 +326,14 @@ class NotebookManager:
             if nb_id not in self._registry:
                 raise KeyError(f"Notebook '{nb_id}' not found.")
             now = _utc_now_iso()
-            self._registry[nb_id]["title"] = clean_title
-            self._registry[nb_id]["updated_at"] = now
+            candidate = {k: dict(v) for k, v in self._registry.items()}
+            candidate[nb_id]["title"] = clean_title
+            candidate[nb_id]["updated_at"] = now
+            self._save_registry(candidate)
+            self._registry = candidate
             if nb_id in self._workspaces:
                 self._workspaces[nb_id].title = clean_title
                 self._workspaces[nb_id].updated_at = now
-            self._save_registry()
             papers_count, chunks_count = self._read_disk_counts(nb_id)
             return {
                 "notebook_id": nb_id,
@@ -330,11 +355,13 @@ class NotebookManager:
             ws = self._workspaces.pop(nb_id, None)
             if ws is not None:
                 ws.engine.close()
-            self._registry.pop(nb_id, None)
-            self._save_registry()
             nb_dir = self.notebooks_root / nb_id
             if nb_dir.is_dir() and _is_within_dir(nb_dir, self.notebooks_root):
-                shutil.rmtree(nb_dir, ignore_errors=True)
+                shutil.rmtree(nb_dir)
+            candidate = dict(self._registry)
+            candidate.pop(nb_id, None)
+            self._save_registry(candidate)
+            self._registry = candidate
             return {"notebook_id": nb_id, "deleted": True}
 
     def get_workspace(self, notebook_id: Optional[str] = None) -> NotebookWorkspace:
@@ -382,6 +409,7 @@ class NotebookManager:
                 citation_graph=cg,
                 fetcher=fetcher,
                 parser=parser,
+                workspace=f"nb_{nb_id}",
             )
             ws = NotebookWorkspace(
                 notebook_id=nb_id,
@@ -402,7 +430,10 @@ class NotebookManager:
     def reload_all(self) -> None:
         with self._lock:
             self._load_registry()
-            for ws in self._workspaces.values():
+            for nb_id, ws in self._workspaces.items():
+                if nb_id in self._registry:
+                    ws.title = self._registry[nb_id]["title"]
+                    ws.updated_at = self._registry[nb_id]["updated_at"]
                 ws.citation_graph.load()
                 ws.engine.reload_storage()
 

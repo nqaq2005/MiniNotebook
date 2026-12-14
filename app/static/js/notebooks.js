@@ -68,6 +68,9 @@ export function closeNotebookMenu() {
 export async function selectNotebook(notebookId) {
   const nextId = notebookId || 'default';
   if (nextId === window.globalState.currentNotebookId) return;
+  if (typeof window.flushPendingMarkdownSave === 'function') {
+    window.flushPendingMarkdownSave();
+  }
   window.globalState.currentNotebookId = nextId;
   try { localStorage.setItem('mininotebook_active_notebook', nextId); } catch (e) {}
 

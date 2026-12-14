@@ -1,7 +1,8 @@
+import hashlib
 import re
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Collection, Dict, List, Optional
 
 from src.config import settings
 
@@ -18,6 +19,17 @@ def sanitize_local_paper_id(stem: str) -> str:
     if _ARXIV_LIKE_ID.match(cleaned):
         cleaned = f"local_{cleaned}"
     return cleaned
+
+
+def stable_local_paper_id(stem: str, colliding_stems: Optional[Collection[str]] = None) -> str:
+    """Return a safe paper ID, disambiguating distinct raw stems (e.g. `a+b` vs `a_b`) deterministically."""
+    base = sanitize_local_paper_id(stem)
+    if colliding_stems:
+        others = [s for s in colliding_stems if s != stem and sanitize_local_paper_id(s) == base]
+        if others:
+            digest = hashlib.sha256(stem.encode("utf-8")).hexdigest()[:6]
+            return f"{base}_{digest}"
+    return base
 
 
 def infer_pdf_title(
@@ -60,6 +72,7 @@ def cleanup_paper_disk_files(
     paper_id: str,
     raw_pdf_dir: Optional[Path] = None,
     parsed_md_dir: Optional[Path] = None,
+    source_file: Optional[str] = None,
 ) -> None:
     """Delete cached raw PDF, parsed Markdown, and multimodal output directory safely within data dirs."""
     pid = validate_paper_id(paper_id)
@@ -68,6 +81,13 @@ def cleanup_paper_disk_files(
         return
     target_raw_dir = raw_pdf_dir or settings.raw_pdf_dir
     target_parsed_dir = parsed_md_dir or settings.parsed_md_dir
+    if source_file:
+        src_p = Path(source_file)
+        if src_p.exists() and src_p.is_file() and _is_within_dir(src_p, target_raw_dir):
+            try:
+                src_p.unlink(missing_ok=True)
+            except Exception:
+                pass
     pdf_file = target_raw_dir / f"{safe_id}.pdf"
     if pdf_file.exists() and _is_within_dir(pdf_file, target_raw_dir):
         try:

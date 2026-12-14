@@ -22,15 +22,20 @@ import { renderSourcesList } from './sources.js';
 import { loadChatHistoryForNotebook } from './chat.js';
 import { initMarkdownEditor, loadMarkdownForNotebook } from './markdown-editor.js';
 
+let _statsRequestGen = 0;
+
 export async function loadStats() {
   if (window.location.protocol === 'file:') {
     alert('⚠️ Chú ý: Bạn đang mở trang web trực tiếp từ ổ đĩa (địa chỉ file://).\nTrình duyệt sẽ chặn kết nối tới server và không thể tải bài báo hay ingest được.\n\n👉 Vui lòng mở trình duyệt và gõ địa chỉ: http://localhost:8000');
     return;
   }
+  const reqGen = ++_statsRequestGen;
+  const requestedNotebookId = window.globalState.currentNotebookId || 'default';
   let data;
   try {
     data = await Api.getStats();
   } catch (err) {
+    if (reqGen !== _statsRequestGen || window.globalState.currentNotebookId !== requestedNotebookId) return;
     console.error('Không thể kết nối đến server /api/stats:', err);
     if (err && err.status === 404 && window.globalState.currentNotebookId !== 'default') {
       window.globalState.currentNotebookId = 'default';
@@ -44,6 +49,7 @@ export async function loadStats() {
     }
     return;
   }
+  if (reqGen !== _statsRequestGen || window.globalState.currentNotebookId !== requestedNotebookId) return;
   window.globalState.papers = data.papers || [];
   if (Array.isArray(data.notebooks)) {
     renderNotebookSelector(data.notebooks);

@@ -1,15 +1,17 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import date
 import json
 from pathlib import Path
+import sys
 from typing import Iterator, Optional
 
 from src.agent.nodes import LLMClient
 from src.config import settings
 from src.evaluation.eval_pipeline import RAGEvaluator, build_dynamic_benchmark
 from src.indexing.citation_graph import CitationGraphStore
-from src.ingestion.pipeline import sanitize_local_paper_id
+from src.ingestion.pipeline import sanitize_local_paper_id, stable_local_paper_id
 from src.models.schemas import PaperMetadata
 from src.rag_engines.lightrag_engine import VALID_LIGHTRAG_MODES, LightRAGEngine
 from src.storage.drive_sync import DriveSync
@@ -54,29 +56,40 @@ def _resolve_existing_arxiv_id_for_pdf(pdf_path: Path, citation_graph: CitationG
 def _sync_local_pdfs(engine: LightRAGEngine, citation_graph: CitationGraphStore) -> None:
     pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
     ingested_ids = citation_graph.get_ingested_paper_ids()
+    all_pdfs = sorted(pdf_dir.glob("*.pdf"))
+    all_stems = [p.stem for p in all_pdfs]
     candidates = [
-        p
-        for p in sorted(pdf_dir.glob("*.pdf"))
+        (p, stable_local_paper_id(p.stem, all_stems))
+        for p in all_pdfs
         if _resolve_existing_arxiv_id_for_pdf(p, citation_graph) is None
+        and stable_local_paper_id(p.stem, all_stems) not in ingested_ids
         and sanitize_local_paper_id(p.stem) not in ingested_ids
     ]
     if not candidates:
         print(f"[*] All local PDFs in {pdf_dir} are already indexed in LightRAG!")
         return
     print(f"[*] Found {len(candidates)} unindexed PDF files. Syncing to LightRAG...")
-    total_chunks, ok_count, failed = 0, 0, []
-    for pdf in candidates:
+    total_chunks, ok_count, skipped_count, failed = 0, 0, 0, []
+    for pdf, pid in candidates:
         print(f"  -> Indexing '{pdf.name}'...")
         try:
-            res = engine.ingest_local_pdf(pdf)
-            n_chunks = int(res.get("chunks_indexed", 0) or 0)
-            total_chunks += n_chunks
-            ok_count += 1
-            print(f"     ✓ Added {res['paper_id']} ({n_chunks} chunks)")
+            res = (
+                engine.ingest_local_pdf(pdf, paper_id_override=pid)
+                if pid != sanitize_local_paper_id(pdf.stem)
+                else engine.ingest_local_pdf(pdf)
+            )
+            if res.get("skipped"):
+                skipped_count += 1
+                print(f"     • Skipped {res['paper_id']} (already indexed)")
+            else:
+                n_chunks = int(res.get("chunks_indexed", 0) or 0)
+                total_chunks += n_chunks
+                ok_count += 1
+                print(f"     ✓ Added {res['paper_id']} ({n_chunks} chunks)")
         except Exception as exc:
             failed.append((pdf.name, str(exc)))
             print(f"     ✗ Failed '{pdf.name}': {exc}")
-    print(f"[+] Indexed {ok_count}/{len(candidates)} papers ({total_chunks} chunks) into LightRAG!")
+    print(f"[+] Indexed {ok_count}/{len(candidates)} papers ({total_chunks} chunks, {skipped_count} skipped) into LightRAG!")
     if failed:
         print(f"[!] {len(failed)} file(s) failed: {', '.join(name for name, _ in failed)}")
 
@@ -148,7 +161,23 @@ def main():
         return
 
     if drive_sync is not None:
-        drive_sync.pull()
+        pull_rep = drive_sync.pull()
+        if not pull_rep.ok:
+            print(
+                f"[Warning] DriveSync restore reported errors: {'; '.join(pull_rep.errors)}",
+                file=sys.stderr,
+            )
+
+    def _flush_drive_or_exit(ds: Optional[DriveSync]) -> None:
+        if ds is None:
+            return
+        rep = ds.flush()
+        if not rep.ok:
+            print(
+                f"[Error] DriveSync backup failed (local changes were saved): {'; '.join(rep.errors)}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
 
     if args.command == "notebooks":
         nm = NotebookManager()
@@ -162,11 +191,10 @@ def main():
                 res = nm.rename_notebook(notebook_id=args.id, title=args.title)
             else:
                 res = nm.delete_notebook(notebook_id=args.id)
-        except (ValueError, KeyError) as exc:
+        except (ValueError, KeyError, OSError) as exc:
             raise SystemExit(f"Error: {exc}") from None
-        if drive_sync is not None:
-            drive_sync.flush()
         print(json.dumps(res, ensure_ascii=False, indent=2))
+        _flush_drive_or_exit(drive_sync)
         return
 
     notebook_id = getattr(args, "notebook", DEFAULT_NOTEBOOK_ID)
@@ -175,20 +203,22 @@ def main():
         print(f"[*] Ingesting up to {args.max_papers} papers for query: '{args.query}' (notebook={notebook_id})...")
         with _open_lightrag(notebook_id) as engine:
             res = engine.ingest_topic(query=args.query, max_papers=args.max_papers)
-        if drive_sync is not None:
-            drive_sync.flush()
         print(json.dumps(res, indent=2))
+        _flush_drive_or_exit(drive_sync)
 
     elif args.command == "reindex":
-        print(f"[*] Re-ingesting local PDFs into LightRAG (notebook={notebook_id})...")
+        print(f"[*] Re-ingesting papers into LightRAG (notebook={notebook_id})...")
         with _open_lightrag(notebook_id) as engine:
             pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
             pdfs = sorted(pdf_dir.glob("*.pdf"))
+            all_stems = [p.stem for p in pdfs]
             total_chunks, ok_count, failed = 0, 0, []
+            reindexed_ids = set()
             for pdf in pdfs:
                 try:
                     existing_aid = _resolve_existing_arxiv_id_for_pdf(pdf, engine.citation_graph)
                     if existing_aid is not None:
+                        reindexed_ids.add(existing_aid)
                         node = engine.citation_graph.get_paper_node(existing_aid) or {}
                         with engine.citation_graph._lock:
                             refs = (
@@ -196,11 +226,18 @@ def main():
                                 if engine.citation_graph.graph.has_node(existing_aid)
                                 else []
                             )
+                        raw_pub = node.get("published_date")
+                        pub_date: Optional[date] = None
+                        if isinstance(raw_pub, str) and raw_pub.strip():
+                            try:
+                                pub_date = date.fromisoformat(raw_pub.strip()[:10])
+                            except ValueError:
+                                pub_date = None
                         paper = PaperMetadata(
                             paper_id=existing_aid,
                             title=str(node.get("title") or existing_aid),
                             authors=list(node.get("authors") or []),
-                            published_date=None,
+                            published_date=pub_date,
                             abstract="",
                             pdf_url=None,
                             categories=list(node.get("categories") or ["arXiv"]),
@@ -209,26 +246,72 @@ def main():
                             local_pdf_path=str(pdf),
                             openalex_id=node.get("openalex_id"),
                         )
-                        total_chunks += int(engine._index_pdf_for_paper(paper=paper, pdf_path=pdf, replace_existing=True))
-                        engine.citation_graph.add_paper(paper)
-                        engine.citation_graph.save()
+                        total_chunks += int(engine._index_pdf_for_paper(paper=paper, pdf_path=pdf, replace_existing=True, source_file=str(pdf)))
+                        with engine._storage_io_lock:
+                            engine.citation_graph.add_paper(paper)
+                            engine.citation_graph.save()
                     else:
-                        total_chunks += int(engine.ingest_local_pdf(pdf, force=True).get("chunks_indexed", 0) or 0)
+                        pid = stable_local_paper_id(pdf.stem, all_stems)
+                        reindexed_ids.add(pid)
+                        total_chunks += int(
+                            (
+                                engine.ingest_local_pdf(pdf, force=True, paper_id_override=pid)
+                                if pid != sanitize_local_paper_id(pdf.stem)
+                                else engine.ingest_local_pdf(pdf, force=True)
+                            ).get("chunks_indexed", 0)
+                            or 0
+                        )
                     ok_count += 1
                 except Exception as exc:
                     failed.append((pdf.name, str(exc)))
                     print(f"  ✗ Failed '{pdf.name}': {exc}")
-            print(f"[+] Re-indexed {ok_count}/{len(pdfs)} PDF(s) ({total_chunks} chunks) into LightRAG!")
+
+            # Also reindex HTML-only / non-PDF ingested papers recorded in the citation graph
+            ingested_ids = sorted(engine.citation_graph.get_ingested_paper_ids() - reindexed_ids)
+            for pid in ingested_ids:
+                try:
+                    node = engine.citation_graph.get_paper_node(pid) or {}
+                    with engine.citation_graph._lock:
+                        refs = (
+                            [str(v) for _, v in engine.citation_graph.graph.out_edges(pid)]
+                            if engine.citation_graph.graph.has_node(pid)
+                            else []
+                        )
+                    raw_pub = node.get("published_date")
+                    pub_date = None
+                    if isinstance(raw_pub, str) and raw_pub.strip():
+                        try:
+                            pub_date = date.fromisoformat(raw_pub.strip()[:10])
+                        except ValueError:
+                            pub_date = None
+                    paper = PaperMetadata(
+                        paper_id=pid,
+                        title=str(node.get("title") or pid),
+                        authors=list(node.get("authors") or []),
+                        published_date=pub_date,
+                        abstract="",
+                        pdf_url=None,
+                        categories=list(node.get("categories") or ["arXiv"]),
+                        citation_count=int(node.get("citation_count") or 0),
+                        references=refs,
+                        openalex_id=node.get("openalex_id"),
+                    )
+                    total_chunks += int(engine.ingest_single_paper(paper, force=True))
+                    ok_count += 1
+                except Exception as exc:
+                    failed.append((pid, str(exc)))
+                    print(f"  ✗ Failed '{pid}': {exc}")
+
+            total_targets = len(pdfs) + len(ingested_ids)
+            print(f"[+] Re-indexed {ok_count}/{total_targets} paper(s) ({total_chunks} chunks) into LightRAG!")
             if failed:
-                print(f"[!] {len(failed)} file(s) failed: {', '.join(name for name, _ in failed)}")
-        if drive_sync is not None:
-            drive_sync.flush()
+                print(f"[!] {len(failed)} paper(s) failed: {', '.join(name for name, _ in failed)}")
+        _flush_drive_or_exit(drive_sync)
 
     elif args.command == "sync-local":
         with _open_lightrag(notebook_id) as engine:
             _sync_local_pdfs(engine, engine.citation_graph)
-        if drive_sync is not None:
-            drive_sync.flush()
+        _flush_drive_or_exit(drive_sync)
 
     elif args.command == "ask":
         lang = getattr(args, "language", "vi")

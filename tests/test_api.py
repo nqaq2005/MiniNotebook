@@ -137,6 +137,7 @@ def test_api_lightrag_engine_dispatch_and_stream(tmp_path, monkeypatch):
         dummy_pdf = tmp_path / "2305_14314.pdf"
         dummy_pdf.write_bytes(b"%PDF-1.4 dummy")
         engine.fetcher.enrich_citations_openalex = lambda p: p  # type: ignore[method-assign]
+        engine.html_parser.fetch_and_parse = lambda paper_id, **kw: None  # type: ignore[method-assign]
         engine.fetcher.download_pdf = lambda p: dummy_pdf  # type: ignore[method-assign]
         engine.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [  # type: ignore[method-assign]
             {"page": 1, "text": "# 1 Method\nQLoRA uses 4-bit NormalFloat quantization."}

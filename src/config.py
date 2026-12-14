@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     lightrag_query_mode: str = "hybrid"  # "local", "global", "hybrid", "mix", "naive"
     # None => auto (0 for local Ollama to avoid 2x LLM calls & context overflow, 1 for cloud APIs)
     lightrag_max_gleaning: Optional[int] = None
+    # 0 => auto (600s for local Ollama -> 1200s worker timeout; 240s for cloud APIs)
+    lightrag_llm_timeout: int = 0
+    # Max output tokens per LightRAG extraction call when llm_max_tokens=0 (prevents 4B local models looping)
+    lightrag_max_tokens: int = 2048
+    # Allow writes when auto-falling back to HashingEmbedder (False protects production indexes)
+    allow_hashing_embedder_writes: bool = False
     rag_anything_parser: str = "mineru"  # "mineru" or "docling"
     rag_anything_enable_image: bool = True
     rag_anything_enable_table: bool = True
@@ -130,7 +136,8 @@ class Settings(BaseSettings):
         for field_name, relative in derived:
             cur = Path(getattr(self, field_name))
             # Treat default relative .env.example values ('data/<relative>') as derived from data_dir
-            is_example_default = not cur.is_absolute() and cur.as_posix().lstrip("./") == f"data/{relative}"
+            # Comparing Path objects directly preserves explicit '../data/<relative>' overrides.
+            is_example_default = not cur.is_absolute() and cur == Path("data") / relative
             if field_name not in self.model_fields_set or is_example_default:
                 setattr(self, field_name, Path(self.data_dir) / relative)
             elif not cur.is_absolute():

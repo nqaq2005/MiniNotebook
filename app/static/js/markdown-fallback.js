@@ -44,12 +44,14 @@ export function fallbackMarkdownToHtml(markdownText) {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code blocks
-    const fence = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
+    // Fenced code blocks (3+ backticks)
+    const fence = line.match(/^(`{3,})([A-Za-z0-9_+-]*)\s*$/);
     if (fence) {
+      const fenceTicks = fence[1];
+      const closeRe = new RegExp(`^\`{${fenceTicks.length},}\\s*$`);
       const codeLines = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         codeLines.push(_escHtml(lines[i]));
         i++;
       }
@@ -134,12 +136,16 @@ export function fallbackMarkdownToHtml(markdownText) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^```/.test(lines[i]) &&
+      !/^`{3,}[A-Za-z0-9_+-]*\s*$/.test(lines[i]) &&
       !/^#{1,6}\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
       !/^\s*[-*+]\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i])
     ) {
+      pLines.push(_formatInline(lines[i]));
+      i++;
+    }
+    if (!pLines.length) {
       pLines.push(_formatInline(lines[i]));
       i++;
     }

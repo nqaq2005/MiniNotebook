@@ -55,7 +55,7 @@ cp .env.example .env
 docker compose up -d --build
 
 # 2b. Chạy 100% cục bộ kèm Ollama đóng gói sẵn trong Docker (context 16384):
-#     Đặt LLM_PROVIDER=ollama và LLM_BASE_URL=http://ollama:11434/v1 trong .env
+#     Đặt LLM_PROVIDER=ollama, LLM_BASE_URL=http://ollama:11434/v1 và LLM_MODEL=hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M trong .env
 docker compose --profile ollama up -d --build
 docker exec -it mininotebook_ollama ollama pull hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M
 
@@ -146,7 +146,7 @@ python cli.py eval
 ### 1. Sổ tay Markdown song song với khung hỏi đáp
 
 - **Soạn thảo cạnh khung chat**: ghi chú ý tưởng và tóm tắt tài liệu ngay bên cạnh phần hỏi đáp.
-- **Hội thoại đa lượt (Multi-Turn Conversational RAG)**: Tự động giải quyết đại từ/đồng tham chiếu từ lịch sử hội thoại (`history` tối đa 6 lượt trong `sessionStorage`) để hỏi xoáy sâu liên tiếp mà không tốn thêm vòng gọi LLM.
+- **Hội thoại đa lượt (Multi-Turn Conversational RAG)**: Tự động giải quyết đại từ/đồng tham chiếu từ lịch sử hội thoại (`history` tối đa 6 tin nhắn / ~3 lượt hỏi–đáp gần nhất trong `sessionStorage`) để hỏi xoáy sâu liên tiếp mà không tốn thêm vòng gọi LLM.
 - **Đa Sổ tay Nghiên cứu (Multi-Notebook Workspaces)**: Tạo, đổi tên, chuyển đổi và xóa nhiều sổ tay độc lập (`data/notebooks/<slug>/`) trên cùng server, dùng chung Embedder & Reranker trong RAM/VRAM.
 - **Giao diện ES Modules & 100% Air-Gapped Offline**: Chạy mượt mà ngay cả khi cắt Internet hoàn toàn nhờ `offline-utilities.css` và `markdown-fallback.js` tích hợp sẵn.
 - **Ba chế độ xem**: chỉ soạn thảo (*Editor only*), chia đôi xem trước (*Split view*) và xem trước tài liệu (*Preview document*).
@@ -165,7 +165,7 @@ python cli.py eval
 - **5 chế độ truy xuất LightRAG**: `hybrid`, `mix`, `local`, `global`, `naive`, kết hợp đồ thị tri thức (Knowledge Graph) và chỉ mục vector (`NanoVectorDB`).
 - **Tách riêng query/document embedding & reranking đa phương thức**:
   - Embedding: mặc định dùng `intfloat/multilingual-e5-large` (đa ngữ Việt/Anh qua FastEmbed ONNX, tự gắn tiền tố `query: ` / `passage: `) hoặc `Qwen3-Embedding` / `Qwen3-VL-Embedding` trên GPU. Hình ảnh được VLM mô tả sang văn bản trước khi lập chỉ mục trong LightRAG; callback embedding tự động tách đường `embed_query()` khi truy vấn và `embed_documents()` khi lập chỉ mục.
-  - **Lưu ý khi đổi `EMBEDDING_MODEL` / `EMBEDDING_BACKEND`**: LightRAG đặt thư mục chỉ mục theo `{embedder}_{dim}` (ví dụ `FastEmbedder_1024`), nên khi đổi sang model mới thư viện cũ sẽ hiển thị rỗng cho tới khi bạn chạy `python cli.py reindex`.
+  - **Lưu ý khi đổi `EMBEDDING_MODEL` / `EMBEDDING_BACKEND`**: LightRAG đặt thư mục chỉ mục theo `{embedder}_{dim}` (ví dụ `FastEmbedder_1024`), nên khi đổi sang model mới thư viện cũ sẽ hiển thị rỗng cho tới khi bạn chạy `python cli.py reindex` (và `python cli.py reindex --notebook <id>` cho từng sổ tay tùy chỉnh, ví dụ `robotics`).
   - Reranking: `Qwen3-VL-Reranker` chấm điểm trực tiếp cả văn bản lẫn ảnh hình vẽ (`image_paths`) khi chunk gắn liền với hình, có fallback sang `FastEmbed` ONNX Cross-Encoder.
 - **Quy trình Agentic 4 giai đoạn**: `decompose_query` → `retrieve_evidence` → `synthesize_answer` (NDJSON streaming) → `verify_grounding` (kiểm định trích dẫn `[paper_id: Section, p.X]` và độ trùng khớp ngữ cảnh).
 

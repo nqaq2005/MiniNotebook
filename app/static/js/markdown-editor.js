@@ -49,9 +49,23 @@ export function loadMarkdownForNotebook(nbId) {
 let mdEditorMode = _mdGet('mininotebook_md_mode', 'scholar_md_mode', 'edit');
 let mdLayoutMode = _mdGet('mininotebook_md_layout_mode', 'scholar_md_layout_mode', 'split');
 let mdSaveTimer = null;
+let _pendingSaveKey = null;
+let _pendingSaveText = null;
 let mdPanelPlaceholder = null;
 let _copyResetTimer = null;
 let _copySavedIndicatorHtml = null;
+
+export function flushPendingMarkdownSave() {
+  if (mdSaveTimer !== null) {
+    clearTimeout(mdSaveTimer);
+    mdSaveTimer = null;
+  }
+  if (_pendingSaveKey && _pendingSaveText !== null) {
+    _mdSet(_pendingSaveKey, _pendingSaveText);
+    _pendingSaveKey = null;
+    _pendingSaveText = null;
+  }
+}
 
 export function initMarkdownEditor() {
   const textarea = _$('md-textarea');
@@ -94,11 +108,17 @@ function handleMarkdownInput() {
   const textarea = _$('md-textarea');
   if (!textarea) return;
   const text = textarea.value;
+  const targetKey = _mdContentKey();
   const ind = _$('md-save-indicator');
   if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span> ${t('Đang lưu...')}`;
   clearTimeout(mdSaveTimer);
+  _pendingSaveKey = targetKey;
+  _pendingSaveText = text;
   mdSaveTimer = setTimeout(() => {
-    _mdSet(_mdContentKey(), text);
+    mdSaveTimer = null;
+    _mdSet(targetKey, text);
+    _pendingSaveKey = null;
+    _pendingSaveText = null;
     if (ind) ind.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${t('Đã lưu')}`;
   }, 300);
   updateMarkdownStats();
@@ -275,7 +295,7 @@ function initMarkdownLayoutTracking() {
 }
 
 Object.assign(window, {
-  initMarkdownEditor, loadMarkdownForNotebook, handleMarkdownInput, updateMarkdownStats, updateMarkdownPreview,
+  initMarkdownEditor, loadMarkdownForNotebook, flushPendingMarkdownSave, handleMarkdownInput, updateMarkdownStats, updateMarkdownPreview,
   setEditorViewMode, setMarkdownLayoutMode, syncMarkdownPanelLayout, saveMarkdownDocTitle,
   insertMd, insertTableTemplate, insertChatAnswerToMarkdown, openMarkdownPanel,
   toggleMarkdownPanel, toggleStudio: toggleMarkdownPanel, copyMarkdownContent,

@@ -73,11 +73,14 @@ def test_lightrag_parent_child_reduces_llm_docs_and_expands_on_retrieval(tmp_pat
 
     long_text_1 = " ".join(f"velocity_term_{i} in flow matching." for i in range(40))
     long_text_2 = " ".join(f"diffusion_term_{i} in score matching." for i in range(40))
+    other_text = " ".join(f"baseline_metric_{i} in ablation tables." for i in range(25))
     content_list = [
         {"type": "text", "text": "2 Method", "text_level": 2, "page_idx": 0},
         {"type": "text", "text": "2.1 Stochastic Interpolants", "text_level": 3, "page_idx": 0},
         {"type": "text", "text": long_text_1, "page_idx": 0},
         {"type": "text", "text": long_text_2, "page_idx": 1},
+        {"type": "text", "text": "3 Experiments", "text_level": 2, "page_idx": 2},
+        {"type": "text", "text": other_text, "page_idx": 2},
     ]
 
     paper = PaperMetadata(paper_id="2401.08740", title="SiT Paper", abstract="SiT abstract.")
@@ -91,22 +94,23 @@ def test_lightrag_parent_child_reduces_llm_docs_and_expands_on_retrieval(tmp_pat
     )
     try:
         n_chunks = engine._index_content_list_for_paper(paper, content_list, source_label="https://arxiv.org/html/2401.08740")
-        # Multiple child chunks stored in sidecar, but grouped into 1 parent doc (+1 abstract) in LightRAG!
-        assert n_chunks >= 3
-        assert len(engine.parents_by_id) == 1
-        assert len(fake_lr.docs) == 2  # Abstract + 1 Parent doc (instead of 1 + N child docs)
+        # Multiple child chunks stored in sidecar, but grouped into 2 parent docs (+1 abstract) in LightRAG!
+        assert n_chunks >= 4
+        assert len(engine.parents_by_id) == 2
+        assert len(fake_lr.docs) == 3  # Abstract + 2 Parent docs
 
         # Sidecar persists parents_by_id across reload
         engine.reload_storage(flush_existing=False)
-        assert len(engine.parents_by_id) == 1
+        assert len(engine.parents_by_id) == 2
         engine._lightrag = fake_lr
 
-        # Retrieval resolves parent_id -> reranks children -> deduplicates siblings -> returns expanded parent content
+        # Retrieval resolves parent_id -> reranks children -> deduplicates siblings -> ranks matching parent first
         resp = engine.run("velocity_term_5 and diffusion_term_10")
+        assert resp.citations
+        assert resp.citations[0].chunk.section_title == "2 Method > 2.1 Stochastic Interpolants"
         method_passages = [p for p in resp.citations if "2.1 Stochastic Interpolants" in p.chunk.section_title]
         assert len(method_passages) == 1  # siblings deduplicated into 1 parent passage
         assert "velocity_term_0" in method_passages[0].chunk.content
         assert "diffusion_term_39" in method_passages[0].chunk.content
-        assert method_passages[0].chunk.section_title == "2 Method > 2.1 Stochastic Interpolants"
     finally:
         engine.close()

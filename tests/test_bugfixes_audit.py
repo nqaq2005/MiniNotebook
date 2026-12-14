@@ -190,12 +190,13 @@ def test_bug13_14_ingest_preserves_old_chunks_on_failure_and_saves_graph(tmp_pat
         engine.close()
 
 
-def test_bug16_chunker_overlap_guard_and_pdf_cache_validation(tmp_path: Path):
+def test_bug16_chunker_overlap_guard_and_pdf_cache_validation(monkeypatch, tmp_path: Path):
     chunker = SectionAwareChunker(max_chars=50, overlap_chars=80)
     chunks = chunker._split_text_with_overlap("A" * 130 + "\n\n" + "B" * 40)
     assert all(len(c) <= 50 for c in chunks)
 
     fetcher = ArxivFetcher(download_dir=tmp_path)
+    monkeypatch.setattr(fetcher, "_fetch_pdf_bytes", lambda url: (_ for _ in ()).throw(RuntimeError("network disabled")))
     bad_cache = tmp_path / "9999.00001.pdf"
     bad_cache.write_text("<html>Rate limited</html>", encoding="utf-8")
     paper = PaperMetadata(paper_id="9999.00001", title="Bad Cache", pdf_url="http://127.0.0.1:1/fail.pdf")
@@ -207,6 +208,7 @@ def test_bug16_chunker_overlap_guard_and_pdf_cache_validation(tmp_path: Path):
 def test_bug17_18_19_32_lightrag_deepcopy_per_request_llm_filter_and_finalize(tmp_path: Path):
     finalized = {"called": False}
     seen_llm_models: List[str] = []
+    seen_stage1_models: List[str] = []
 
     class InspectableFakeLightRAG:
         def __init__(self, engine: LightRAGEngine) -> None:
@@ -214,7 +216,9 @@ def test_bug17_18_19_32_lightrag_deepcopy_per_request_llm_filter_and_finalize(tm
 
         async def aquery(self, query: str, param: Any = None) -> str:
             # Verify stage-1 callback sees the per-request LLMClient (Bug 18)
+            before = len(seen_llm_models)
             await self.engine._llm_model_func("kw", keyword_extraction=True)
+            seen_stage1_models.extend(seen_llm_models[before:])
             return "Entity: CrossPaperLeak\n-----Document Chunks-----\n[SOURCE_TAG: x | chunk_id: p1_c0]"
 
         async def finalize_storages(self) -> None:
@@ -262,7 +266,7 @@ def test_bug17_18_19_32_lightrag_deepcopy_per_request_llm_filter_and_finalize(tm
             transport=httpx.MockTransport(req_handler),
         )
         engine.run("Filtered paper content", paper_id_filter="p1", llm_client=override_llm)
-        assert "override-request-model" in seen_llm_models
+        assert "override-request-model" in seen_stage1_models
 
         # Bug 19: paper_id_filter suppresses unfiltered kg_context
         _, _, kg_filtered = engine._reconstruct_passages_and_kg(
@@ -819,7 +823,10 @@ def test_poc_v5_arxiv_collision_corrupt_graph_image_sandbox_and_trust_remote_cod
     assert res_in is not None and res_in[0] == "image/png"
 
     # 4. trust_remote_code defaults to False
-    assert settings.trust_remote_code is False
+    from src.config import Settings
+
+    monkeypatch.delenv("TRUST_REMOTE_CODE", raising=False)
+    assert Settings(_env_file=None).trust_remote_code is False
 
 
 def test_poc_v5_chunker_word_boundaries_and_no_lost_words():
@@ -850,9 +857,14 @@ def test_poc_v5_chunker_word_boundaries_and_no_lost_words():
 # --- v6 Colab / GPU / LightRAG / Qwen3-VL Runtime Fixes ---
 
 
-def test_config_sets_tf_onednn_suppression():
+def test_config_sets_tf_onednn_suppression(monkeypatch):
+    import importlib
     import os
-    import src.config  # noqa: F401
+    import src.config as cfg_mod
+
+    monkeypatch.delenv("TF_ENABLE_ONEDNN_OPTS", raising=False)
+    monkeypatch.delenv("TF_CPP_MIN_LOG_LEVEL", raising=False)
+    importlib.reload(cfg_mod)
     assert os.environ.get("TF_ENABLE_ONEDNN_OPTS") == "0"
     assert os.environ.get("TF_CPP_MIN_LOG_LEVEL") == "3"
 

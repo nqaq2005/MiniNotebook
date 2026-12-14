@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -9,7 +10,7 @@ import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.config import settings
 
@@ -41,11 +42,12 @@ def _is_excluded(rel_path: Path, patterns: Sequence[str]) -> bool:
 
 @dataclass
 class SyncTarget:
-    """Represents a logical storage directory mirrored between local disk and Google Drive."""
+    """Represents a logical storage directory or single file mirrored between local disk and Google Drive."""
 
     name: str
     local_path: Path
     lock: Optional[Any] = None
+    is_file: bool = False
 
 
 @dataclass
@@ -95,6 +97,21 @@ class DriveSync:
         self._lock = threading.RLock()
         self._timer: Optional[threading.Timer] = None
         self._pulled = False
+        self._pulled_versions: Dict[str, Dict[str, Tuple[int, int]]] = {}
+
+    @staticmethod
+    def _default_targets() -> List[SyncTarget]:
+        targets = [
+            SyncTarget("raw_pdfs", Path(settings.raw_pdf_dir)),
+            SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
+            SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
+            SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
+            SyncTarget("notebooks", Path(settings.data_dir) / "notebooks"),
+            SyncTarget("notebooks_registry", Path(settings.data_dir) / "notebooks_registry.json", is_file=True),
+        ]
+        if settings.drive_sync_include_models:
+            targets.append(SyncTarget("models_cache", Path(settings.models_cache_dir)))
+        return targets
 
     @classmethod
     def from_settings(cls) -> Optional["DriveSync"]:
@@ -103,19 +120,9 @@ class DriveSync:
         if not remote_dir:
             return None
 
-        targets = [
-            SyncTarget("raw_pdfs", Path(settings.raw_pdf_dir)),
-            SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
-            SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
-            SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
-            SyncTarget("notebooks", Path(settings.data_dir) / "notebooks"),
-        ]
-        if settings.drive_sync_include_models:
-            targets.append(SyncTarget("models_cache", Path(settings.models_cache_dir)))
-
         return cls(
             remote_root=Path(remote_dir),
-            targets=targets,
+            targets=cls._default_targets(),
             debounce_seconds=settings.drive_sync_debounce_seconds,
         )
 
@@ -141,16 +148,54 @@ class DriveSync:
             result[rel.as_posix()] = item
         return result
 
+    def _iter_target_files(self, target: SyncTarget, root: Path, is_local: bool) -> Tuple[Dict[str, Path], bool]:
+        """Return (rel_map, target_available) distinguishing missing dirs from existing empty dirs."""
+        if target.is_file:
+            fpath = root if is_local else (root / target.local_path.name)
+            if fpath.exists() and fpath.is_file():
+                return {target.local_path.name: fpath}, True
+            parent_ok = fpath.parent.exists() and fpath.parent.is_dir()
+            return {}, parent_ok
+        if not root.exists() or not root.is_dir():
+            return {}, False
+        return self._iter_files(root), True
+
     @staticmethod
-    def _files_equal(src: Path, dst: Path) -> bool:
-        """Return True if `src` and `dst` have identical size and mtime within Drive tolerance."""
+    def _file_sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @classmethod
+    def _files_equal(cls, src: Path, dst: Path) -> bool:
+        """Return True if `src` and `dst` have identical content/size and mtime within Drive tolerance."""
         if not dst.exists() or not dst.is_file():
             return False
         s_stat = src.stat()
         d_stat = dst.stat()
         if s_stat.st_size != d_stat.st_size:
             return False
-        return abs(s_stat.st_mtime_ns - d_stat.st_mtime_ns) <= MTIME_TOLERANCE_NS
+        if abs(s_stat.st_mtime_ns - d_stat.st_mtime_ns) <= MTIME_TOLERANCE_NS:
+            return cls._file_sha256(src) == cls._file_sha256(dst)
+        return False
+
+    @staticmethod
+    def _safe_remote_child(remote_dir: Path, rel_str: str) -> Optional[Path]:
+        if not rel_str or rel_str.startswith("/") or "\\" in rel_str or "\x00" in rel_str:
+            return None
+        rel_p = Path(rel_str)
+        if rel_p.is_absolute() or any(part in ("", ".", "..") for part in rel_p.parts):
+            return None
+        try:
+            base = remote_dir.resolve()
+            cand = (remote_dir / rel_p).resolve()
+            if cand != base and cand.is_relative_to(base):
+                return cand
+        except OSError:
+            return None
+        return None
 
     @staticmethod
     def _atomic_copy(src: Path, dst: Path) -> None:
@@ -217,16 +262,30 @@ class DriveSync:
         """
         report = SyncReport()
         with self._lock:
+            remote_str = str(self.remote_root)
+            if remote_str.startswith("/content/drive/") and not Path("/content/drive/MyDrive").exists():
+                report.errors.append(f"Google Drive is not mounted: {self.remote_root}")
+                return report
+
+            observed_versions: Dict[str, Dict[str, Tuple[int, int]]] = {}
             for target in self.targets:
                 remote_dir = self.remote_root / target.name
                 try:
                     with self._target_guard(target):
-                        remote_files = self._iter_files(remote_dir)
+                        remote_files, _ = self._iter_target_files(target, remote_dir, is_local=False)
+                        t_vers: Dict[str, Tuple[int, int]] = {}
+                        for rel_str, rpath in remote_files.items():
+                            try:
+                                st = rpath.stat()
+                                t_vers[rel_str] = (st.st_size, st.st_mtime_ns)
+                            except OSError:
+                                pass
+                        observed_versions[target.name] = t_vers
                         if not remote_files:
                             continue
                         to_copy: List[tuple] = []
                         for rel_str, rpath in remote_files.items():
-                            lpath = target.local_path / rel_str
+                            lpath = target.local_path if target.is_file else (target.local_path / rel_str)
                             try:
                                 if not lpath.exists():
                                     to_copy.append((rel_str, rpath, lpath))
@@ -244,7 +303,10 @@ class DriveSync:
                                 report.errors.append(f"pull {target.name}/{rel_str}: {exc}")
                         if not to_copy:
                             continue
-                        target.local_path.mkdir(parents=True, exist_ok=True)
+                        if target.is_file:
+                            target.local_path.parent.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.local_path.mkdir(parents=True, exist_ok=True)
                         hook_cm = (hooks or {}).get(target.name) or contextlib.nullcontext()
                         with hook_cm:
                             for rel_str, rpath, lpath in to_copy:
@@ -258,13 +320,14 @@ class DriveSync:
 
             if report.ok:
                 self._pulled = True
+                self._pulled_versions = observed_versions
         return report
 
     def push(self, allow_delete: bool = False) -> SyncReport:
         """
         Mirror local changes to Google Drive (`remote_root/<target>`) atomically.
         Tracked deletions occur only if `pull()` succeeded in this process or `allow_delete=True`,
-        and the local target is non-empty.
+        and the local target is available.
         """
         report = SyncReport()
         with self._lock:
@@ -289,9 +352,19 @@ class DriveSync:
                 remote_dir = self.remote_root / target.name
                 try:
                     with self._target_guard(target):
-                        local_files = self._iter_files(target.local_path)
-                        new_targets[target.name] = sorted(local_files.keys())
+                        local_files, local_available = self._iter_target_files(target, target.local_path, is_local=True)
+                        prev_rels = {
+                            str(p)
+                            for p in (prev_targets.get(target.name) or [])
+                            if isinstance(p, str)
+                        }
+                        if not local_available:
+                            new_targets[target.name] = sorted(prev_rels)
+                            if prev_rels:
+                                report.errors.append(f"push {target.name}: local target directory is unavailable ({target.local_path}).")
+                            continue
 
+                        retained_rels: set[str] = set(local_files.keys())
                         for rel_str, lpath in local_files.items():
                             rpath = remote_dir / rel_str
                             try:
@@ -300,33 +373,55 @@ class DriveSync:
                                 else:
                                     self._atomic_copy(lpath, rpath)
                                     report.copied += 1
+                                    try:
+                                        st = rpath.stat()
+                                        self._pulled_versions.setdefault(target.name, {})[rel_str] = (st.st_size, st.st_mtime_ns)
+                                    except OSError:
+                                        pass
                             except OSError as exc:
                                 report.errors.append(f"push {target.name}/{rel_str}: {exc}")
 
-                        prev_rels = {
-                            str(p)
-                            for p in (prev_targets.get(target.name) or [])
-                            if isinstance(p, str)
-                        }
                         missing_tracked = sorted(prev_rels - set(local_files.keys()))
                         if missing_tracked:
                             can_delete = self._pulled or allow_delete
                             if can_delete:
+                                observed_map = self._pulled_versions.get(target.name, {})
                                 for rel_str in missing_tracked:
-                                    rpath = remote_dir / rel_str
+                                    rpath = self._safe_remote_child(remote_dir, rel_str)
+                                    if rpath is None:
+                                        retained_rels.add(rel_str)
+                                        report.errors.append(f"delete {target.name}/{rel_str}: invalid manifest path.")
+                                        continue
                                     if rpath.exists() and rpath.is_file():
+                                        if not allow_delete:
+                                            try:
+                                                cur_st = rpath.stat()
+                                                obs = observed_map.get(rel_str)
+                                                if obs is None or (cur_st.st_size, cur_st.st_mtime_ns) != obs:
+                                                    retained_rels.add(rel_str)
+                                                    report.errors.append(
+                                                        f"delete {target.name}/{rel_str}: remote file changed or created since last pull (conflict)."
+                                                    )
+                                                    continue
+                                            except OSError as exc:
+                                                retained_rels.add(rel_str)
+                                                report.errors.append(f"delete {target.name}/{rel_str}: {exc}")
+                                                continue
                                         try:
                                             rpath.unlink()
+                                            observed_map.pop(rel_str, None)
                                             report.deleted += 1
                                         except OSError as exc:
+                                            retained_rels.add(rel_str)
                                             report.errors.append(f"delete {target.name}/{rel_str}: {exc}")
                             else:
                                 # Preserve previous remote entries in manifest when deletion is blocked on a fresh VM
-                                new_targets[target.name] = sorted(set(new_targets[target.name]) | prev_rels)
+                                retained_rels |= prev_rels
                                 report.errors.append(
                                     f"Skipped deleting {len(missing_tracked)} remote file(s) in '{target.name}': "
                                     "pull() has not run in this process (pass allow_delete=True to override)."
                                 )
+                        new_targets[target.name] = sorted(retained_rels)
                 except OSError as exc:
                     report.errors.append(f"push {target.name}: {exc}")
 
@@ -377,12 +472,12 @@ class DriveSync:
         with self._lock:
             target_stats: Dict[str, Dict[str, Any]] = {}
             for target in self.targets:
-                local_count = len(self._iter_files(target.local_path))
-                remote_count = len(self._iter_files(self.remote_root / target.name))
+                local_files, _ = self._iter_target_files(target, target.local_path, is_local=True)
+                remote_files, _ = self._iter_target_files(target, self.remote_root / target.name, is_local=False)
                 target_stats[target.name] = {
                     "local_path": str(target.local_path),
-                    "local_files": local_count,
-                    "remote_files": remote_count,
+                    "local_files": len(local_files),
+                    "remote_files": len(remote_files),
                 }
             return {
                 "remote_root": str(self.remote_root),
@@ -396,7 +491,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--remote",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Override DRIVE_SYNC_DIR remote root path",
     )
     parser = argparse.ArgumentParser(
@@ -414,17 +509,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("status", parents=[common], help="Show local vs remote file counts and sync status")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.remote:
+    remote_arg = getattr(args, "remote", None)
+    if remote_arg:
         sync = DriveSync(
-            remote_root=Path(args.remote),
-            targets=[
-                SyncTarget("raw_pdfs", Path(settings.raw_pdf_dir)),
-                SyncTarget("parsed_md", Path(settings.parsed_md_dir)),
-                SyncTarget("citation_graph", Path(settings.citation_graph_path).parent),
-                SyncTarget("lightrag_storage", Path(settings.lightrag_working_dir)),
-                SyncTarget("notebooks", Path(settings.data_dir) / "notebooks"),
-            ]
-            + ([SyncTarget("models_cache", Path(settings.models_cache_dir))] if settings.drive_sync_include_models else []),
+            remote_root=Path(remote_arg),
+            targets=DriveSync._default_targets(),
             debounce_seconds=settings.drive_sync_debounce_seconds,
         )
     else:

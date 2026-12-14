@@ -2,7 +2,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence
 from pydantic import BaseModel, Field
 
-from src.agent.nodes import extract_citation_ids, extract_citation_spans
+from src.agent.nodes import extract_citation_ids, extract_citation_spans, normalize_arxiv_citation_id
 from src.indexing.vector_store import tokenize_scientific_text
 from src.models.schemas import SynthesisResponse
 
@@ -141,19 +141,35 @@ class RAGEvaluator:
 
         # 3. Citation Faithfulness & Evidence Grounding (COR-11)
         valid_ids = set(retrieved_paper_ids)
-        valid_norm = {re.sub(r"v\d+$", "", pid, flags=re.IGNORECASE) for pid in valid_ids} | valid_ids
-        cited_ids = extract_citation_ids(response.answer)
+        valid_norm = {normalize_arxiv_citation_id(pid) for pid in valid_ids} | valid_ids
+        cited_ids = extract_citation_ids(response.answer, valid_ids=valid_ids)
         if cited_ids:
             id_validity = sum(
                 1 for cid in cited_ids
-                if cid in valid_ids or re.sub(r"v\d+$", "", cid, flags=re.IGNORECASE) in valid_norm
+                if cid in valid_ids or normalize_arxiv_citation_id(cid) in valid_norm
             ) / len(cited_ids)
+            # Join soft-wrapped prose lines before splitting sentences, while keeping table rows separate
+            logical_lines: List[str] = []
+            prose_buf: List[str] = []
+            for raw_line in response.answer.splitlines():
+                line_s = raw_line.strip()
+                if not line_s:
+                    if prose_buf:
+                        logical_lines.append(" ".join(prose_buf))
+                        prose_buf = []
+                elif line_s.startswith(("|", "#", "-", "*")) or re.match(r"^\d+[.)]\s", line_s):
+                    if prose_buf:
+                        logical_lines.append(" ".join(prose_buf))
+                        prose_buf = []
+                    logical_lines.append(line_s)
+                else:
+                    prose_buf.append(line_s)
+            if prose_buf:
+                logical_lines.append(" ".join(prose_buf))
+
             # Split into sentences/table rows outside `[...]` brackets so `[id: 3. Method]` stays intact
             segments: List[str] = []
-            for line in response.answer.splitlines():
-                line_s = line.strip()
-                if not line_s:
-                    continue
+            for line_s in logical_lines:
                 spans = extract_citation_spans(line_s)
                 if not spans:
                     continue
@@ -178,16 +194,16 @@ class RAGEvaluator:
 
             overlaps = []
             for s in segments:
-                s_cids = extract_citation_ids(s)
+                s_cids = extract_citation_ids(s, valid_ids=valid_ids)
                 if not s_cids:
                     continue
-                s_cids_norm = {re.sub(r"v\d+$", "", c, flags=re.IGNORECASE) for c in s_cids} | set(s_cids)
+                s_cids_norm = {normalize_arxiv_citation_id(c) for c in s_cids} | set(s_cids)
                 s_tokens = set(tokenize_scientific_text(s.lower()))
                 target_content = " ".join(
                     p.chunk.content.lower()
                     for p in response.citations
                     if p.chunk.paper_id in s_cids_norm
-                    or re.sub(r"v\d+$", "", p.chunk.paper_id, flags=re.IGNORECASE) in s_cids_norm
+                    or normalize_arxiv_citation_id(p.chunk.paper_id) in s_cids_norm
                 )
                 target_tokens = set(tokenize_scientific_text(target_content))
                 shared = len(s_tokens & target_tokens)
@@ -257,7 +273,8 @@ class RAGEvaluator:
     ) -> Dict[str, Dict[str, object]]:
         """Compare LightRAG retrieval modes (naive, local, global, hybrid, mix) side-by-side."""
         active_samples = samples or build_dynamic_benchmark(engine)
+        eff_lang = "en" if samples is None else None
         results: Dict[str, Dict[str, object]] = {}
         for mode in modes:
-            results[mode] = self.run_benchmark(agent=engine, samples=active_samples, mode=mode)
+            results[mode] = self.run_benchmark(agent=engine, samples=active_samples, language=eff_lang, mode=mode)
         return results

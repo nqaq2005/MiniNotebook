@@ -69,10 +69,10 @@
     </div>
 
     <div class="flex items-center gap-1.5 shrink-0">
-      <div class="chip hidden sm:inline-flex">
+      <button type="button" onclick="openSettingsModal()" class="chip hidden sm:inline-flex cursor-pointer hover:opacity-90" title="Loại kết nối & Cấu hình LLM (Ctrl+I)">
         <span id="llm-dot" class="w-2 h-2 rounded-full" style="background: var(--faint)"></span>
         <span id="llm-status-badge" class="font-mono text-[11px]">Checking...</span>
-      </div>
+      </button>
       <button onclick="toggleTheme()" id="btn-theme" class="icon-btn" title="Chuyển Dark / Light">
         <svg id="icon-theme-sun" class="w-[18px] h-[18px] hidden" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
         <svg id="icon-theme-moon" class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3a7 7 0 009.79 9.79z"/></svg>

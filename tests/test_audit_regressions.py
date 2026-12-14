@@ -141,7 +141,13 @@ globalThis.addEventListener = () => {};
       out
     }));
     """
-    proc = subprocess.run([node, "--input-type=module", "-e", js_script], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [node, "--input-type=module", "-e", js_script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     assert proc.returncode == 0, f"Node ESM failed: {proc.stderr}"
     res = json.loads(proc.stdout.strip())
     assert res["hasGetActive"] is True

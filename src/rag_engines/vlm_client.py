@@ -117,10 +117,10 @@ def build_vlm_llm_client(active_llm: LLMClient) -> LLMClient:
     if override_url and override_url != active_llm.base_url:
         if is_gemini_url:
             vlm_provider = "gemini"
-            api_key = LLMClient._pick_valid_key(settings.gemini_api_key, settings.custom_api_key, active_llm.api_key)
+            api_key = LLMClient._pick_valid_key(settings.gemini_api_key, settings.custom_api_key)
         else:
             vlm_provider = "custom"
-            api_key = LLMClient._pick_valid_key(settings.custom_api_key, settings.openai_api_key, active_llm.api_key)
+            api_key = LLMClient._pick_valid_key(settings.custom_api_key)
     else:
         vlm_provider = "gemini" if is_gemini_url else active_llm.provider
         api_key = active_llm.api_key
@@ -199,7 +199,21 @@ async def execute_vision_call(
             if LLMClient._is_valid_key(vlm.api_key):
                 headers["Authorization"] = f"Bearer {vlm.api_key}"
             if messages:
-                req_messages: List[Dict[str, Any]] = list(messages)
+                req_messages: List[Dict[str, Any]] = [dict(m) for m in messages if isinstance(m, dict)]
+                if norm_img is not None and not messages_have_images(req_messages):
+                    img_part = {"type": "image_url", "image_url": {"url": f"data:{norm_img[0]};base64,{norm_img[1]}"}}
+                    attached = False
+                    for idx in range(len(req_messages) - 1, -1, -1):
+                        if req_messages[idx].get("role") == "user":
+                            cur_c = req_messages[idx].get("content")
+                            if isinstance(cur_c, list):
+                                req_messages[idx]["content"] = list(cur_c) + [img_part]
+                            else:
+                                req_messages[idx]["content"] = ([{"type": "text", "text": str(cur_c)}] if cur_c else []) + [img_part]
+                            attached = True
+                            break
+                    if not attached:
+                        req_messages.append({"role": "user", "content": [img_part]})
             else:
                 req_messages = []
                 if system_prompt:
@@ -257,6 +271,8 @@ async def execute_vision_call(
                             parsed = detect_image_mime_and_b64((it.get("image_url") or {}).get("url"))
                             if parsed:
                                 parts.append({"inline_data": {"mime_type": parsed[0], "data": parsed[1]}})
+            if norm_img is not None and not messages_have_images(messages):
+                parts.append({"inline_data": {"mime_type": norm_img[0], "data": norm_img[1]}})
         else:
             full_text = fold_history_into_prompt(prompt, history_messages)
             if full_text:

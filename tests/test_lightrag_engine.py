@@ -60,6 +60,7 @@ def test_old_style_id_ingestion_and_marker_retrieval(tmp_path: Path):
         dummy_pdf.write_bytes(b"%PDF-1.4 dummy")
 
         engine.fetcher.enrich_citations_openalex = lambda p: p  # type: ignore[method-assign]
+        engine.html_parser.fetch_and_parse = lambda *a, **kw: None  # type: ignore[method-assign]
         engine.fetcher.download_pdf = lambda p: dummy_pdf  # type: ignore[method-assign]
         engine.html_parser.fetch_and_parse = lambda *a, **kw: None  # type: ignore[method-assign]
         engine.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [  # type: ignore[method-assign]
@@ -94,6 +95,7 @@ def test_delete_paper_cleans_lightrag_and_sidecar(tmp_path: Path):
         dummy_pdf = tmp_path / "2305_14314.pdf"
         dummy_pdf.write_bytes(b"%PDF-1.4 dummy")
         engine.fetcher.enrich_citations_openalex = lambda p: p  # type: ignore[method-assign]
+        engine.html_parser.fetch_and_parse = lambda *a, **kw: None  # type: ignore[method-assign]
         engine.fetcher.download_pdf = lambda p: dummy_pdf  # type: ignore[method-assign]
         engine.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [  # type: ignore[method-assign]
             {"page": 1, "text": "# 1 Intro\nQLoRA uses 4-bit NormalFloat quantization."}
@@ -271,15 +273,18 @@ def test_async_embed_uses_embed_query_during_aquery_and_embed_documents_during_i
     )
     engine_holder["engine"] = engine
     try:
-        asyncio.run(engine._async_embed(["doc chunk"]))
-        assert calls["docs"] == 1 and calls["query"] == 0
+        async def _check_same_coro() -> None:
+            await engine._async_embed(["doc chunk"])
+            assert calls["docs"] == 1 and calls["query"] == 0
 
-        asyncio.run(engine._query_raw_contexts_async(["what is X?"], active_mode="hybrid"))
-        assert calls["query"] == 1 and calls["docs"] == 1
+            await engine._query_raw_contexts_async(["what is X?"], active_mode="hybrid")
+            assert calls["query"] == 1 and calls["docs"] == 1
 
-        # ContextVar must be reset after query completes
-        asyncio.run(engine._async_embed(["another doc"]))
-        assert calls["docs"] == 2 and calls["query"] == 1
+            # ContextVar & active query state must be reset after query completes in the same task
+            await engine._async_embed(["another doc"])
+            assert calls["docs"] == 2 and calls["query"] == 1
+
+        asyncio.run(_check_same_coro())
     finally:
         engine.close()
 
@@ -414,10 +419,11 @@ def test_storage_io_lock_held_during_lightrag_insert(tmp_path: Path):
         engine.close()
 
 
-def test_default_embedding_model_is_multilingual_and_qwen_auto_switches():
+def test_default_embedding_model_is_multilingual_and_qwen_auto_switches(monkeypatch):
     from src.config import Settings
     from src.models.qwen_backends import _resolve_model_and_mode, _V1_DEFAULT_EMBEDDING
 
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
     fresh = Settings(_env_file=None)
     assert fresh.embedding_model == "intfloat/multilingual-e5-large"
     resolved, is_mm = _resolve_model_and_mode(
@@ -432,9 +438,11 @@ def test_default_embedding_model_is_multilingual_and_qwen_auto_switches():
     assert resolved == "Qwen/Qwen3-VL-Embedding-2B" and is_mm is True
 
 
-def test_default_embedding_model_supported_by_fastembed():
+def test_default_embedding_model_supported_by_fastembed(monkeypatch):
     pytest = __import__("pytest")
     from src.config import Settings
+
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
 
     try:
         from fastembed import TextEmbedding

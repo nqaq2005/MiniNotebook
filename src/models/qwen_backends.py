@@ -220,18 +220,13 @@ class QwenEmbedder:
             vl_cls = (
                 getattr(transformers, "AutoModelForImageTextToText", None)
                 or getattr(transformers, "AutoModelForMultimodalLM", None)
-                or transformers.AutoModel
             )
-            try:
-                loaded = _load_pretrained_with_dtype(
-                    vl_cls, model_source, None if model_source != self.model_name else cache_dir,
-                    self._dtype, settings.trust_remote_code,
-                )
-            except Exception:
-                loaded = _load_pretrained_with_dtype(
-                    transformers.AutoModel, model_source, None if model_source != self.model_name else cache_dir,
-                    self._dtype, settings.trust_remote_code,
-                )
+            if vl_cls is None:
+                raise ImportError("Qwen3-VL requires transformers>=4.57.0 with AutoModelForImageTextToText.")
+            loaded = _load_pretrained_with_dtype(
+                vl_cls, model_source, None if model_source != self.model_name else cache_dir,
+                self._dtype, settings.trust_remote_code,
+            )
             self._model = getattr(loaded, "model", loaded)
         else:
             self._tokenizer = transformers.AutoTokenizer.from_pretrained(
@@ -410,16 +405,36 @@ class QwenReranker:
             f"{self._ASSISTANT_PREFIX}"
         )
 
-    def _truncate_document_for_budget(self, query: str, document: str) -> str:
-        if not document or self._tokenizer is None:
-            return document
+    def _truncate_query_and_document(
+        self, query: str, document: str, extra_reserved_tokens: int = 0
+    ) -> Tuple[str, str]:
+        if self._tokenizer is None:
+            return query, document
         try:
-            overhead = len(self._tokenizer.encode(self._format_text_prompt(query, ""), add_special_tokens=False))
-            budget = max(64, self.max_length - overhead - 16)
-            doc_ids = self._tokenizer.encode(document, add_special_tokens=False)
-            return document if len(doc_ids) <= budget else self._tokenizer.decode(doc_ids[:budget], skip_special_tokens=True)
+            framing = len(self._tokenizer.encode(self._format_text_prompt("", ""), add_special_tokens=False))
+            avail = max(64, self.max_length - framing - extra_reserved_tokens - 16)
+            q_ids = self._tokenizer.encode(query, add_special_tokens=False) if query else []
+            max_q = max(32, avail // 3)
+            safe_q = (
+                query
+                if len(q_ids) <= max_q
+                else self._tokenizer.decode(q_ids[:max_q], skip_special_tokens=True)
+            )
+            q_used = min(len(q_ids), max_q)
+            doc_budget = max(32, avail - q_used)
+            doc_ids = self._tokenizer.encode(document, add_special_tokens=False) if document else []
+            safe_doc = (
+                document
+                if len(doc_ids) <= doc_budget
+                else self._tokenizer.decode(doc_ids[:doc_budget], skip_special_tokens=True)
+            )
+            return safe_q, safe_doc
         except Exception:
-            return document
+            return query, document
+
+    def _truncate_document_for_budget(self, query: str, document: str) -> str:
+        _, safe_doc = self._truncate_query_and_document(query, document)
+        return safe_doc
 
     def score_pairs(
         self,
@@ -442,12 +457,24 @@ class QwenReranker:
                 assert self._processor is not None
                 rendered, pil_images = [], []
                 for doc, img in zip(doc_batch, img_batch):
-                    safe_doc = self._truncate_document_for_budget(query, doc)
+                    pil_img = _load_rgb_image(img) if img is not None else None
+                    img_tok_reserve = 0
+                    if pil_img is not None:
+                        pil_images.append(pil_img)
+                        try:
+                            probe_msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": ""}]}]
+                            probe_txt = self._processor.apply_chat_template(probe_msgs, tokenize=False, add_generation_prompt=False)
+                            probe_in = self._processor(text=[probe_txt], images=[pil_img], return_tensors="pt")
+                            img_tok_reserve = int(probe_in["input_ids"].shape[1])
+                        except Exception:
+                            img_tok_reserve = 1024
+                    safe_q, safe_doc = self._truncate_query_and_document(
+                        query, doc, extra_reserved_tokens=img_tok_reserve
+                    )
                     content: List[Dict[str, Any]] = []
-                    if img is not None:
-                        pil_images.append(_load_rgb_image(img))
+                    if pil_img is not None:
                         content.append({"type": "image"})
-                    content.append({"type": "text", "text": f"<Instruct>: {self.instruction}\n<Query>: {query}\n<Document>: {safe_doc}"})
+                    content.append({"type": "text", "text": f"<Instruct>: {self.instruction}\n<Query>: {safe_q}\n<Document>: {safe_doc}"})
                     msgs = [{"role": "system", "content": [{"type": "text", "text": self._SYSTEM_PROMPT}]}, {"role": "user", "content": content}]
                     rendered.append(f"{self._processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)}<think>\n\n</think>\n\n")
                 kw: Dict[str, Any] = {"text": rendered, "padding": True, "truncation": True, "max_length": self.max_length, "return_tensors": "pt"}
@@ -456,7 +483,7 @@ class QwenReranker:
                 inputs = self._processor(**kw)
             else:
                 assert self._tokenizer is not None
-                prompts = [self._format_text_prompt(query, self._truncate_document_for_budget(query, doc)) for doc in doc_batch]
+                prompts = [self._format_text_prompt(*self._truncate_query_and_document(query, doc)) for doc in doc_batch]
                 inputs = self._tokenizer(prompts, padding=True, truncation=True, max_length=self.max_length, return_tensors="pt")
 
             inputs = {k: v.to(self._device) for k, v in inputs.items()}

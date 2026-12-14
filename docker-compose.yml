@@ -6,7 +6,7 @@
 #   docker compose up -d --build
 #
 # Quick start with bundled Ollama inside Docker (100% offline/local):
-#   docker compose --profile ollama up -d --build
+#   LLM_PROVIDER=ollama LLM_BASE_URL=http://ollama:11434/v1 LLM_MODEL=hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M docker compose --profile ollama up -d --build
 #   docker exec -it mininotebook_ollama ollama pull hf.co/unsloth/Qwen3-4B-GGUF:Q4_K_M
 #
 # With NVIDIA GPU (requires nvidia-container-toolkit):
@@ -49,11 +49,7 @@ services:
       - CORS_ALLOW_ORIGINS=${CORS_ALLOW_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}
       - ALLOW_PRIVATE_LLM_URLS=${ALLOW_PRIVATE_LLM_URLS:-false}
     volumes:
-      - ./data/raw_pdfs:/app/data/raw_pdfs
-      - ./data/parsed_md:/app/data/parsed_md
-      - ./data/models_cache:/app/data/models_cache
-      - ./data/citation_graph:/app/data/citation_graph
-      - ./data/lightrag_storage:/app/data/lightrag_storage
+      - ./data:/app/data
     restart: unless-stopped
 
   ollama:

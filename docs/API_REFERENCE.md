@@ -155,8 +155,8 @@ Kéo các tệp mới hơn từ Google Drive về đĩa cục bộ, sau đó n�
   - `search_mode` (`str`, mặc định `"hybrid"`): Chế độ truy xuất (`hybrid`, `mix`, `local`, `global`, `naive`).
   - `lightrag_mode` (`Optional[str]`): Nếu truyền sẽ ưu tiên hơn `search_mode`.
   - `paper_id_filter` (`Optional[str]`): Giới hạn truy xuất trong một bài báo cụ thể.
-  - `notebook_id` (`Optional[str]`): Chọn sổ tay đích (ưu tiên header `X-Notebook-Id`, mặc định `"default"`).
-  - `history` (`List[ChatTurn]`, tùy chọn): Tối đa 6 lượt hỏi–đáp gần nhất để giải quyết câu hỏi nối tiếp đa lượt.
+  - `notebook_id` (`Optional[str]`): Chọn sổ tay đích (ưu tiên `notebook_id` trong request body hơn header `X-Notebook-Id`, mặc định `"default"`).
+  - `history` (`List[ChatTurn]`, tùy chọn): Tối đa 6 tin nhắn (~3 lượt hỏi–đáp) gần nhất để giải quyết câu hỏi nối tiếp đa lượt.
   - `llm_provider`, `llm_model`, `llm_base_url`, `api_key`, `reasoning_effort` (`Optional[str]`): Ghi đè cấu hình LLM cho từng request (kiểm tra SSRF trên `llm_base_url`).
   - `language` (`Optional[str]`, mặc định `"vi"`): `"vi"` hoặc `"en"`.
 - **Response `200 OK`**:

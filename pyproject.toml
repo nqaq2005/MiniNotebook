@@ -33,7 +33,7 @@ ocr = [
 ]
 qwen = [
     "torch>=2.2.0",
-    "transformers>=4.51.0",
+    "transformers>=4.57.0",
     "accelerate>=0.30.0",
     "pillow>=10.0.0",
 ]
@@ -44,7 +44,7 @@ lightrag = [
 ]
 v2 = [
     "torch>=2.2.0",
-    "transformers>=4.51.0",
+    "transformers>=4.57.0",
     "accelerate>=0.30.0",
     "pillow>=10.0.0",
     "lightrag-hku>=1.3.0",

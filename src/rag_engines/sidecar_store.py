@@ -40,7 +40,8 @@ def content_list_to_parent_child_items(
     safe_pid = sanitize_id_token(paper.paper_id)
     active_chunker = chunker or SectionAwareChunker()
     use_parent_child = (max_chars is None) and (getattr(active_chunker, "chunking_mode", "parent_child") == "parent_child")
-    char_limit = max(200, max_chars or (active_chunker.parent_max_chars if use_parent_child else settings.chunk_max_chars))
+    flat_limit = getattr(active_chunker, "max_chars", settings.chunk_max_chars)
+    char_limit = max(200, max_chars or (active_chunker.parent_max_chars if use_parent_child else flat_limit))
     child_limit = max(200, getattr(active_chunker, "child_max_chars", 900))
     child_overlap = min(getattr(active_chunker, "overlap_chars", 200), max(0, child_limit // 4))
     counter, parent_counter = 0, 0
@@ -250,6 +251,8 @@ def content_list_to_parent_child_items(
             item["table_caption"] = [header] + [c for c in (list(ex) if isinstance(ex, list) else [str(ex)]) if c]
         else:
             item["text"] = f"{header}\n{body}"
+            if not getattr(settings, "rag_anything_enable_equation", False):
+                item["type"] = "text"
         tagged_items.append(item)
 
     _flush_pending()
@@ -278,6 +281,28 @@ class ChunkSidecarStore:
         self.chunks_by_id: Dict[str, SectionChunk] = {}
         self.parents_by_id: Dict[str, str] = {}
         self.doc_ids_by_paper: Dict[str, List[str]] = {}
+        self.pending_deletions: List[str] = []
+        self.source_files_by_paper: Dict[str, str] = {}
+
+    def _write_snapshot(
+        self,
+        chunks_by_id: Dict[str, SectionChunk],
+        parents_by_id: Dict[str, str],
+        doc_ids_by_paper: Dict[str, List[str]],
+        pending_deletions: List[str],
+        source_files_by_paper: Dict[str, str],
+    ) -> None:
+        self.sidecar_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "chunks_by_id": {cid: c.model_dump() for cid, c in chunks_by_id.items()},
+            "parents_by_id": parents_by_id,
+            "doc_ids_by_paper": doc_ids_by_paper,
+            "pending_deletions": pending_deletions,
+            "source_files_by_paper": source_files_by_paper,
+        }
+        tmp = self.sidecar_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.sidecar_path)
 
     def load(self) -> None:
         with self._lock:
@@ -285,44 +310,74 @@ class ChunkSidecarStore:
                 self.chunks_by_id = {}
                 self.parents_by_id = {}
                 self.doc_ids_by_paper = {}
+                self.pending_deletions = []
+                self.source_files_by_paper = {}
                 return
             try:
                 raw = json.loads(self.sidecar_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("Sidecar JSON root must be an object.")
+                raw_chunks = raw.get("chunks_by_id")
+                raw_parents = raw.get("parents_by_id")
+                raw_doc_ids = raw.get("doc_ids_by_paper")
+                raw_pending = raw.get("pending_deletions")
+                raw_sources = raw.get("source_files_by_paper")
+
+                if raw_chunks is not None and not isinstance(raw_chunks, dict):
+                    raise ValueError("Sidecar 'chunks_by_id' must be a dict.")
+                if raw_parents is not None and not isinstance(raw_parents, dict):
+                    raise ValueError("Sidecar 'parents_by_id' must be a dict.")
+                if raw_doc_ids is not None and not isinstance(raw_doc_ids, dict):
+                    raise ValueError("Sidecar 'doc_ids_by_paper' must be a dict.")
+                if raw_pending is not None and not isinstance(raw_pending, list):
+                    raise ValueError("Sidecar 'pending_deletions' must be a list.")
+                if raw_sources is not None and not isinstance(raw_sources, dict):
+                    raise ValueError("Sidecar 'source_files_by_paper' must be a dict.")
+
                 loaded_chunks: Dict[str, SectionChunk] = {}
-                for payload in (raw.get("chunks_by_id") or {}).values():
+                for payload in (raw_chunks or {}).values():
                     if isinstance(payload, dict):
                         chunk = SectionChunk(**payload)
                         loaded_chunks[chunk.chunk_id] = chunk
-                self.chunks_by_id = loaded_chunks
-                self.parents_by_id = {
+                loaded_parents: Dict[str, str] = {
                     str(pid): str(txt)
-                    for pid, txt in (raw.get("parents_by_id") or {}).items()
+                    for pid, txt in (raw_parents or {}).items()
                     if isinstance(txt, str) and txt.strip()
                 }
-                doc_ids: Dict[str, List[str]] = {
+                loaded_doc_ids: Dict[str, List[str]] = {
                     str(pid): [str(x) for x in ids]
-                    for pid, ids in (raw.get("doc_ids_by_paper") or {}).items()
+                    for pid, ids in (raw_doc_ids or {}).items()
                     if isinstance(ids, list)
                 }
-                for cid, chunk in self.chunks_by_id.items():
-                    bucket = doc_ids.setdefault(chunk.paper_id, [])
+                for cid, chunk in loaded_chunks.items():
+                    bucket = loaded_doc_ids.setdefault(chunk.paper_id, [])
                     if cid not in bucket:
                         bucket.append(cid)
-                self.doc_ids_by_paper = doc_ids
+                loaded_pending = list(dict.fromkeys(str(x) for x in (raw_pending or []) if isinstance(x, str) and x.strip()))
+                loaded_sources = {
+                    str(pid): str(path)
+                    for pid, path in (raw_sources or {}).items()
+                    if isinstance(path, str) and path.strip()
+                }
+
+                # Atomically swap all validated maps together
+                self.chunks_by_id = loaded_chunks
+                self.parents_by_id = loaded_parents
+                self.doc_ids_by_paper = loaded_doc_ids
+                self.pending_deletions = loaded_pending
+                self.source_files_by_paper = loaded_sources
             except Exception as exc:
                 logger.warning("Failed to load LightRAG chunk sidecar '%s': %s", self.sidecar_path, exc)
 
     def save(self) -> None:
         with self._lock:
-            self.sidecar_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "chunks_by_id": {cid: c.model_dump() for cid, c in self.chunks_by_id.items()},
-                "parents_by_id": self.parents_by_id,
-                "doc_ids_by_paper": self.doc_ids_by_paper,
-            }
-            tmp = self.sidecar_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            tmp.replace(self.sidecar_path)
+            self._write_snapshot(
+                self.chunks_by_id,
+                self.parents_by_id,
+                self.doc_ids_by_paper,
+                self.pending_deletions,
+                self.source_files_by_paper,
+            )
 
     def snapshot(self) -> Tuple[Dict[str, SectionChunk], Dict[str, str]]:
         with self._lock:
@@ -334,14 +389,50 @@ class ChunkSidecarStore:
         chunks: List[SectionChunk],
         doc_ids: List[str],
         parents_by_id: Optional[Dict[str, str]] = None,
+        source_file: Optional[str] = None,
+        drop_old_cids: Optional[List[str]] = None,
+        extra_pending_deletions: Optional[List[str]] = None,
     ) -> int:
         with self._lock:
+            next_chunks = dict(self.chunks_by_id)
+            next_parents = dict(self.parents_by_id)
+            next_doc_ids = {k: list(v) for k, v in self.doc_ids_by_paper.items()}
+            next_pending = list(self.pending_deletions)
+            next_sources = dict(self.source_files_by_paper)
+
+            keep_ids = set(doc_ids) | set((parents_by_id or {}).keys()) | {c.chunk_id for c in chunks}
+            if drop_old_cids:
+                stale_cids = [cid for cid in drop_old_cids if cid not in keep_ids]
+                stale_pids: Set[str] = {
+                    pid
+                    for cid in stale_cids
+                    if cid in next_chunks
+                    for pid in (next_chunks[cid].parent_id,)
+                    if pid is not None
+                }
+                for cid in stale_cids:
+                    next_chunks.pop(cid, None)
+                for pid in stale_pids:
+                    if pid not in keep_ids:
+                        next_parents.pop(pid, None)
+
             for c in chunks:
-                self.chunks_by_id[c.chunk_id] = c
+                next_chunks[c.chunk_id] = c
             if parents_by_id:
-                self.parents_by_id.update(parents_by_id)
-            self.doc_ids_by_paper[paper_id] = list(dict.fromkeys(doc_ids + [c.chunk_id for c in chunks]))
-            self.save()
+                next_parents.update(parents_by_id)
+            next_doc_ids[paper_id] = list(dict.fromkeys(doc_ids + [c.chunk_id for c in chunks]))
+            if extra_pending_deletions:
+                next_pending = list(dict.fromkeys(next_pending + [d for d in extra_pending_deletions if d not in keep_ids]))
+            if source_file:
+                next_sources[paper_id] = source_file
+
+            # Persist candidate snapshot BEFORE publishing to in-memory readers
+            self._write_snapshot(next_chunks, next_parents, next_doc_ids, next_pending, next_sources)
+            self.chunks_by_id = next_chunks
+            self.parents_by_id = next_parents
+            self.doc_ids_by_paper = next_doc_ids
+            self.pending_deletions = next_pending
+            self.source_files_by_paper = next_sources
         return len(chunks)
 
     def get_paper_ids_for_replace(self, paper_id: str) -> Tuple[List[str], List[str]]:
@@ -349,6 +440,24 @@ class ChunkSidecarStore:
             old_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
             old_doc_ids = list(self.doc_ids_by_paper.get(paper_id, []))
             return old_cids, old_doc_ids
+
+    def get_source_file(self, paper_id: str) -> Optional[str]:
+        with self._lock:
+            return self.source_files_by_paper.get(paper_id)
+
+    def set_pending_deletions(self, pending: List[str]) -> None:
+        with self._lock:
+            next_pending = list(dict.fromkeys(str(x) for x in pending if x))
+            if next_pending == self.pending_deletions:
+                return
+            self._write_snapshot(
+                self.chunks_by_id,
+                self.parents_by_id,
+                self.doc_ids_by_paper,
+                next_pending,
+                self.source_files_by_paper,
+            )
+            self.pending_deletions = next_pending
 
     def collect_stale_doc_ids(self, old_cids: List[str], old_doc_ids: List[str], keep_ids: Set[str]) -> List[str]:
         stale_cids = [cid for cid in old_cids if cid not in keep_ids]
@@ -370,6 +479,13 @@ class ChunkSidecarStore:
                 if pid not in keep_ids:
                     self.parents_by_id.pop(pid, None)
 
+    def get_paper_deletion_ids(self, paper_id: str) -> Tuple[List[str], int]:
+        with self._lock:
+            target_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
+            stored_doc_ids = list(self.doc_ids_by_paper.get(paper_id, []))
+            all_doc_ids = list(dict.fromkeys(stored_doc_ids + target_cids))
+            return all_doc_ids, len(target_cids)
+
     def pop_paper(self, paper_id: str) -> Tuple[List[str], int]:
         with self._lock:
             target_cids = [cid for cid, c in self.chunks_by_id.items() if c.paper_id == paper_id]
@@ -381,11 +497,21 @@ class ChunkSidecarStore:
                 for pid in (self.chunks_by_id[cid].parent_id,)
                 if pid is not None
             }
-            self.doc_ids_by_paper.pop(paper_id, None)
+            next_chunks = dict(self.chunks_by_id)
+            next_parents = dict(self.parents_by_id)
+            next_doc_ids = {k: list(v) for k, v in self.doc_ids_by_paper.items()}
+            next_sources = dict(self.source_files_by_paper)
+
+            next_doc_ids.pop(paper_id, None)
+            next_sources.pop(paper_id, None)
             for cid in target_cids:
-                self.chunks_by_id.pop(cid, None)
+                next_chunks.pop(cid, None)
             for pid in stale_pids:
-                self.parents_by_id.pop(pid, None)
-            if target_cids or stored_doc_ids:
-                self.save()
+                next_parents.pop(pid, None)
+            if target_cids or stored_doc_ids or paper_id in self.source_files_by_paper:
+                self._write_snapshot(next_chunks, next_parents, next_doc_ids, self.pending_deletions, next_sources)
+            self.chunks_by_id = next_chunks
+            self.parents_by_id = next_parents
+            self.doc_ids_by_paper = next_doc_ids
+            self.source_files_by_paper = next_sources
             return all_doc_ids, len(target_cids)

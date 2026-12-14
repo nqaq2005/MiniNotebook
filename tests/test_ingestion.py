@@ -94,6 +94,7 @@ def test_openalex_fallback_uses_lowercase_filter_and_direct_id_lookup(monkeypatc
     id_res = fetcher.search_papers_openalex_fallback("2305.14314", max_results=1)
     assert len(id_res) == 1
     assert id_res[0].paper_id == "2305.14314"
+    assert any("/https://doi.org/10.48550/arXiv.2305.14314" in u for u in seen_urls)
 
     kw_res = fetcher.search_papers_openalex_fallback("QLoRA", max_results=2)
     assert len(kw_res) == 1

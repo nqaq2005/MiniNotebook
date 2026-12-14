@@ -7,6 +7,7 @@ import { renderSafeMarkdown } from './markdown-fallback.js';
 import { escapeHtml, fmtMs, getActiveLlmConfig } from './ui.js';
 
 const MAX_HISTORY_TURNS = 6;
+let _conversationGeneration = 0;
 
 function _historyStorageKey(notebookId) {
   return `mininotebook_chat_history:${notebookId || window.globalState?.currentNotebookId || 'default'}`;
@@ -36,15 +37,30 @@ export function loadChatHistoryForNotebook(notebookId) {
   updateChatContextBadge();
 }
 
-function _saveChatTurn(question, answerText) {
+function _saveChatTurn(question, answerText, notebookId = null, turnGen = null) {
   if (!question || !answerText) return;
-  const hist = Array.isArray(window.globalState?.chatHistory) ? [...window.globalState.chatHistory] : [];
+  if (turnGen !== null && turnGen !== _conversationGeneration) return;
+  const targetId = notebookId || window.globalState?.currentNotebookId || 'default';
+  const curId = window.globalState?.currentNotebookId || 'default';
+  const key = _historyStorageKey(targetId);
+  let hist = [];
+  if (targetId === curId && Array.isArray(window.globalState?.chatHistory)) {
+    hist = [...window.globalState.chatHistory];
+  } else {
+    try {
+      const raw = sessionStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) hist = parsed;
+    } catch (e) {}
+  }
   const compactAns = answerText.trim().slice(0, 1200);
   hist.push({ role: 'user', content: question }, { role: 'assistant', content: compactAns });
   const trimmed = hist.slice(-MAX_HISTORY_TURNS);
-  if (window.globalState) window.globalState.chatHistory = trimmed;
-  try { sessionStorage.setItem(_historyStorageKey(), JSON.stringify(trimmed)); } catch (e) {}
-  updateChatContextBadge();
+  try { sessionStorage.setItem(key, JSON.stringify(trimmed)); } catch (e) {}
+  if (targetId === curId) {
+    if (window.globalState) window.globalState.chatHistory = trimmed;
+    updateChatContextBadge();
+  }
 }
 
 export function renderMarkdown(text) {
@@ -148,6 +164,7 @@ export function renderAnswerHtml(text) {
 }
 
 export function clearConversation(opts = {}) {
+  _conversationGeneration++;
   const r = document.getElementById('qa-results'); if (r) r.innerHTML = '';
   document.getElementById('notebook-overview')?.classList.remove('hidden');
   if (!opts?.keepStorage) {
@@ -183,8 +200,10 @@ export async function submitQuestion(e) {
     ...llmCfg
   };
 
+  const originNotebookId = window.globalState?.currentNotebookId || 'default';
+  const turnGen = _conversationGeneration;
   document.getElementById('notebook-overview')?.classList.add('hidden');
-  const view = createStreamingCard(question);
+  const view = createStreamingCard(question, originNotebookId, turnGen);
   window.activeController = new AbortController();
   setAskButtonMode(true);
 
@@ -217,7 +236,7 @@ export async function submitQuestion(e) {
   }
 }
 
-function createStreamingCard(question) {
+function createStreamingCard(question, originNotebookId = null, turnGen = null) {
   const card = Object.assign(document.createElement('div'), { className: 'flex flex-col gap-4' });
   card.innerHTML = `
     <div class="user-bubble">${escapeHtml(question)}</div>
@@ -360,7 +379,7 @@ function createStreamingCard(question) {
         $('thinking-label').textContent = window.currentLanguage === 'en' ? `Reasoning process (${cnt} chars)` : `Quá trình suy luận (${cnt} ký tự)`;
       }
       renderActions();
-      if (answerText && !hadError) _saveChatTurn(question, answerText);
+      if (answerText && !hadError) _saveChatTurn(question, answerText, originNotebookId, turnGen);
     }
   };
 }

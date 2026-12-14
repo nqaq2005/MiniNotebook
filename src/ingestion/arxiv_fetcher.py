@@ -203,10 +203,12 @@ class ArxivFetcher:
                     )
                     if resp.status_code == 200:
                         paper = self._work_to_paper(resp.json(), fallback_arxiv_id=aid)
-                        if paper is not None:
+                        if paper is not None and self.normalize_arxiv_id(paper.paper_id) == self.normalize_arxiv_id(aid):
                             return [paper]
+                    # Do not fall through to keyword search for an exact arXiv ID lookup;
+                    # let search_papers proceed to Semantic Scholar exact lookup.
+                    return []
 
-                results: List[Dict] = []
                 for flt in ("indexed_in:arxiv", "locations.source.id:S4306400194"):
                     resp = client.get(
                         self.OPENALEX_API_URL,
@@ -219,18 +221,18 @@ class ArxivFetcher:
                     )
                     if resp.status_code == 200:
                         candidate_results = resp.json().get("results", [])
-                        if candidate_results:
-                            results = candidate_results
+                        batch: List[PaperMetadata] = []
+                        for work in candidate_results:
+                            paper = self._work_to_paper(work)
+                            if paper is None:
+                                continue
+                            batch.append(paper)
+                            if len(batch) >= max_results:
+                                break
+                        if batch:
+                            papers = batch
                             break
-
-                for work in results:
-                    paper = self._work_to_paper(work)
-                    if paper is None:
-                        continue
-                    papers.append(paper)
-                    if len(papers) >= max_results:
-                        break
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             logger.warning("OpenAlex fallback search failed for '%s': %s", cleaned_query, exc)
 
         return papers
@@ -285,11 +287,11 @@ class ArxivFetcher:
                             str(item.get("paperId") or item.get("title") or "paper"),
                         )
                     )
-                    pdf_url = (
-                        f"https://arxiv.org/pdf/{paper_id}.pdf"
-                        if raw_arxiv
-                        else str(oa_pdf)
-                    )
+                    pdf_url = str(oa_pdf) if (oa_pdf and not raw_arxiv) else f"https://arxiv.org/pdf/{paper_id}.pdf"
+                    # Preserve openAccessPdf as a secondary download candidate when arXiv PDF endpoints fail
+                    extra_refs: List[str] = []
+                    if raw_arxiv and oa_pdf and str(oa_pdf) != pdf_url:
+                        setattr(self, f"_oa_fallback_{paper_id}", str(oa_pdf))
 
                     pub_date_str = item.get("publicationDate")
                     pub_date = None
@@ -409,11 +411,13 @@ class ArxivFetcher:
             except OSError:
                 pass
 
+        oa_fallback = getattr(self, f"_oa_fallback_{paper.paper_id}", None)
         raw_candidates = [
             paper.pdf_url,
             f"https://arxiv.org/pdf/{paper.paper_id}.pdf",
             f"https://arxiv.org/pdf/{paper.paper_id}",
             f"https://export.arxiv.org/pdf/{paper.paper_id}.pdf",
+            oa_fallback,
         ]
         candidate_urls = list(dict.fromkeys(u for u in raw_candidates if u))
         headers = {"User-Agent": self.USER_AGENT}

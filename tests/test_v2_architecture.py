@@ -25,11 +25,22 @@ def test_colab_notebook_is_valid_nbformat_and_valid_python():
 
 
 def test_drive_sync_cli_runs_without_runpy_warning(tmp_path: Path):
+    import os
     remote_dir = tmp_path / "drive_remote"
+    local_dir = tmp_path / "local_data"
+    env = {
+        **os.environ,
+        "DATA_DIR": str(local_dir),
+        "RAW_PDF_DIR": str(local_dir / "raw_pdfs"),
+        "PARSED_MD_DIR": str(local_dir / "parsed_md"),
+        "CITATION_GRAPH_PATH": str(local_dir / "citation_graph" / "graph.json"),
+        "LIGHTRAG_WORKING_DIR": str(local_dir / "lightrag_storage"),
+    }
     proc = subprocess.run(
         [sys.executable, "-m", "src.storage.drive_sync", "status", "--remote", str(remote_dir)],
         capture_output=True,
         text=True,
+        env=env,
         check=False,
     )
     assert proc.returncode == 0

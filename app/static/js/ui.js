@@ -21,6 +21,8 @@ function openAddSourceModal() {
 }
 function closeAddSourceModal() { _el('modal-add-source')?.classList.add('hidden'); }
 let _authTokenDirty = false;
+let _llmSettingsDirty = false;
+function markLlmSettingsDirty() { _llmSettingsDirty = true; }
 function saveApiAuthToken(val) {
   _authTokenDirty = true;
   try { localStorage.setItem('mininotebook_api_auth_token', (val || '').trim()); } catch (e) {}
@@ -28,13 +30,23 @@ function saveApiAuthToken(val) {
 function openSettingsModal() {
   const tokEl = _el('cfg-api-auth-token');
   if (tokEl) { try { tokEl.value = localStorage.getItem('mininotebook_api_auth_token') || ''; } catch (e) {} }
+  ['cfg-model', 'cfg-base-url', 'cfg-api-key'].forEach(id => {
+    const el = _el(id);
+    if (el && !el._dirtyBound) {
+      el._dirtyBound = true;
+      el.addEventListener('input', () => { _llmSettingsDirty = true; });
+    }
+  });
   _el('modal-settings')?.classList.remove('hidden');
   onProviderChange(true); // Preserve configured model name (Bug 1)
   renderSettingsControls();
 }
 function closeSettingsModal() {
   _el('modal-settings')?.classList.add('hidden');
-  saveLlmSettingsToStorage();
+  if (window._configInitialized || _llmSettingsDirty) {
+    saveLlmSettingsToStorage();
+    _llmSettingsDirty = false;
+  }
   updateLlmStatusBadge();
   if (_authTokenDirty) {
     _authTokenDirty = false;
@@ -152,13 +164,25 @@ function getActiveLlmConfig() {
   };
 }
 
+const _PROVIDER_LABELS = {
+  gemini: 'Gemini',
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  groq: 'Groq',
+  openrouter: 'OpenRouter',
+  ollama: 'Ollama',
+  together: 'Together',
+  mistral: 'Mistral',
+  custom: 'Custom API'
+};
+
 function updateLlmStatusBadge() {
   const badge = _el('llm-status-badge'), dot = _el('llm-dot');
   if (!badge || !dot) return;
   const serverCfg = window.globalState?.serverConfig || {};
   const prov = _el('cfg-provider')?.value || serverCfg.llm_provider || 'gemini';
   const model = (_el('cfg-model')?.value || serverCfg.llm_model || '').trim();
-  const baseUrl = (_el('cfg-base-url')?.value || '').trim();
+  const baseUrl = (_el('cfg-base-url')?.value || serverCfg.llm_base_url || '').trim();
   const apiKey = (_el('cfg-api-key')?.value || '').trim();
   const clientConfigured = Boolean(
     prov === 'ollama' ||
@@ -166,20 +190,26 @@ function updateLlmStatusBadge() {
     apiKey ||
     (serverCfg.llm_configured && prov === (serverCfg.llm_provider || 'gemini'))
   );
+  const provLabel = _PROVIDER_LABELS[prov] || prov;
+  const chip = badge.closest('button, .chip');
   if (clientConfigured) {
     dot.style.background = 'var(--ok)';
     dot.style.boxShadow = '0 0 8px var(--ok)';
-    badge.textContent = model || serverCfg.llm_model || prov;
+    const modelShort = (model || serverCfg.llm_model || '').replace(/^hf\.co\/unsloth\//i, '').replace(/^hf\.co\//i, '');
+    badge.textContent = modelShort ? `${provLabel} • ${modelShort}` : provLabel;
+    if (chip) chip.setAttribute('data-tooltip', `${provLabel}${model ? ` (${model})` : ''}${baseUrl ? ` • ${baseUrl}` : ''}`);
   } else {
     dot.style.background = 'var(--warn)';
     dot.style.boxShadow = 'none';
     badge.textContent = 'Extractive Mode';
+    if (chip) chip.setAttribute('data-tooltip', 'Extractive Mode (chưa cấu hình LLM)');
   }
 }
 
 function onProviderChange(preserveModel = false) {
   const provEl = _el('cfg-provider');
   if (!provEl) return;
+  if (!preserveModel) _llmSettingsDirty = true;
   const provider = provEl.value, allowCustomUrl = provider === 'custom' || provider === 'ollama', isEn = window.currentLanguage === 'en';
   const baseUrlInput = _el('cfg-base-url'), modelInput = _el('cfg-model');
   const [defUrl, defModel] = _PROVIDER_DEFAULTS[provider] || ['Official API', ''];
@@ -199,7 +229,7 @@ function onProviderChange(preserveModel = false) {
   updateLlmStatusBadge();
 }
 
-function _setCfg(id, v) { const el = _el(id); if (el) el.value = v; saveLlmSettingsToStorage(); renderSettingsControls(); }
+function _setCfg(id, v) { _llmSettingsDirty = true; const el = _el(id); if (el) el.value = v; saveLlmSettingsToStorage(); renderSettingsControls(); }
 const setLightragMode = v => _setCfg('cfg-lightrag-mode', v);
 const setReasoning = v => _setCfg('cfg-reasoning', v);
 
@@ -339,7 +369,7 @@ export {
   openAddSourceModal, closeAddSourceModal, openSettingsModal, closeSettingsModal,
   toggleSettingsModal, closeSourceDrawer, openDrawer, saveNotebookTitle,
   toggleSourcesSidebar, styleIngestTabs, switchIngestTab, onProviderChange,
-  renderSettingsControls, saveLlmSettingsToStorage, getActiveLlmConfig,
+  renderSettingsControls, saveLlmSettingsToStorage, getActiveLlmConfig, markLlmSettingsDirty,
   updateLlmStatusBadge, setLightragMode, setReasoning, toggleApiKey,
   saveApiAuthToken, pickPreset, stepPapers, updateFileName, initDropZone,
   initCustomSelects, syncCustomSelects, initSourceTooltips
@@ -349,7 +379,7 @@ Object.assign(window, {
   escapeHtml, escapeAttr, fmtMs, openAddSourceModal, closeAddSourceModal, openSettingsModal,
   closeSettingsModal, toggleSettingsModal, closeSourceDrawer, openDrawer, saveNotebookTitle,
   toggleSourcesSidebar, styleIngestTabs, switchIngestTab, onProviderChange, renderSettingsControls,
-  saveLlmSettingsToStorage, getActiveLlmConfig, updateLlmStatusBadge,
+  saveLlmSettingsToStorage, getActiveLlmConfig, markLlmSettingsDirty, updateLlmStatusBadge,
   setLightragMode, setReasoning, toggleApiKey, saveApiAuthToken, pickPreset, stepPapers,
   updateFileName, initDropZone, initCustomSelects, syncCustomSelects, initSourceTooltips
 });
