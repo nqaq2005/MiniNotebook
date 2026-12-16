@@ -65,6 +65,13 @@ _EMBED_IS_QUERY: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _ENGINE_REGISTRY: Dict[str, "weakref.ref[LightRAGEngine]"] = {}
 
 
+def _doc_status_value(entry: Any) -> str:
+    """Normalized lowercase status of a LightRAG doc_status entry (dict or object; unwraps ``DocStatus`` enums,
+    whose ``str()`` is ``'DocStatus.FAILED'`` rather than ``'failed'``)."""
+    raw = entry.get("status") if isinstance(entry, dict) else getattr(entry, "status", "")
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
 def _is_delete_ok(res: Any) -> bool:
     """Return True if LightRAG deletion succeeded or the doc was already absent."""
     if res is None:
@@ -664,9 +671,8 @@ class LightRAGEngine:
                 raw_map = getattr(doc_status, "_data", None)
             if isinstance(raw_map, dict):
                 for did, entry in list(raw_map.items()):
-                    status_val = entry.get("status") if isinstance(entry, dict) else getattr(entry, "status", "")
-                    st_str = str(status_val or "").strip().lower()
-                    if st_str and "processed" not in st_str:
+                    st_str = _doc_status_value(entry)
+                    if st_str and st_str != "processed":
                         stale_ids.append(str(did))
 
         stale_ids = list(dict.fromkeys(stale_ids))
@@ -794,8 +800,7 @@ class LightRAGEngine:
         bad = sum(
             1
             for it in items
-            if str(it.get("status") if isinstance(it, dict) else getattr(it, "status", "")).strip().lower()
-            in ("failed", "pending", "processing")
+            if _doc_status_value(it) in ("failed", "pending", "processing")
         )
         if bad > 0:
             if hasattr(lr, "adelete_by_doc_id"):

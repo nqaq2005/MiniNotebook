@@ -555,3 +555,38 @@ def test_upload_and_ingest_return_503_when_lightrag_missing(monkeypatch):
 
     r_ask = client.post("/api/ask", json={"question": "test?"})
     assert r_ask.status_code == 503 and "lightrag-hku" in r_ask.json()["detail"]
+
+
+def test_verify_doc_status_rejects_enum_failed_status(tmp_path: Path):
+    """LightRAG's DocStatus is a str-Enum whose str() is 'DocStatus.FAILED'; it must still count as failed."""
+    from enum import Enum
+
+    class DocStatus(str, Enum):  # mirrors lightrag.base.DocStatus  # noqa: UP042 - StrEnum.__str__ would hide the bug being tested
+        PROCESSED = "processed"
+        FAILED = "failed"
+
+    deleted: List[str] = []
+
+    class _Status:
+        def __init__(self, value):
+            self.value = value
+
+        async def get_by_ids(self, ids):
+            return [{"status": self.value} for _ in ids]
+
+    class _LR:
+        def __init__(self, value):
+            self.doc_status = _Status(value)
+
+        async def adelete_by_doc_id(self, did):
+            deleted.append(did)
+
+    engine = _build_test_engine(tmp_path)
+    try:
+        with pytest.raises(RuntimeError, match="failed to index 1/1"):
+            asyncio.run(engine._verify_doc_status_async(_LR(DocStatus.FAILED), ["d1"], "p1", set()))
+        assert deleted == ["d1"]
+        asyncio.run(engine._verify_doc_status_async(_LR(DocStatus.PROCESSED), ["d2"], "p2", set()))
+        assert deleted == ["d1"]
+    finally:
+        engine.close()

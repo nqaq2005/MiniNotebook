@@ -74,6 +74,9 @@ jobs:
             experimental: false
           - lightrag: "1.4.16"
             experimental: false
+          # Canary for the next major line. raganything requires lightrag-hku<1.5, so it is not installed here.
+          - lightrag: "1.5.8"
+            experimental: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -86,11 +89,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest
-          pip install "lightrag-hku==${{ matrix.lightrag }}"
+          grep -v '^raganything' requirements.txt > req.txt
+          if [[ "${{ matrix.lightrag }}" == 1.4.* ]]; then cat requirements.txt > req.txt; fi
+          sed -i "s/^lightrag-hku.*/lightrag-hku==${{ matrix.lightrag }}/" req.txt
+          pip install -r req.txt pytest
       - name: Integration tests
-        # exit code 5 = no integration tests collected yet (added in v20 phase 2)
-        run: pytest -q -m integration || [ $? -eq 5 ]
+        run: pytest -q -m integration
 
   changes:
     runs-on: ubuntu-latest
