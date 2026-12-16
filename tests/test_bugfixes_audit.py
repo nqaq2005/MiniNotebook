@@ -1,4 +1,3 @@
-import asyncio
 import copy
 import json
 from pathlib import Path
@@ -341,6 +340,7 @@ def test_bug29_gemini_off_sends_thinking_budget_zero():
 def test_audit_sync_pull_reloads_graph_and_lightrag_sidecar(tmp_path, monkeypatch):
     """POST /api/sync/pull must reload citation_graph and lightrag_engine sidecar cleanly."""
     from fastapi.testclient import TestClient
+
     import app.server as srv
     from src.indexing.citation_graph import CitationGraphStore
     from src.models.schemas import PaperMetadata, SectionChunk
@@ -890,8 +890,10 @@ def test_config_sets_tf_onednn_suppression(tmp_path: Path):
 
 
 def test_ollama_qwen3_reasoning_off_sends_think_false_and_no_think_with_400_retry():
-    import httpx
     import json
+
+    import httpx
+
     from src.agent.nodes import LLMClient
 
     seen_payloads = []
@@ -926,6 +928,7 @@ def test_ollama_qwen3_reasoning_off_sends_think_false_and_no_think_with_400_retr
 def test_lightrag_passes_max_async_1_for_local_ollama(tmp_path, monkeypatch):
     import sys
     import types
+
     from src.agent.nodes import LLMClient
     from src.rag_engines.lightrag_engine import LightRAGEngine
 
@@ -942,6 +945,9 @@ def test_lightrag_passes_max_async_1_for_local_ollama(tmp_path, monkeypatch):
     fake_mod = types.ModuleType("lightrag")
     fake_mod.LightRAG = FakeLightRAG
     monkeypatch.setitem(sys.modules, "lightrag", fake_mod)
+    # A real lightrag install may already have imported this submodule in an earlier test; block it so the
+    # engine's `except ImportError` path is exercised deterministically instead of the real (uninitialised) one.
+    monkeypatch.setitem(sys.modules, "lightrag.kg.shared_storage", None)
     monkeypatch.setitem(sys.modules, "raganything", None)
 
     class DummyEmbedder:
@@ -966,6 +972,7 @@ def test_lightrag_passes_max_async_1_for_local_ollama(tmp_path, monkeypatch):
 def test_qwen_processor_resilient_falls_back_to_snapshot_download(tmp_path, monkeypatch):
     import sys
     import types
+
     from src.models.qwen_backends import _load_processor_resilient
 
     calls = []
@@ -992,6 +999,7 @@ def test_qwen_processor_resilient_falls_back_to_snapshot_download(tmp_path, monk
 
 def test_qwen_vl_embedder_uses_image_text_to_text_and_unwraps_backbone(tmp_path, monkeypatch):
     import types
+
     from src.models.qwen_backends import QwenEmbedder
 
     used_classes = []

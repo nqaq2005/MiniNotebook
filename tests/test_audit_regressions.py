@@ -1,28 +1,26 @@
 import json
-import re
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-from fastapi.testclient import TestClient
-import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from src.agent.nodes import AgentNodes, LLMClient
 from src.config import settings
 from src.evaluation.eval_pipeline import EvalSample, RAGEvaluator
 from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import HashingEmbedder, get_default_embedder
+from src.indexing.vector_store import get_default_embedder
 from src.ingestion.arxiv_fetcher import ArxivFetcher
 from src.ingestion.arxiv_html_parser import ArxivHTMLParser
 from src.ingestion.chunker import SectionAwareChunker
 from src.ingestion.pdf_parser import AcademicPDFParser
 from src.ingestion.pipeline import cleanup_paper_disk_files
 from src.models.schemas import PaperMetadata, RetrievedPassage, SectionChunk
-from src.rag_engines.lightrag_engine import LightRAGEngine, _SOURCE_TAG_LINE_RE
+from src.rag_engines.lightrag_engine import _SOURCE_TAG_LINE_RE, LightRAGEngine
 from src.retrieval.reranker import CrossEncoderReranker
-from src.storage.drive_sync import DriveSync, SyncReport, SyncTarget
+from src.storage.drive_sync import SyncReport
 
 
 def test_b01_frontend_js_loads_cleanly_and_b09_dom_citations():

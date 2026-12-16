@@ -1,9 +1,9 @@
 import os
 from pathlib import Path
 from typing import Optional
+
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
 
 # Ensure localhost, 127.0.0.1, and host.docker.internal are bypassed by system proxies (prevents 403 on local Ollama/Docker)
 for _var in ("NO_PROXY", "no_proxy"):

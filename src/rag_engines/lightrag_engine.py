@@ -1302,9 +1302,9 @@ class LightRAGEngine:
         try:
             from lightrag import QueryParam
             try:
-                return QueryParam(mode=mode, only_need_context=True, top_k=top_k)
+                return QueryParam(mode=cast(Any, mode), only_need_context=True, top_k=top_k)
             except TypeError:
-                return QueryParam(mode=mode, only_need_context=True)
+                return QueryParam(mode=cast(Any, mode), only_need_context=True)
         except ImportError:
             return _QueryParamShim(mode=mode, only_need_context=True, top_k=top_k)
 
@@ -1346,7 +1346,7 @@ class LightRAGEngine:
         blocks: List[str] = []
         for ctx in raw_contexts:
             head = _CHUNK_SECTION_SPLIT_RE.split(ctx, maxsplit=1)[0]
-            cleaned = _SOURCE_TAG_LINE_RE.sub("", "\n".join(l for l in head.splitlines() if "[SOURCE_TAG:" not in l)).strip()
+            cleaned = _SOURCE_TAG_LINE_RE.sub("", "\n".join(ln for ln in head.splitlines() if "[SOURCE_TAG:" not in ln)).strip()
             if cleaned and cleaned not in blocks:
                 blocks.append(cleaned)
         merged = "\n\n".join(blocks).strip()

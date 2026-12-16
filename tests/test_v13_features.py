@@ -1,9 +1,8 @@
-from pathlib import Path
 import time
+from pathlib import Path
 
-from fastapi.testclient import TestClient
 import httpx
-import pytest
+from fastapi.testclient import TestClient
 
 from src.agent.nodes import LLMClient
 from src.config import settings
@@ -12,7 +11,6 @@ from src.indexing.vector_store import HashingEmbedder
 from src.ingestion.arxiv_html_parser import ArxivHTMLParser, is_arxiv_paper_id
 from src.models.schemas import PaperMetadata
 from src.rag_engines.lightrag_engine import LightRAGEngine
-
 
 SAMPLE_ARXIV_HTML = r"""<!DOCTYPE html>
 <html>

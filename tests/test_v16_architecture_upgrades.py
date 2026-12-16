@@ -3,9 +3,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from fastapi.testclient import TestClient
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from src.agent.nodes import AgentNodes, LLMClient
 from src.config import settings
@@ -16,7 +16,6 @@ from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.rag_engines.sidecar_store import ChunkSidecarStore
 from src.rag_engines.vlm_client import build_vlm_llm_client, detect_image_mime_and_b64, is_local_ollama
 from src.retrieval.reranker import CrossEncoderReranker
-from src.storage.notebook_manager import NotebookManager
 from tests.test_lightrag_engine import FakeLightRAG
 
 

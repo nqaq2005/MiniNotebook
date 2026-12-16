@@ -6,6 +6,7 @@ import socket
 import time
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
+
 import httpx
 
 from src.agent.state import ResearchAgentState
@@ -456,8 +457,7 @@ class LLMClient:
                     if reasoning:
                         yield from router.disable_stray_close()
                         yield ("thinking", reasoning)
-                    for ev in router.feed(msg.get("content") or choice.get("text") or ""):
-                        yield ev
+                    yield from router.feed(msg.get("content") or choice.get("text") or "")
                     yield from router.flush()
                     return
 

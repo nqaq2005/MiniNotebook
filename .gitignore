@@ -2,6 +2,7 @@
 # Python & Environment
 # ==========================================
 .venv/
+.venv*/
 venv/
 env/
 ENV/

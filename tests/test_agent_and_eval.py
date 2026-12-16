@@ -223,8 +223,9 @@ def test_arxiv_id_normalization_old_and_new():
 
 
 def test_query_decomposition_lowercase_and_vietnamese():
-    from src.agent.nodes import AgentNodes
     from unittest.mock import MagicMock
+
+    from src.agent.nodes import AgentNodes
 
     nodes = AgentNodes(retriever=MagicMock())
 
@@ -268,8 +269,10 @@ def test_chunker_caption_and_references_skipping():
 
 
 def test_cross_lingual_vietnamese_grounding_and_ssrf_guard():
-    import pytest
     from unittest.mock import MagicMock
+
+    import pytest
+
     from src.agent.nodes import AgentNodes, LLMClient
     from src.models.schemas import RetrievedPassage, SectionChunk
 

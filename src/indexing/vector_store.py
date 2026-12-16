@@ -197,5 +197,5 @@ def get_default_embedder(
         stacklevel=2,
     )
     fallback_emb = HashingEmbedder()
-    setattr(fallback_emb, "_is_auto_fallback", True)
+    fallback_emb._is_auto_fallback = True  # type: ignore[attr-defined]
     return fallback_emb

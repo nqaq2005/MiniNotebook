@@ -1,14 +1,9 @@
-import asyncio
-from concurrent.futures import Future
 import hashlib
 import logging
-from pathlib import Path
 import shutil
 import subprocess
-import sys
-import threading
-import time
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Dict, List
 
 import pytest
 from fastapi.testclient import TestClient
@@ -241,7 +236,6 @@ def test_v19_drive_sync_stream_hash_conflicts_and_timer_gen(tmp_path: Path, monk
     rem_pdfs = remote_dir / "raw_pdfs"
     rem_pdfs.mkdir(parents=True)
     (rem_pdfs / "paper.txt").write_bytes(b"AAAA")
-    st_before = (rem_pdfs / "paper.txt").stat()
 
     # Major #9: simulate concurrent remote modification between initial hash scan and _atomic_copy during pull()
     orig_copy = DriveSync._atomic_copy
@@ -355,6 +349,7 @@ def test_v19_cli_pipeline_html_parser_and_ocr_warning(tmp_path: Path, caplog, mo
 
     # Minor #30: pdf_parser emits clear warning on empty scanned PDF when rapidocr_onnxruntime is absent
     import importlib.util
+
     import pymupdf4llm
 
     orig_find_spec = importlib.util.find_spec

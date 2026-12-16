@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
 import httpx
 import pytest
 
@@ -24,7 +25,7 @@ class FakeLightRAG:
         text_list = [texts] if isinstance(texts, str) else list(texts)
         if ids is None:
             ids = [f"doc_{len(self.docs) + i}" for i in range(len(text_list))]
-        for doc_id, text in zip(ids, text_list):
+        for doc_id, text in zip(ids, text_list, strict=False):
             self.docs[str(doc_id)] = str(text)
 
     async def aquery(self, query: str, param: Any = None) -> str:
@@ -290,7 +291,7 @@ def test_async_embed_uses_embed_query_during_aquery_and_embed_documents_during_i
 
 
 def test_reranker_passes_image_paths_to_qwen_reranker(tmp_path: Path):
-    from src.models.schemas import RetrievedPassage, SectionChunk
+    from src.models.schemas import RetrievedPassage
 
     fig_file = tmp_path / "diagram.png"
     fig_file.write_bytes(b"\x89PNG")
@@ -421,7 +422,7 @@ def test_storage_io_lock_held_during_lightrag_insert(tmp_path: Path):
 
 def test_default_embedding_model_is_multilingual_and_qwen_auto_switches(monkeypatch):
     from src.config import Settings
-    from src.models.qwen_backends import _resolve_model_and_mode, _V1_DEFAULT_EMBEDDING
+    from src.models.qwen_backends import _V1_DEFAULT_EMBEDDING, _resolve_model_and_mode
 
     monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
     fresh = Settings(_env_file=None)
@@ -456,6 +457,7 @@ def test_default_embedding_model_supported_by_fastembed(monkeypatch):
 
 def test_fastembedder_applies_e5_prefixes_and_fails_loud_on_unsupported(monkeypatch):
     import numpy as np
+
     from src.indexing import vector_store as vs
 
     recorded = {"embed": [], "query": []}
@@ -512,7 +514,7 @@ def test_chunker_tracks_exact_per_chunk_page_numbers():
 def test_retrieved_passage_uses_honest_scores_and_no_dead_retrieve_evidence():
     from src.agent.nodes import AgentNodes
     from src.agent.workflow import passage_to_dict
-    from src.models.schemas import RetrievedPassage, SectionChunk
+    from src.models.schemas import RetrievedPassage
 
     assert not hasattr(AgentNodes, "retrieve_evidence")
     p = RetrievedPassage(
@@ -534,6 +536,7 @@ def test_retrieved_passage_uses_honest_scores_and_no_dead_retrieve_evidence():
 
 def test_upload_and_ingest_return_503_when_lightrag_missing(monkeypatch):
     from fastapi.testclient import TestClient
+
     import app.server as srv
 
     def _raise_import(*args, **kwargs):

@@ -9,13 +9,13 @@ whenever HTML is unavailable so the caller seamlessly falls back to PDF ingestio
 
 from __future__ import annotations
 
-from html.parser import HTMLParser
 import logging
-from pathlib import Path
 import re
+import uuid
+from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
-import uuid
 
 import httpx
 

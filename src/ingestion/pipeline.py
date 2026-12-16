@@ -6,7 +6,6 @@ from typing import Collection, Dict, List, Optional
 
 from src.config import settings
 
-
 _ARXIV_LIKE_ID = re.compile(r"^(?:\d{4}\.\d{4,5}|[A-Za-z\-]+(?:\.[A-Za-z]{2})?_\d{7})(?:v\d+)?$")
 
 

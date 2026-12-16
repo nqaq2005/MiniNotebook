@@ -469,7 +469,7 @@ class QwenReranker:
             if self.multimodal:
                 assert self._processor is not None
                 rendered, pil_images = [], []
-                for doc, img in zip(doc_batch, img_batch):
+                for doc, img in zip(doc_batch, img_batch, strict=False):
                     pil_img = None
                     if img is not None:
                         try:

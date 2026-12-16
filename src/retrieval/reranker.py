@@ -125,7 +125,7 @@ class CrossEncoderReranker:
             else:
                 assert self._cross_encoder is not None
                 probs = [self._sigmoid(float(s)) for s in self._cross_encoder.rerank(query=query, documents=docs)]
-            for passage, ce_prob in zip(passages, probs):
+            for passage, ce_prob in zip(passages, probs, strict=False):
                 passage.rerank_score = float(ce_prob)
         else:
             q_tokens = tokenize_scientific_text(query)

@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
 import json
 import logging
-import os
 import re
 import shutil
 import threading
 import unicodedata
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -78,7 +77,7 @@ def _is_within_dir(target: Path, base_dir: Path) -> bool:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _resolve_effective_embedding_model_name() -> str:

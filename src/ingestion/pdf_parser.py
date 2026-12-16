@@ -26,6 +26,7 @@ class AcademicPDFParser:
         import inspect
         import logging
         import sys
+
         import pymupdf4llm
 
         log = logging.getLogger(__name__)

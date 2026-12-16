@@ -5,10 +5,9 @@ import hashlib
 import json
 import logging
 import os
-import shutil
 import threading
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -260,7 +259,7 @@ class DriveSync:
         self.remote_root.mkdir(parents=True, exist_ok=True)
         payload = {
             "targets": targets_map,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(UTC).isoformat(),
         }
         tmp = self._manifest_path.with_name(f".{self.MANIFEST_NAME}.mnsync-tmp")
         try:

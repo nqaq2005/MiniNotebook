@@ -1,22 +1,20 @@
 import asyncio
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import threading
-import time
+from pathlib import Path
 from typing import Any, Dict, List
 
-from fastapi.testclient import TestClient
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from src.agent.nodes import AgentNodes, LLMClient, _ThinkTagRouter, extract_citation_ids
 from src.config import Settings, settings
 from src.evaluation.eval_pipeline import EvalSample, RAGEvaluator
 from src.indexing.citation_graph import CitationGraphStore
 from src.indexing.vector_store import HashingEmbedder
-from src.ingestion.arxiv_fetcher import ArxivFetcher
 from src.ingestion.arxiv_html_parser import ArxivHTMLParser
 from src.ingestion.chunker import SectionAwareChunker
 from src.ingestion.pdf_parser import AcademicPDFParser
@@ -222,7 +220,7 @@ def test_lightrag_reindex_provenance_rollback_and_delete_guards(tmp_path: Path, 
             self.doc_status = _FakeDocStatus({})
 
         async def ainsert(self, texts, ids=None):
-            for tid, txt in zip(ids or [], texts):
+            for tid, txt in zip(ids or [], texts, strict=False):
                 self.docs[tid] = txt
 
         async def adelete_by_doc_id(self, doc_id):

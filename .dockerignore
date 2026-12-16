@@ -4,6 +4,7 @@
 
 # Python cache & virtualenvs
 .venv
+.venv*
 venv
 ENV
 env

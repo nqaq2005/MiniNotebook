@@ -1,10 +1,10 @@
 import argparse
+import json
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import date
-import json
 from pathlib import Path
-import sys
 from typing import Iterator, List, Optional, Tuple
 
 from src.agent.nodes import LLMClient
@@ -225,7 +225,6 @@ def main():
         with _open_lightrag(notebook_id) as engine:
             pdf_dir = getattr(getattr(engine, "fetcher", None), "download_dir", None) or settings.raw_pdf_dir
             pdfs = sorted(pdf_dir.glob("*.pdf"))
-            all_stems = [p.stem for p in pdfs]
             local_pdfs = [p for p in pdfs if _resolve_existing_arxiv_id_for_pdf(p, engine.citation_graph) is None]
             sidecar = getattr(engine, "_sidecar", None)
             src_map = dict(getattr(sidecar, "source_files_by_paper", {}) or {})

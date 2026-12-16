@@ -119,7 +119,7 @@ def fold_history_into_prompt(prompt: str, history_messages: Optional[List[Dict[s
         ).strip()
         if text:
             lines.append(f"{str(msg.get('role') or 'user').strip().upper()}: {text}")
-    return f"Conversation History:\n" + "\n".join(lines) + f"\n\nCurrent Input:\n{prompt}" if lines else prompt
+    return "Conversation History:\n" + "\n".join(lines) + f"\n\nCurrent Input:\n{prompt}" if lines else prompt
 
 
 def build_vlm_llm_client(active_llm: LLMClient) -> LLMClient:

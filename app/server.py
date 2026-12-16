@@ -1,7 +1,3 @@
-from collections import defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import asdict
 import hashlib
 import hmac
 import json
@@ -10,8 +6,13 @@ import sys
 import threading
 import time
 import uuid
+from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -23,12 +24,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from src import __version__
 from src.agent.nodes import LLMClient
 from src.agent.workflow import passage_to_dict
 from src.config import settings
 from src.indexing.citation_graph import CitationGraphStore
 from src.ingestion.pipeline import sanitize_local_paper_id, validate_paper_id
-from src.models.schemas import ChatTurn, PaperMetadata
+from src.models.schemas import ChatTurn
 from src.rag_engines.lightrag_engine import LightRAGEngine
 from src.retrieval.reranker import CrossEncoderReranker
 from src.storage.drive_sync import DriveSync
@@ -364,7 +366,7 @@ _auth_enabled = bool((getattr(settings, "api_auth_token", "") or "").strip())
 app = FastAPI(
     title="MiniNotebook API",
     description="NotebookLM-Style AI Research Assistant & Multimodal Graph-RAG Workspace",
-    version="0.5.0",
+    version=__version__,
     lifespan=lifespan,
     docs_url=None if _auth_enabled else "/docs",
     redoc_url=None,

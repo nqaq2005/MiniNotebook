@@ -1,12 +1,13 @@
-from datetime import date
 import ipaddress
 import logging
-import socket
 import re
+import socket
 import time
+from datetime import date
 from pathlib import Path
-from urllib.parse import urlparse
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
 import httpx
 
 from src.config import settings
@@ -289,7 +290,6 @@ class ArxivFetcher:
                     )
                     pdf_url = str(oa_pdf) if (oa_pdf and not raw_arxiv) else f"https://arxiv.org/pdf/{paper_id}.pdf"
                     # Preserve openAccessPdf as a secondary download candidate when arXiv PDF endpoints fail
-                    extra_refs: List[str] = []
                     if raw_arxiv and oa_pdf and str(oa_pdf) != pdf_url:
                         setattr(self, f"_oa_fallback_{paper_id}", str(oa_pdf))
 

@@ -1,9 +1,7 @@
 import asyncio
 import json
-import os
 import shutil
 import subprocess
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -13,22 +11,17 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.agent.nodes import (
-    AgentNodes,
     LLMClient,
-    _ThinkTagRouter,
     extract_citation_ids,
     normalize_arxiv_citation_id,
 )
-from src.config import Settings, settings
+from src.config import settings
 from src.evaluation.eval_pipeline import EvalSample, RAGEvaluator
 from src.indexing.citation_graph import CitationGraphStore
-from src.indexing.vector_store import FastEmbedder, HashingEmbedder
-from src.ingestion.arxiv_html_parser import ArxivHTMLParser
+from src.indexing.vector_store import HashingEmbedder
 from src.ingestion.chunker import SectionAwareChunker
-from src.ingestion.pipeline import cleanup_paper_disk_files, stable_local_paper_id
-from src.models.schemas import ChatTurn, PaperMetadata, RetrievedPassage, SectionChunk, SynthesisResponse
-from src.rag_engines.lightrag_engine import LightRAGEngine, _SHARED_LOOP_RUNNER
-from src.rag_engines.sidecar_store import ChunkSidecarStore, content_list_to_parent_child_items
+from src.models.schemas import PaperMetadata, RetrievedPassage, SectionChunk, SynthesisResponse
+from src.rag_engines.lightrag_engine import _SHARED_LOOP_RUNNER, LightRAGEngine
 from src.rag_engines.vlm_client import build_vlm_llm_client, execute_vision_call
 from src.retrieval.reranker import CrossEncoderReranker
 from src.storage.drive_sync import DriveSync, SyncTarget
@@ -107,7 +100,6 @@ def test_e5_embedding_role_preserved_across_worker_queue_task(tmp_path: Path):
             calls["docs"] += 1
             return [[0.0, 1.0, 0.0, 0.0] for _ in texts]
 
-    worker_queue: List[Any] = []
     engine_holder: Dict[str, LightRAGEngine] = {}
 
     class WorkerPoolLightRAG:

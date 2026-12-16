@@ -66,7 +66,7 @@ def test_lightrag_parent_child_reduces_llm_docs_and_expands_on_retrieval(tmp_pat
             self.docs = {}
 
         async def ainsert(self, texts, ids=None):
-            for tid, txt in zip(ids or [], texts):
+            for tid, txt in zip(ids or [], texts, strict=False):
                 self.docs[tid] = txt
 
         async def aquery(self, query, param=None):

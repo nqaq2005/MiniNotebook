@@ -1,5 +1,6 @@
 import re
 from typing import Any, Dict, List, Optional, Sequence
+
 from pydantic import BaseModel, Field
 
 from src.agent.nodes import extract_citation_ids, extract_citation_spans, normalize_arxiv_citation_id

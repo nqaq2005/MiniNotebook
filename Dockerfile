@@ -1,7 +1,7 @@
 # =====================================================================
 # Dockerfile for MiniNotebook Application (Standalone Local / Docker)
 # =====================================================================
-FROM python:3.11-slim-bookworm
+FROM python:3.12-slim-bookworm
 
 # Python & model cache environment hardening
 ENV PYTHONDONTWRITEBYTECODE=1 \
