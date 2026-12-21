@@ -10,7 +10,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python Version" />
+  <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python Version" />
+  <a href="https://github.com/nqaq2005/MiniNotebook/actions/workflows/ci.yml">
+    <img src="https://github.com/nqaq2005/MiniNotebook/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
   <img src="https://img.shields.io/badge/FastAPI-0.112+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/LightRAG-Graph--RAG-6D28D9?style=for-the-badge" alt="LightRAG" />
   <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker" />
@@ -82,7 +85,7 @@ Sau khi khởi động, truy cập các địa chỉ sau:
 
 ### Phương án 2: Môi trường Python cục bộ
 
-**Yêu cầu**: Python 3.11 trở lên *(khuyến nghị **Python 3.11–3.12** nếu cần OCR dự phòng cho PDF dạng ảnh/scan bằng `rapidocr-onnxruntime`; trên **Python 3.13+** gói này không có sẵn wheel nên PDF không có lớp text cần nạp qua ArXiv HTML hoặc MinerU)*.
+**Yêu cầu**: **Python 3.12** (`requires-python = ">=3.12,<3.14"`). *(Khuyến nghị **3.12** cho cả Docker và phát triển cục bộ; Google Colab hiện dùng **3.13**, nơi `rapidocr-onnxruntime` chưa có sẵn wheel nên PDF không có lớp text cần nạp qua ArXiv HTML hoặc MinerU — xem thêm [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).)*
 
 ```bash
 # 1. Tạo và kích hoạt môi trường ảo
@@ -185,6 +188,8 @@ python cli.py eval
 
 - **Tài liệu REST API & CLI**: [docs/API_REFERENCE.md](docs/API_REFERENCE.md)
 - **Tài liệu từng Module / Lớp / Hàm**: [docs/FUNCTIONS_REFERENCE.md](docs/FUNCTIONS_REFERENCE.md)
+- **Ma trận tương thích Python / LightRAG**: [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)
+- **Hướng dẫn đóng góp & phát triển**: [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 
@@ -207,7 +212,9 @@ python cli.py eval
 MiniNotebook/
 ├── app/
 │   ├── index.html                  # Giao diện web chính (HTML5 + Tailwind CSS)
-│   ├── server.py                   # FastAPI server (Auth, CORS, REST, NDJSON streaming)
+│   ├── jobs.py                     # Background job runner & log filter
+│   ├── server.py                   # FastAPI server (Auth, CORS, CSP Report-Only, REST, NDJSON streaming)
+│   ├── uploads.py                  # Xác thực PDF, lưu trữ theo hash & rollback theo ref-count
 │   └── static/
 │       ├── css/                    # CSS theo module (tokens, base, components, markdown, offline-utilities)
 │       ├── img/                    # Branding icons & PWA manifest (favicon.svg, favicon.ico, apple-touch-icon.png, icon-192/512.png, site.webmanifest)
@@ -215,19 +222,20 @@ MiniNotebook/
 ├── docs/
 │   ├── branding/                   # Logo SVG/PNG lockups & social preview (logo.svg, logo-dark.svg, logo-mark.svg, png/social-preview.png)
 │   ├── API_REFERENCE.md            # Đặc tả đầy đủ REST API, NDJSON stream và CLI
+│   ├── COMPATIBILITY.md            # Ma trận tương thích LightRAG / RAG-Anything / Python
 │   ├── FUNCTIONS_REFERENCE.md      # Tài liệu tham chiếu từng module, lớp và hàm
 │   ├── architecture.svg            # Sơ đồ kiến trúc dạng vector (VI)
 │   └── architecture_en.svg         # Sơ đồ kiến trúc dạng vector (EN)
 ├── notebooks/
 │   └── MiniNotebook_Colab.ipynb    # Colab GPU 1-Click Launcher + DriveSync
 ├── src/
-│   ├── agent/                      # Agentic workflow, LLM client, định tuyến, prompt templates
+│   ├── agent/                      # AgentNodes (nodes.py), LLMClient (llm_client.py), citations.py, state.py, workflow.py
 │   ├── config.py                   # Cấu hình tập trung (Pydantic BaseSettings)
 │   ├── evaluation/                 # Pipeline đánh giá định lượng (LightRAG Mode Ablation)
 │   ├── indexing/                   # Embedder protocol, FastEmbedder, CitationGraphStore (NetworkX)
 │   ├── ingestion/                  # ArXiv/OpenAlex fetcher, AcademicPDFParser, SectionAwareChunker
 │   ├── models/                     # Pydantic schemas & Qwen3 / Qwen3-VL backends
-│   ├── rag_engines/                # LightRAGEngine (lightrag_engine.py, vlm_client.py, sidecar_store.py)
+│   ├── rag_engines/                # LightRAGEngine (lightrag_engine.py, loop_runner.py, ingest_mixin.py, query_mixin.py, vlm_client.py, sidecar_store.py)
 │   ├── retrieval/                  # CrossEncoderReranker (Qwen3-VL / FastEmbed ONNX / Lexical)
 │   └── storage/                    # NotebookManager (multi-notebook isolation) & DriveSync
 ├── data/                           # Dữ liệu cục bộ (mount qua Docker Volume hoặc DriveSync)
@@ -237,9 +245,14 @@ MiniNotebook/
 │   ├── citation_graph/             # Đồ thị trích dẫn (graph.json)
 │   ├── lightrag_storage/           # Knowledge Graph, NanoVectorDB và chunk sidecar (default notebook)
 │   └── notebooks/                  # Không gian dữ liệu cô lập cho từng sổ tay tùy chỉnh (<slug>/)
-├── tests/                          # Bộ unit test và integration test
+├── tests/
+│   ├── unit/                       # Unit test tổ chức theo module (agent, app, frontend, ingestion, rag_engines, retrieval, storage)
+│   ├── integration/                # Integration test chạy với LightRAG thật
+│   ├── helpers.py                  # Shared doubles (FakeLightRAG, REPO_ROOT)
+│   └── conftest.py                 # Fixture cô lập dữ liệu & DNS giả lập offline
 ├── cli.py                          # Giao diện dòng lệnh
-├── Dockerfile                      # Container Python 3.11-slim
+├── CONTRIBUTING.md                 # Hướng dẫn phát triển & quy ước commit
+├── Dockerfile                      # Container Python 3.12-slim
 ├── docker-compose.yml              # Điều phối Web App
 ├── pyproject.toml / requirements.txt
 └── .env.example                    # Mẫu biến môi trường
@@ -250,11 +263,18 @@ MiniNotebook/
 ## Kiểm thử
 
 ```bash
-# Chạy toàn bộ test suite
-pytest tests/
+# Chạy bộ unit test (không cần LightRAG thật)
+pytest -q -m "not integration"
+
+# Chạy bộ integration test (cần cài lightrag-hku & raganything)
+pytest -q -m integration
+
+# Kiểm tra lint và kiểu dữ liệu
+ruff check src app cli.py tests
+pyright
 
 # Kiểm tra cú pháp JavaScript
-for f in app/static/js/*.js; do node -c "$f"; done
+for f in app/static/js/*.js; do node -c "$f" || exit 1; done
 ```
 
 ---

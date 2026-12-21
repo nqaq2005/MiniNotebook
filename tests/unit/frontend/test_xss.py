@@ -1,9 +1,10 @@
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+from tests.helpers import REPO_ROOT
 
 
 def test_frontend_xss_sanitization_and_csp_report_only():
@@ -263,7 +264,7 @@ def test_frontend_xss_sanitization_and_csp_report_only():
 
     proc = subprocess.run(
         [node, "--input-type=module", "-e", js_script],
-        cwd=str(Path(__file__).resolve().parent.parent),
+        cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
         check=False,
