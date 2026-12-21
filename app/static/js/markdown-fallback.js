@@ -11,7 +11,8 @@ function _escHtml(s) {
 function _isSafeUrl(rawUrl) {
   const u = String(rawUrl || '').trim();
   if (!u) return false;
-  if (u.startsWith('#') || u.startsWith('/')) return true;
+  if (u.startsWith('#')) return true;
+  if (u.startsWith('/') && !u.startsWith('//') && !u.startsWith('/\\')) return true;
   return /^https?:\/\//i.test(u);
 }
 
@@ -210,6 +211,19 @@ export function fallbackMarkdownToHtml(markdownText) {
 export function renderSafeMarkdown(text, extraAllowedAttrs = []) {
   const src = String(text ?? '');
   if (typeof window !== 'undefined' && window.marked && window.DOMPurify) {
+    if (typeof window.DOMPurify.addHook === 'function' && !window.DOMPurify._mininotebookRelHooked) {
+      window.DOMPurify.addHook('afterSanitizeAttributes', node => {
+        if (!node || String(node.tagName || '').toUpperCase() !== 'A') return;
+        const href = String(node.getAttribute?.('href') || '').trim();
+        if (href.startsWith('//') || href.startsWith('/\\')) {
+          node.removeAttribute('href');
+        }
+        if (node.hasAttribute?.('target')) {
+          node.setAttribute('rel', 'noopener noreferrer');
+        }
+      });
+      window.DOMPurify._mininotebookRelHooked = true;
+    }
     const html = window.marked.parse(src);
     return extraAllowedAttrs.length
       ? window.DOMPurify.sanitize(html, { ADD_ATTR: extraAllowedAttrs })

@@ -358,15 +358,18 @@ function createStreamingCard(question, originNotebookId = null, turnGen = null) 
     $('sources-wrap').classList.remove('hidden');
     const c = citations.length;
     $('sources-label').textContent = window.currentLanguage === 'en' ? `View ${c} source ${c === 1 ? 'excerpt' : 'excerpts'}` : `Xem ${c} đoạn trích nguồn`;
-    $('sources').innerHTML = citations.map((x, i) => `
+    $('sources').innerHTML = citations.map((x, i) => {
+      const scoreText = Number.isFinite(Number(x.rerank_score)) ? String(Number(x.rerank_score)) : '0';
+      return `
       <div data-paper-id="${escapeAttr(x.paper_id)}" class="surface p-3.5 space-y-1.5 cursor-pointer transition hover:opacity-90" style="border:1px solid var(--border)">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="text-xs font-medium t-accent font-mono">#${i + 1} ${escapeHtml(x.citation_tag)}</span>
-          <span class="text-[11px] t-faint font-mono">score: ${x.rerank_score}</span>
+          <span class="text-[11px] t-faint font-mono">score: ${scoreText}</span>
         </div>
         <div class="text-xs font-medium t-strong">${escapeHtml(x.paper_title)}</div>
         <div class="text-xs t-muted leading-relaxed line-clamp-3">${escapeHtml(x.content)}</div>
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   function renderActions() {

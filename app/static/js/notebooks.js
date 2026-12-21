@@ -3,7 +3,7 @@
  */
 import { Api } from './api.js';
 import { t } from './i18n.js';
-import { escapeHtml } from './ui.js';
+import { escapeAttr, escapeHtml } from './ui.js';
 
 export function formatNotebookDisplayTitle(notebookId, rawTitle) {
   const id = notebookId || 'default';
@@ -31,16 +31,17 @@ export function renderNotebookSelector(notebooks = []) {
     const selected = nb.notebook_id === curId;
     const delBtn = nb.is_default
       ? ''
-      : `<button type="button" data-nb-del="${escapeHtml(nb.notebook_id)}" class="icon-btn sm hover:!text-[color:var(--danger)]" title="${t('Xóa sổ tay')}">✕</button>`;
+      : `<button type="button" data-nb-del="${escapeAttr(nb.notebook_id)}" class="icon-btn sm hover:!text-[color:var(--danger)]" title="${escapeAttr(t('Xóa sổ tay'))}">✕</button>`;
     const displayTitle = formatNotebookDisplayTitle(nb.notebook_id, nb.title);
+    const paperCount = Number.isFinite(Number(nb.ingested_papers)) ? Number(nb.ingested_papers) : 0;
     return `
       <div class="cs-opt ${selected ? 'selected' : ''}">
-        <button type="button" data-nb-select="${escapeHtml(nb.notebook_id)}" class="min-w-0 flex-1 pr-2 text-left cursor-pointer">
-          <div data-no-i18n="true" data-notebook-id="${escapeHtml(nb.notebook_id)}" data-raw-title="${escapeHtml(nb.title)}" class="truncate text-xs font-medium">${escapeHtml(displayTitle)}</div>
-          <div class="text-[10px] t-faint font-mono">${nb.ingested_papers ?? 0} ${unit}</div>
+        <button type="button" data-nb-select="${escapeAttr(nb.notebook_id)}" class="min-w-0 flex-1 pr-2 text-left cursor-pointer">
+          <div data-no-i18n="true" data-notebook-id="${escapeAttr(nb.notebook_id)}" data-raw-title="${escapeAttr(nb.title)}" class="truncate text-xs font-medium">${escapeHtml(displayTitle)}</div>
+          <div class="text-[10px] t-faint font-mono">${paperCount} ${unit}</div>
         </button>
         <div class="flex items-center gap-0.5 shrink-0">
-          <button type="button" data-nb-rename="${escapeHtml(nb.notebook_id)}" class="icon-btn sm" title="${t('Đổi tên sổ tay')}">✎</button>
+          <button type="button" data-nb-rename="${escapeAttr(nb.notebook_id)}" class="icon-btn sm" title="${escapeAttr(t('Đổi tên sổ tay'))}">✎</button>
           ${delBtn}
         </div>
       </div>`;

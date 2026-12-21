@@ -312,11 +312,24 @@ def healthz():
     return {"status": "ok"}
 
 
+_UI_CSP_REPORT_ONLY = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdn.tailwindcss.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.tailwindcss.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
 @app.get("/", response_class=HTMLResponse)
 def serve_ui():
     if not HTML_PATH.exists():
         raise HTTPException(status_code=404, detail="index.html not found")
-    return FileResponse(HTML_PATH)
+    return FileResponse(HTML_PATH, headers={"Content-Security-Policy-Report-Only": _UI_CSP_REPORT_ONLY})
 
 
 @app.get("/api/notebooks")

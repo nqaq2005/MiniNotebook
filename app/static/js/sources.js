@@ -3,7 +3,7 @@
  */
 import { Api } from './api.js';
 import { t } from './i18n.js';
-import { closeAddSourceModal, escapeAttr, escapeHtml, getActiveLlmConfig, openDrawer } from './ui.js';
+import { closeAddSourceModal, escapeAttr, escapeHtml, getActiveLlmConfig, openAddSourceModal, openDrawer } from './ui.js';
 
 function _setIngestStatus(msg, text, color = '') {
   msg.className = 'mt-4 text-xs font-mono rounded-xl px-4 py-3 surface' + (color ? '' : ' t-muted');
@@ -29,22 +29,26 @@ export function renderSourcesList() {
 
   if (!filtered.length) {
     const emptyMsg = papers.length ? t('Không có nguồn nào khớp bộ lọc.') : t('Các nguồn đã lưu sẽ hiển thị ở đây.<br>Thêm bài báo để bắt đầu.');
-    const addFirst = papers.length ? '' : `<button onclick="openAddSourceModal()" class="text-xs t-accent hover:underline">${t('+ Thêm nguồn đầu tiên')}</button>`;
+    const addFirst = papers.length ? '' : `<button type="button" data-action="add-first-source" class="text-xs t-accent hover:underline">${t('+ Thêm nguồn đầu tiên')}</button>`;
     container.innerHTML = `<div class="p-8 text-center space-y-3"><div class="text-3xl">📄</div><div class="text-xs t-muted leading-relaxed">${emptyMsg}</div>${addFirst}</div>`;
+    container.querySelector('[data-action="add-first-source"]')?.addEventListener('click', () => openAddSourceModal());
     return;
   }
 
   const curNb = window.globalState?.currentNotebookId || 'default';
   const chunkUnit = t('đoạn'), delLabel = t('Xóa nguồn');
-  container.innerHTML = filtered.map(p => `
+  container.innerHTML = filtered.map(p => {
+    const chunkCount = Number.isFinite(Number(p.chunk_count)) ? Number(p.chunk_count) : 0;
+    return `
     <div data-src-inspect="${escapeAttr(p.paper_id)}" class="src-row">
       <div class="src-icon"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5zM14 3v5h5"/></svg></div>
       <div class="min-w-0 flex-1">
-        <div class="src-title-tooltip text-[13px] t-strong leading-snug line-clamp-2" data-tooltip="${escapeHtml(p.title)}" tabindex="0">${escapeHtml(p.title)}</div>
-        <div class="text-[11px] t-faint font-mono mt-0.5 truncate">${escapeHtml(p.paper_id)} • ${p.chunk_count} ${chunkUnit}</div>
+        <div class="src-title-tooltip text-[13px] t-strong leading-snug line-clamp-2" data-tooltip="${escapeAttr(p.title)}" tabindex="0">${escapeHtml(p.title)}</div>
+        <div class="text-[11px] t-faint font-mono mt-0.5 truncate">${escapeHtml(p.paper_id)} • ${chunkCount} ${chunkUnit}</div>
       </div>
-      <button type="button" data-src-delete="${escapeAttr(p.paper_id)}" data-src-nb="${escapeAttr(curNb)}" aria-label="${delLabel}" data-tooltip="${delLabel}" class="src-del icon-btn sm shrink-0 hover:!text-[color:var(--danger)]">✕</button>
-    </div>`).join('');
+      <button type="button" data-src-delete="${escapeAttr(p.paper_id)}" data-src-nb="${escapeAttr(curNb)}" aria-label="${escapeAttr(delLabel)}" data-tooltip="${escapeAttr(delLabel)}" class="src-del icon-btn sm shrink-0 hover:!text-[color:var(--danger)]">✕</button>
+    </div>`;
+  }).join('');
 
   container.querySelectorAll('[data-src-inspect]').forEach(row => row.addEventListener('click', () => inspectSourcePaper(row.dataset.srcInspect)));
   container.querySelectorAll('[data-src-delete]').forEach(btn => btn.addEventListener('click', ev => { ev.stopPropagation(); deletePaper(btn.dataset.srcDelete, btn.dataset.srcNb); }));
@@ -57,8 +61,11 @@ export function inspectSourcePaper(paperId) {
     return;
   }
   const isArxiv = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})$/i.test(p.paper_id);
+  const encId = encodeURIComponent(p.paper_id);
   const linksHtml = isArxiv
-    ? `<div class="flex gap-2 pt-1"><a href="https://arxiv.org/abs/${p.paper_id}" target="_blank" class="btn-outline !py-1.5 !text-xs">ArXiv ↗</a><a href="https://arxiv.org/html/${p.paper_id}" target="_blank" class="btn-outline !py-1.5 !text-xs">HTML ↗</a><a href="https://arxiv.org/pdf/${p.paper_id}.pdf" target="_blank" class="btn-outline !py-1.5 !text-xs">PDF ↗</a></div>` : '';
+    ? `<div class="flex gap-2 pt-1"><a href="https://arxiv.org/abs/${escapeAttr(encId)}" target="_blank" rel="noopener noreferrer" class="btn-outline !py-1.5 !text-xs">ArXiv ↗</a><a href="https://arxiv.org/html/${escapeAttr(encId)}" target="_blank" rel="noopener noreferrer" class="btn-outline !py-1.5 !text-xs">HTML ↗</a><a href="https://arxiv.org/pdf/${escapeAttr(encId)}.pdf" target="_blank" rel="noopener noreferrer" class="btn-outline !py-1.5 !text-xs">PDF ↗</a></div>` : '';
+  const citationCount = Number.isFinite(Number(p.citation_count)) ? Number(p.citation_count) : 0;
+  const chunkCount = Number.isFinite(Number(p.chunk_count)) ? Number(p.chunk_count) : 0;
   const sectionsHtml = (p.sections || []).map(s => `<span class="chip font-mono !text-[11px] mr-1.5 mb-1.5">${escapeHtml(s)}</span>`).join('');
   openDrawer(`${t('Hướng dẫn nguồn')} • ${p.paper_id}`, `
     <div class="space-y-3">
@@ -66,8 +73,8 @@ export function inspectSourcePaper(paperId) {
       <div class="t-muted">${escapeHtml((p.authors || []).join(', ') || t('Không rõ tác giả'))}</div>
       <div class="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono t-faint">
         <span>${t('Xuất bản:')} ${escapeHtml(p.published_date || '')}</span><span>•</span>
-        <span>${t('Trích dẫn:')} ${p.citation_count ?? 0}</span><span>•</span>
-        <span>${t('Chunks:')} ${p.chunk_count ?? 0}</span>
+        <span>${t('Trích dẫn:')} ${citationCount}</span><span>•</span>
+        <span>${t('Chunks:')} ${chunkCount}</span>
       </div>${linksHtml}
     </div>
     ${p.abstract ? `<div class="surface p-4 space-y-1.5"><div class="text-[11px] font-semibold uppercase tracking-wider t-muted">${t('Tóm tắt')}</div><p class="t-strong leading-relaxed" style="color: var(--text)">${escapeHtml(p.abstract)}</p></div>` : ''}
