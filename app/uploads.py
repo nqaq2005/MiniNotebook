@@ -1,6 +1,7 @@
 """Uploaded PDF validation, content-addressed storage, and reference-counted rollback."""
 
 import hashlib
+import logging
 import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -10,6 +11,7 @@ from fastapi import HTTPException, UploadFile
 from src.config import settings
 from src.ingestion.pipeline import sanitize_local_paper_id
 
+logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 _upload_file_lock = threading.Lock()
 _upload_records: Dict[Path, Dict[str, Any]] = {}
@@ -94,5 +96,5 @@ def _rollback_uploaded_pdf(save_path: Path, _created_new: bool = False) -> None:
         if should_unlink and save_path.exists():
             try:
                 save_path.unlink()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to unlink rolled-back upload '%s': %s", save_path, exc)

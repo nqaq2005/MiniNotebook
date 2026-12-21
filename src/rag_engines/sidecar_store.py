@@ -4,7 +4,7 @@ import re
 import shutil
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from src.config import settings
 from src.ingestion.chunker import SectionAwareChunker
@@ -503,6 +503,13 @@ class ChunkSidecarStore:
                 self.source_files_by_paper,
             )
             self.pending_deletions = next_pending
+
+    def add_pending_deletions(self, doc_ids: Sequence[str]) -> None:
+        extra = [str(x) for x in doc_ids if x]
+        if not extra:
+            return
+        with self._lock:
+            self.set_pending_deletions(list(self.pending_deletions) + extra)
 
     def collect_stale_doc_ids(self, old_cids: List[str], old_doc_ids: List[str], keep_ids: Set[str]) -> List[str]:
         candidates = old_doc_ids if old_doc_ids else old_cids

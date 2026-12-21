@@ -91,22 +91,23 @@ class LightRAGIngestMixin:
             try:
                 from lightrag.base import DocStatus
                 target_statuses: List[Any] = [DocStatus.PENDING, DocStatus.PROCESSING, DocStatus.FAILED]
-            except Exception:
+            except ImportError:  # lightrag-hku not installed; fall back to raw status strings
                 target_statuses = ["pending", "processing", "failed"]
             for st in target_statuses:
                 try:
                     res = await doc_status.get_docs_by_status(st)
                     if isinstance(res, dict):
                         stale_ids.extend(str(k) for k in res.keys())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("LightRAG get_docs_by_status(%r) failed: %s", st, exc)
 
         if not stale_ids:
             raw_map: Any = None
             if hasattr(doc_status, "get_all"):
                 try:
                     raw_map = await doc_status.get_all()
-                except Exception:
+                except Exception as exc:
+                    logger.debug("LightRAG doc_status.get_all() failed: %s", exc)
                     raw_map = None
             if raw_map is None:
                 raw_map = getattr(doc_status, "_data", None)
@@ -232,7 +233,7 @@ class LightRAGIngestMixin:
                 statuses = await doc_status.get_by_ids(list(doc_ids))
                 last_exc = None
                 break
-            except Exception as exc:
+            except Exception as exc:  # transient read failure; last_exc is re-raised after 3 retries
                 last_exc = exc
                 await asyncio.sleep(0.1)
         if last_exc is not None:
@@ -245,12 +246,19 @@ class LightRAGIngestMixin:
         )
         if bad > 0:
             if hasattr(lr, "adelete_by_doc_id"):
+                failed_cleanup: List[str] = []
                 for did in doc_ids:
                     if did not in prior_set:
                         try:
-                            await lr.adelete_by_doc_id(did)
-                        except Exception:
-                            pass
+                            res = await lr.adelete_by_doc_id(did)
+                            if not _is_delete_ok(res):
+                                logger.warning("Cleanup adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", did, res, paper_id)
+                                failed_cleanup.append(did)
+                        except Exception as exc:
+                            logger.warning("Cleanup adelete_by_doc_id('%s') failed for '%s': %s", did, paper_id, exc)
+                            failed_cleanup.append(did)
+                if failed_cleanup:
+                    self._sidecar.add_pending_deletions(failed_cleanup)
             raise RuntimeError(f"LightRAG failed to index {bad}/{len(doc_ids)} doc(s) for '{paper_id}'. Check LLM/VLM configuration.")
 
     async def _try_ingest_multimodal_async(
@@ -318,9 +326,13 @@ class LightRAGIngestMixin:
             lr = self._lightrag
             if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
                 try:
-                    await lr.adelete_by_doc_id(doc_id)
-                except Exception:
-                    pass
+                    res = await lr.adelete_by_doc_id(doc_id)
+                    if not _is_delete_ok(res):
+                        logger.warning("Multimodal abort adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", doc_id, res, paper.paper_id)
+                        self._sidecar.add_pending_deletions([doc_id])
+                except Exception as cleanup_exc:
+                    logger.warning("Multimodal abort adelete_by_doc_id('%s') failed for '%s': %s", doc_id, paper.paper_id, cleanup_exc)
+                    self._sidecar.add_pending_deletions([doc_id])
             raise _LightRAGIndexingError(f"LightRAG multimodal indexing failed for '{paper.paper_id}': {exc}") from exc
         finally:
             with self._embed_role_lock:
@@ -382,12 +394,14 @@ class LightRAGIngestMixin:
                         res = await lr.adelete_by_doc_id(did)
                         if not _is_delete_ok(res):
                             failed.append(did)
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning("Stale LightRAG adelete_by_doc_id('%s') failed: %s", did, exc)
                         failed.append(did)
                 return failed
             try:
                 failed_deletions = self._loop_runner.run(_del_stale())
-            except Exception:
+            except Exception as exc:
+                logger.warning("Stale LightRAG cleanup loop failed (%d doc(s)): %s", len(targets), exc)
                 failed_deletions = list(targets)
         elif targets:
             failed_deletions = list(targets)
@@ -395,22 +409,38 @@ class LightRAGIngestMixin:
         return failed_deletions
 
     def _rollback_failed_commit(self, paper_id: str, new_doc_ids: Sequence[str], prev_snap: Dict[str, Any]) -> None:
+        prev_pending = set(prev_snap.get("pending_deletions", []))
+        prev_all_live = {d for ids in prev_snap.get("doc_ids_by_paper", {}).values() for d in ids}
+        added_pending = [
+            d for d in self._sidecar.pending_deletions if d not in prev_pending and d not in prev_all_live
+        ]
         self.citation_graph.load()
         self._sidecar.restore_snapshot(prev_snap)
         prev_ids = set(prev_snap.get("doc_ids_by_paper", {}).get(paper_id, []))
         to_del = [d for d in new_doc_ids if d not in prev_ids]
+        failed_undo: List[str] = []
         lr = self._lightrag
         if to_del and lr is not None and hasattr(lr, "adelete_by_doc_id"):
-            async def _undo() -> None:
+            async def _undo() -> List[str]:
+                failed: List[str] = []
                 for d in to_del:
                     try:
-                        await lr.adelete_by_doc_id(d)
-                    except Exception:
-                        pass
+                        res = await lr.adelete_by_doc_id(d)
+                        if not _is_delete_ok(res):
+                            logger.warning("Rollback adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", d, res, paper_id)
+                            failed.append(d)
+                    except Exception as exc:
+                        logger.warning("Rollback adelete_by_doc_id('%s') failed for '%s': %s", d, paper_id, exc)
+                        failed.append(d)
+                return failed
             try:
-                self._loop_runner.run(_undo())
-            except Exception:
-                pass
+                failed_undo = self._loop_runner.run(_undo())
+            except Exception as exc:
+                logger.warning("Rollback cleanup loop failed for '%s' (%d doc(s)): %s", paper_id, len(to_del), exc)
+                failed_undo = list(to_del)
+        retry_later = list(dict.fromkeys(added_pending + failed_undo))
+        if retry_later:
+            self._sidecar.add_pending_deletions(retry_later)
 
     def _flush_pending_stale_deletions(self) -> None:
         if self._sidecar.pending_deletions:
@@ -534,9 +564,13 @@ class LightRAGIngestMixin:
                 lr = self._lightrag
                 if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
                     try:
-                        await lr.adelete_by_doc_id(doc_id)
-                    except Exception:
-                        pass
+                        res = await lr.adelete_by_doc_id(doc_id)
+                        if not _is_delete_ok(res):
+                            logger.warning("Content-list abort adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", doc_id, res, paper.paper_id)
+                            self._sidecar.add_pending_deletions([doc_id])
+                    except Exception as cleanup_exc:
+                        logger.warning("Content-list abort adelete_by_doc_id('%s') failed for '%s': %s", doc_id, paper.paper_id, cleanup_exc)
+                        self._sidecar.add_pending_deletions([doc_id])
                 raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
             finally:
                 with self._embed_role_lock:

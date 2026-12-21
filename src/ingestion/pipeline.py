@@ -1,10 +1,13 @@
 import hashlib
+import logging
 import re
 import shutil
 from pathlib import Path
 from typing import Collection, Dict, List, Optional
 
 from src.config import settings
+
+logger = logging.getLogger(__name__)
 
 _ARXIV_LIKE_ID = re.compile(r"^(?:\d{4}\.\d{4,5}|[A-Za-z\-]+(?:\.[A-Za-z]{2})?_\d{7})(?:v\d+)?$")
 
@@ -177,12 +180,16 @@ def cleanup_paper_disk_files(
     raw_pdf_dir: Optional[Path] = None,
     parsed_md_dir: Optional[Path] = None,
     source_file: Optional[str] = None,
-) -> None:
-    """Delete cached raw PDF, parsed Markdown, and multimodal output directory safely within data dirs."""
+) -> List[str]:
+    """Delete cached raw PDF, parsed Markdown, and multimodal output directory safely within data dirs.
+
+    Returns the list of paths that could not be removed (empty on full success).
+    """
     pid = validate_paper_id(paper_id)
     safe_id = pid.replace("/", "_")
     if safe_id in ("", ".", ".."):
-        return
+        return []
+    failed: List[str] = []
     target_raw_dir = raw_pdf_dir or settings.raw_pdf_dir
     target_parsed_dir = parsed_md_dir or settings.parsed_md_dir
     if source_file:
@@ -190,22 +197,30 @@ def cleanup_paper_disk_files(
         if src_p.exists() and src_p.is_file() and _is_within_dir(src_p, target_raw_dir):
             try:
                 src_p.unlink(missing_ok=True)
-            except Exception:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to remove file '%s' for paper '%s': %s", src_p, pid, exc)
+                failed.append(str(src_p))
     pdf_file = target_raw_dir / f"{safe_id}.pdf"
     if pdf_file.exists() and _is_within_dir(pdf_file, target_raw_dir):
         try:
             pdf_file.unlink(missing_ok=True)
-        except Exception:
-            pass
+        except OSError as exc:
+            logger.warning("Failed to remove file '%s' for paper '%s': %s", pdf_file, pid, exc)
+            failed.append(str(pdf_file))
     md_re = re.compile(rf"^{re.escape(safe_id)}(?:_page\d+|_html)?\.md$")
     if target_parsed_dir.is_dir():
         for fpath in target_parsed_dir.iterdir():
             if fpath.is_file() and md_re.match(fpath.name) and _is_within_dir(fpath, target_parsed_dir):
                 try:
                     fpath.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                except OSError as exc:
+                    logger.warning("Failed to remove file '%s' for paper '%s': %s", fpath, pid, exc)
+                    failed.append(str(fpath))
     parsed_subdir = target_parsed_dir / safe_id
     if parsed_subdir.is_dir() and _is_within_dir(parsed_subdir, target_parsed_dir):
-        shutil.rmtree(parsed_subdir, ignore_errors=True)
+        try:
+            shutil.rmtree(parsed_subdir)
+        except OSError as exc:
+            logger.warning("Failed to remove directory '%s' for paper '%s': %s", parsed_subdir, pid, exc)
+            failed.append(str(parsed_subdir))
+    return failed

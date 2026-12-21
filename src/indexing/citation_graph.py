@@ -306,6 +306,6 @@ class CitationGraphStore:
                                 updated += 1
             if updated > 0:
                 self.save()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("OpenAlex reference title enrichment failed: %s", exc)
         return updated

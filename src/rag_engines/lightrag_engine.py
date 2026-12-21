@@ -386,8 +386,8 @@ class LightRAGEngine(LightRAGIngestMixin, LightRAGQueryMixin):
                                     kw_texts.append(", ".join(cleaned))
                         if kw_texts:
                             self._register_query_texts(kw_texts)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed to parse keyword extraction JSON for query-role tracking: %s", exc)
         return generated
 
     async def _vision_model_func(

@@ -178,8 +178,8 @@ class NotebookManager:
             try:
                 _, eng = self._default_engine_getter()
                 return eng.embedder, eng.reranker
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Default engine getter failed; falling back to shared embedder/reranker: %s", exc)
         return self._shared_embedder, self._shared_reranker
 
     def _load_registry_locked(self) -> None:
@@ -253,8 +253,8 @@ class NotebookManager:
                 self._workspaces.pop(nb_id, None)
                 try:
                     ws.engine.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to close evicted notebook engine '%s': %s", nb_id, exc)
             else:
                 ws.title = meta["title"]
                 ws.updated_at = meta["updated_at"]
@@ -350,8 +350,8 @@ class NotebookManager:
             try:
                 raw_cg = json.loads(cg_path.read_text(encoding="utf-8"))
                 papers_count = sum(1 for n in (raw_cg.get("nodes") or []) if isinstance(n, dict) and n.get("ingested"))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to read citation graph '%s' for notebook '%s': %s", cg_path, notebook_id, exc)
         chunks_count = 0
         if lr_base.is_dir():
             active_emb, _ = self._get_shared_embedder_and_reranker()
@@ -363,8 +363,8 @@ class NotebookManager:
                     try:
                         raw_sc = json.loads(sidecar.read_text(encoding="utf-8"))
                         chunks_count = len(raw_sc.get("chunks_by_id") or {})
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Failed to read sidecar '%s' for notebook '%s': %s", sidecar, notebook_id, exc)
             else:
                 model_prefix = sanitize_id_token(_resolve_effective_embedding_model_name()) + "_"
                 matching = sorted(lr_base.glob(f"{model_prefix}*/{LightRAGEngine.SIDECAR_FILENAME}"))
@@ -379,8 +379,8 @@ class NotebookManager:
                     try:
                         raw_sc = json.loads(target_sidecar.read_text(encoding="utf-8"))
                         chunks_count = len(raw_sc.get("chunks_by_id") or {})
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Failed to read sidecar '%s' for notebook '%s': %s", target_sidecar, notebook_id, exc)
         return papers_count, chunks_count
 
     def list_notebooks(self) -> List[Dict[str, Any]]:

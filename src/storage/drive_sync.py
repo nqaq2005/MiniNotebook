@@ -252,7 +252,8 @@ class DriveSync:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             return raw if isinstance(raw, dict) else {}
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to load DriveSync manifest '%s': %s", path, exc)
             return {}
 
     def _save_manifest(self, targets_map: Dict[str, List[str]]) -> None:

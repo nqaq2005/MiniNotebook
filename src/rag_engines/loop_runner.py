@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import contextvars
 import hashlib
+import logging
 import re
 import threading
 import weakref
@@ -12,6 +13,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence, Typ
 
 from src.agent.nodes import LLMClient
 
+logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 VALID_LIGHTRAG_MODES = ("local", "global", "hybrid", "mix", "naive")
@@ -124,8 +126,8 @@ class _AsyncLoopRunner:
                             task.cancel()
                         if pending:
                             loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Background loop task cleanup failed during shutdown: %s", exc)
                     loop.close()
 
             thread = threading.Thread(target=_run_loop, name="mininotebook-lightrag-loop", daemon=True)
@@ -154,7 +156,7 @@ class _AsyncLoopRunner:
             try:
                 loop.call_soon_threadsafe(loop.stop)
             except RuntimeError:
-                pass
+                pass  # loop already stopped or closed
         if thread and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=3.0)
 

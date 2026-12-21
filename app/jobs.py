@@ -22,7 +22,7 @@ class _JobPollAccessFilter(logging.Filter):
             msg = record.getMessage()
             if '"GET /api/jobs/' in msg and ' 200' in msg:
                 return False
-        except Exception:
+        except Exception:  # noqa: S110  # never log inside a logging.Filter (would recurse)
             pass
         return True
 
@@ -128,8 +128,8 @@ class _BackgroundJobManager:
                     if cleanup is not None:
                         try:
                             cleanup()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Job %s cancel cleanup failed: %s", job_id, exc)
                     return
                 self._jobs[job_id]["status"] = "running"
                 self._jobs[job_id]["updated_at"] = time.time()
@@ -243,8 +243,8 @@ class _BackgroundJobManager:
                     if cleanup is not None:
                         try:
                             cleanup()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Job %s cancel cleanup failed during delete of notebook '%s': %s", jid, notebook_id, exc)
                 elif not fut.done():
                     to_wait.append(fut)
         if to_wait:
@@ -287,8 +287,8 @@ class _BackgroundJobManager:
                     if cleanup is not None:
                         try:
                             cleanup()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            logger.warning("Job %s cancel cleanup failed during shutdown: %s", jid, exc)
                 elif not fut.done():
                     to_wait.append(fut)
         if to_wait:
