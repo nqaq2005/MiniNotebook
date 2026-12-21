@@ -104,11 +104,27 @@ def test_multiturn_conversational_query_resolution_and_api_history(tmp_path: Pat
 
 
 def test_deep_module_split_sidecar_and_vlm_client(tmp_path: Path, monkeypatch):
-    """Deep modules ChunkSidecarStore & vlm_client work independently and lightrag_engine.py stays modular (<1600 lines)."""
-    lr_path = Path("src/rag_engines/lightrag_engine.py")
-    assert len(lr_path.read_text(encoding="utf-8").splitlines()) < 1600
-    assert Path("src/rag_engines/vlm_client.py").exists()
-    assert Path("src/rag_engines/sidecar_store.py").exists()
+    """Deep modules exist independently and every Python module under src/ and app/ stays under 800 lines."""
+    for mod in (
+        "src/rag_engines/vlm_client.py",
+        "src/rag_engines/sidecar_store.py",
+        "src/rag_engines/loop_runner.py",
+        "src/rag_engines/ingest_mixin.py",
+        "src/rag_engines/query_mixin.py",
+        "src/agent/llm_client.py",
+        "src/agent/citations.py",
+        "app/jobs.py",
+        "app/uploads.py",
+    ):
+        assert Path(mod).exists(), f"missing split module: {mod}"
+
+    oversized = [
+        (str(p), len(p.read_text(encoding="utf-8").splitlines()))
+        for root in (Path("src"), Path("app"))
+        for p in sorted(root.rglob("*.py"))
+        if len(p.read_text(encoding="utf-8").splitlines()) >= 800
+    ]
+    assert not oversized, f"modules must stay < 800 lines: {oversized}"
 
     # ChunkSidecarStore lifecycle
     sidecar = ChunkSidecarStore(tmp_path / "chunks.json")
