@@ -882,3 +882,157 @@ def test_v19_cli_pipeline_html_parser_and_ocr_warning(tmp_path: Path, caplog, mo
     with caplog.at_level(logging.WARNING):
         AcademicPDFParser(output_dir=tmp_path / "md").parse_pdf_to_pages(pdf_p, "scan_id")
     assert any("rapidocr-onnxruntime" in r.message for r in caplog.records)
+
+
+def test_arxiv_fetcher_null_citations_s2_bad_json_and_bounded_fallbacks(tmp_path: Path, monkeypatch):
+    """OpenAlex cited_by_count=None coerces to 0; Semantic Scholar bad JSON returns []; _oa_fallbacks is bounded."""
+    paper = ArxivFetcher._work_to_paper(
+        {
+            "id": "https://openalex.org/W123",
+            "doi": "https://doi.org/10.48550/arXiv.2401.00001",
+            "title": "Null Citations",
+            "cited_by_count": None,
+            "referenced_works": [],
+        }
+    )
+    assert paper is not None and paper.citation_count == 0
+
+    def _null_oa_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": "https://openalex.org/W123", "cited_by_count": None, "referenced_works": []})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: real_client(transport=httpx.MockTransport(_null_oa_handler)))
+    fetcher = ArxivFetcher(download_dir=tmp_path)
+    enriched = fetcher.enrich_citations_openalex(paper)
+    assert enriched.citation_count == 0
+
+    # Semantic Scholar returning invalid JSON should return [] cleanly
+    def _bad_json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"{not-json")
+
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: real_client(transport=httpx.MockTransport(_bad_json_handler)))
+    assert fetcher.search_papers_semantic_scholar_fallback("test") == []
+
+    # _oa_fallbacks stays bounded at 256 entries
+    def _many_s2_handler(request: httpx.Request) -> httpx.Response:
+        data = [
+            {
+                "paperId": f"p{i}",
+                "title": f"Paper {i}",
+                "externalIds": {"ArXiv": f"2401.{i:05d}"},
+                "openAccessPdf": {"url": f"https://example.org/{i}.pdf"},
+            }
+            for i in range(270)
+        ]
+        return httpx.Response(200, json={"data": data})
+
+    monkeypatch.setattr(httpx, "Client", lambda *a, **kw: real_client(transport=httpx.MockTransport(_many_s2_handler)))
+    fetcher.search_papers_semantic_scholar_fallback("many", max_results=270)
+    assert len(fetcher._oa_fallbacks) == 256
+
+
+def test_citation_graph_local_pdf_path_and_cli_commands(tmp_path: Path, monkeypatch, capsys):
+    """CitationGraphStore persists local_pdf_path; cli reindex preserves Abstract & rolls back; CLI main() covers stats/notebooks/sync-local."""
+    import json
+
+    import cli
+
+    cg = CitationGraphStore(graph_path=tmp_path / "graph.json")
+    local_pdf = tmp_path / "local.pdf"
+    local_pdf.write_bytes(b"%PDF-1.4\n")
+    cg.add_paper(
+        PaperMetadata(
+            paper_id="local_paper",
+            title="Local Paper",
+            local_pdf_path=str(local_pdf),
+            categories=["local-pdf"],
+        )
+    )
+    assert cg.get_paper_node("local_paper")["local_pdf_path"] == str(local_pdf)
+
+    # Downgrading a cited paper clears stale local_pdf_path
+    cg.add_paper(PaperMetadata(paper_id="citer", title="Citer", references=["local_paper"]))
+    cg.remove_paper("local_paper")
+    assert "local_pdf_path" not in (cg.get_paper_node("local_paper") or {})
+
+    # cli.py reindex preserves Abstract and calls reindex_paper_pdf
+    cg_re = CitationGraphStore(graph_path=settings.citation_graph_path)
+    arxiv_pdf = settings.raw_pdf_dir / "2401.12345.pdf"
+    arxiv_pdf.write_bytes(b"%PDF-1.4\n")
+    cg_re.add_paper(
+        PaperMetadata(
+            paper_id="2401.12345",
+            title="Reindex Paper",
+            authors=["A"],
+            categories=["cs.LG"],
+            local_pdf_path=str(arxiv_pdf),
+        )
+    )
+    cg_re.save()
+
+    eng = LightRAGEngine(
+        working_dir=settings.lightrag_working_dir,
+        embedder=HashingEmbedder(dimension=32),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=cg_re,
+        llm_client=LLMClient(provider="gemini", api_key=""),
+    )
+    eng.chunks_by_id["2401.12345_abstract_0"] = SectionChunk(
+        chunk_id="2401.12345_abstract_0",
+        paper_id="2401.12345",
+        paper_title="Reindex Paper",
+        section_title="Abstract",
+        page_numbers=[1],
+        content="Preserved abstract text.",
+    )
+    seen_reindexed: list[PaperMetadata] = []
+
+    def _fake_reindex(paper, pdf_path, llm_client=None):
+        seen_reindexed.append(paper)
+        return 2
+
+    monkeypatch.setattr(eng, "reindex_paper_pdf", _fake_reindex)
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_open(_nb):
+        yield eng
+
+    monkeypatch.setattr(cli, "_open_lightrag", _fake_open)
+    monkeypatch.setattr("sys.argv", ["cli.py", "reindex"])
+    cli.main()
+    capsys.readouterr()
+    assert seen_reindexed and seen_reindexed[0].abstract == "Preserved abstract text."
+    eng.close()
+
+    # cli.py stats & notebooks list
+    monkeypatch.setattr("sys.argv", ["cli.py", "stats"])
+    cli.main()
+    out_stats = json.loads(capsys.readouterr().out)
+    assert out_stats["engine"] == "lightrag"
+
+    monkeypatch.setattr("sys.argv", ["cli.py", "notebooks", "list"])
+    cli.main()
+    out_nbs = json.loads(capsys.readouterr().out)
+    assert any(n["notebook_id"] == "default" for n in out_nbs["notebooks"])
+
+    # cli.py reindex_paper_pdf rollback when citation_graph.save() raises
+    from tests.helpers import FakeLightRAG
+
+    rb_cg = CitationGraphStore(graph_path=tmp_path / "rb_graph.json")
+    rb_eng = LightRAGEngine(
+        working_dir=tmp_path / "rb_lr",
+        embedder=HashingEmbedder(dimension=32),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=rb_cg,
+        llm_client=LLMClient(provider="gemini", api_key=""),
+        lightrag_instance=FakeLightRAG(),
+    )
+    try:
+        rb_eng.parser.parse_pdf_to_pages = lambda pdf_path, paper_id: [{"page": 1, "text": "# Intro\nRollback test body."}]  # type: ignore[method-assign]
+        monkeypatch.setattr(rb_cg, "save", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            rb_eng.reindex_paper_pdf(PaperMetadata(paper_id="rb1", title="RB"), local_pdf)
+        assert rb_eng.chunks_by_id == {}
+    finally:
+        rb_eng.close()

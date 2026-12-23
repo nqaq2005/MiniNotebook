@@ -146,9 +146,14 @@ const UI_TRANSLATIONS = {
   'Bạn có chắc muốn xóa toàn bộ nội dung trong bản ghi chú này?': 'Are you sure you want to clear all content in this note?',
   'Chọn ngôn ngữ giao diện': 'Choose interface language',
   'Tạo sổ tay mới': 'New notebook',
+  '+ Tạo sổ tay mới': '+ New notebook',
   'Đổi tên sổ tay': 'Rename notebook',
   'Xóa sổ tay': 'Delete notebook',
   'Sổ tay': 'Notebooks',
+  '(nếu server bật API_AUTH_TOKEN)': '(if API_AUTH_TOKEN is enabled on the server)',
+  'Loại kết nối & Cấu hình LLM (Ctrl+I)': 'LLM connection & configuration (Ctrl+I)',
+  'Để trống nếu server không yêu cầu token': 'Leave blank if the server does not require a token',
+  'Câu trả lời bị ngắt quãng': 'Partial answer (interrupted)',
   'Không thể lưu ghi chú hiện tại (bộ nhớ trình duyệt đầy). Vui lòng sao chép ghi chú trước khi chuyển sổ tay.': 'Cannot save the current note (browser storage is full). Please copy your notes before switching notebooks.',
   'Không thể lưu ghi chú hiện tại (bộ nhớ trình duyệt đầy). Vui lòng sao chép ghi chú trước khi xóa sổ tay.': 'Cannot save the current note (browser storage is full). Please copy your notes before deleting this notebook.'
 };

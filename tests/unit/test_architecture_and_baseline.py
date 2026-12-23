@@ -182,3 +182,12 @@ def test_python_baseline_is_312():
     assert 'requires-python = ">=3.12,<3.14"' in pyproject
     assert 'pythonVersion = "3.12"' in pyproject
     assert "python:3.12-" in (ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+
+def test_ci_changes_job_has_pull_requests_read_permission():
+    import yaml
+
+    ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    changes_perms = ci["jobs"]["changes"].get("permissions") or {}
+    assert changes_perms.get("pull-requests") == "read"
+    assert changes_perms.get("contents") == "read"

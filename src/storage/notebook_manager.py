@@ -7,7 +7,7 @@ import shutil
 import threading
 import unicodedata
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -94,6 +94,33 @@ def _resolve_effective_embedding_model_name() -> str:
     return raw_model
 
 
+class _NotebookSyncGuard:
+    """Thread-safe, re-entrant context-manager guard for DriveSync target locks."""
+
+    def __init__(self, stack_factory: Callable[[ExitStack], None]) -> None:
+        self._stack_factory = stack_factory
+        self._local = threading.local()
+
+    def __enter__(self) -> _NotebookSyncGuard:
+        stack = ExitStack()
+        try:
+            self._stack_factory(stack)
+        except BaseException:
+            stack.close()
+            raise
+        stacks: List[ExitStack] = getattr(self._local, "stacks", [])
+        stacks.append(stack)
+        self._local.stacks = stacks
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        stacks: List[ExitStack] = getattr(self._local, "stacks", [])
+        if not stacks:
+            return False
+        stack = stacks.pop()
+        return stack.__exit__(exc_type, exc, tb)
+
+
 @dataclass
 class NotebookWorkspace:
     """Isolated per-notebook workspace sharing only the process-level Embedder & Reranker."""
@@ -154,6 +181,25 @@ class NotebookManager:
     @property
     def registry_path(self) -> Path:
         return self.data_dir / self.REGISTRY_FILENAME
+
+    @property
+    def registry_sync_lock(self) -> _NotebookSyncGuard:
+        """Context-manager lock protecting `notebooks_registry.json` during DriveSync operations."""
+        def _acquire(stack: ExitStack) -> None:
+            stack.enter_context(self._lock)
+            stack.enter_context(self._registry_file_lock())
+        return _NotebookSyncGuard(_acquire)
+
+    @property
+    def notebooks_sync_lock(self) -> _NotebookSyncGuard:
+        """Context-manager lock protecting `notebooks/` and all cached workspace engines in consistent lock order."""
+        def _acquire(stack: ExitStack) -> None:
+            stack.enter_context(self._lock)
+            stack.enter_context(self._registry_file_lock())
+            for _, ws in sorted(self._workspaces.items()):
+                stack.enter_context(ws.engine._storage_io_lock)
+                stack.enter_context(ws.citation_graph._lock)
+        return _NotebookSyncGuard(_acquire)
 
     @contextmanager
     def _registry_file_lock(self) -> Iterator[None]:
@@ -318,6 +364,15 @@ class NotebookManager:
 
     def _dirs_for(self, notebook_id: str) -> Tuple[Path, Path, Path, Path, Path]:
         if notebook_id == DEFAULT_NOTEBOOK_ID:
+            if self._explicit_data_dir is not None:
+                root = self._explicit_data_dir
+                return (
+                    root,
+                    root / "raw_pdfs",
+                    root / "parsed_md",
+                    root / "citation_graph" / "graph.json",
+                    root / "lightrag_storage",
+                )
             return (
                 self.data_dir,
                 Path(settings.raw_pdf_dir),

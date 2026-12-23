@@ -154,6 +154,26 @@ class LightRAGIngestMixin:
         )
         return len(stale_ids)
 
+    async def _cleanup_aborted_docs_async(
+        self, lr: Any, doc_ids: Sequence[str], prior_set: Set[str], paper_id: str, label: str
+    ) -> None:
+        if lr is None or not hasattr(lr, "adelete_by_doc_id"):
+            return
+        failed_cleanup: List[str] = []
+        for did in dict.fromkeys(doc_ids):
+            if did in prior_set:
+                continue
+            try:
+                res = await lr.adelete_by_doc_id(did)
+                if not _is_delete_ok(res):
+                    logger.warning("%s adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", label, did, res, paper_id)
+                    failed_cleanup.append(did)
+            except Exception as exc:
+                logger.warning("%s adelete_by_doc_id('%s') failed for '%s': %s", label, did, paper_id, exc)
+                failed_cleanup.append(did)
+        if failed_cleanup:
+            self._sidecar.add_pending_deletions(failed_cleanup)
+
     async def _insert_chunks_lightrag_async(
         self,
         paper: PaperMetadata,
@@ -195,26 +215,32 @@ class LightRAGIngestMixin:
         batch_size = 3 if is_local_ollama(active_llm) and len(tagged_texts) > 3 else max(1, len(tagged_texts))
         with self._embed_role_lock:
             self._active_ingest_count += 1
+        attempted_ids: List[str] = []
         try:
-            for start in range(0, len(tagged_texts), batch_size):
-                batch_texts = tagged_texts[start : start + batch_size]
-                batch_ids = chunk_ids[start : start + batch_size]
-                if hasattr(lr, "ainsert"):
-                    try:
-                        await lr.ainsert(batch_texts, ids=batch_ids)
-                    except TypeError:
+            try:
+                for start in range(0, len(tagged_texts), batch_size):
+                    batch_texts = tagged_texts[start : start + batch_size]
+                    batch_ids = chunk_ids[start : start + batch_size]
+                    attempted_ids.extend(batch_ids)
+                    if hasattr(lr, "ainsert"):
                         try:
-                            await lr.ainsert(batch_texts)
+                            await lr.ainsert(batch_texts, ids=batch_ids)
                         except TypeError:
-                            for txt in batch_texts:
-                                await lr.ainsert(txt)
-                elif hasattr(lr, "insert"):
-                    try:
-                        await asyncio.to_thread(lr.insert, batch_texts, ids=batch_ids)
-                    except TypeError:
-                        await asyncio.to_thread(lr.insert, batch_texts)
-                else:
-                    raise RuntimeError("Configured LightRAG instance does not expose 'ainsert' or 'insert'.")
+                            try:
+                                await lr.ainsert(batch_texts)
+                            except TypeError:
+                                for txt in batch_texts:
+                                    await lr.ainsert(txt)
+                    elif hasattr(lr, "insert"):
+                        try:
+                            await asyncio.to_thread(lr.insert, batch_texts, ids=batch_ids)
+                        except TypeError:
+                            await asyncio.to_thread(lr.insert, batch_texts)
+                    else:
+                        raise RuntimeError("Configured LightRAG instance does not expose 'ainsert' or 'insert'.")
+            except Exception:
+                await self._cleanup_aborted_docs_async(lr, attempted_ids, prior_set, paper.paper_id, "Batch abort")
+                raise
         finally:
             with self._embed_role_lock:
                 self._active_ingest_count = max(0, self._active_ingest_count - 1)
@@ -245,20 +271,7 @@ class LightRAGIngestMixin:
             if _doc_status_value(it) in ("failed", "pending", "processing")
         )
         if bad > 0:
-            if hasattr(lr, "adelete_by_doc_id"):
-                failed_cleanup: List[str] = []
-                for did in doc_ids:
-                    if did not in prior_set:
-                        try:
-                            res = await lr.adelete_by_doc_id(did)
-                            if not _is_delete_ok(res):
-                                logger.warning("Cleanup adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", did, res, paper_id)
-                                failed_cleanup.append(did)
-                        except Exception as exc:
-                            logger.warning("Cleanup adelete_by_doc_id('%s') failed for '%s': %s", did, paper_id, exc)
-                            failed_cleanup.append(did)
-                if failed_cleanup:
-                    self._sidecar.add_pending_deletions(failed_cleanup)
+            await self._cleanup_aborted_docs_async(lr, doc_ids, prior_set, paper_id, "Cleanup")
             raise RuntimeError(f"LightRAG failed to index {bad}/{len(doc_ids)} doc(s) for '{paper_id}'. Check LLM/VLM configuration.")
 
     async def _try_ingest_multimodal_async(
@@ -323,16 +336,7 @@ class LightRAGIngestMixin:
             return chunks, [doc_id], parents_map
         except Exception as exc:
             logger.warning("RAG-Anything indexing failed for '%s' after parsing succeeded (%s); aborting without re-parsing.", paper.paper_id, exc)
-            lr = self._lightrag
-            if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
-                try:
-                    res = await lr.adelete_by_doc_id(doc_id)
-                    if not _is_delete_ok(res):
-                        logger.warning("Multimodal abort adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", doc_id, res, paper.paper_id)
-                        self._sidecar.add_pending_deletions([doc_id])
-                except Exception as cleanup_exc:
-                    logger.warning("Multimodal abort adelete_by_doc_id('%s') failed for '%s': %s", doc_id, paper.paper_id, cleanup_exc)
-                    self._sidecar.add_pending_deletions([doc_id])
+            await self._cleanup_aborted_docs_async(self._lightrag, [doc_id], prior_set, paper.paper_id, "Multimodal abort")
             raise _LightRAGIndexingError(f"LightRAG multimodal indexing failed for '{paper.paper_id}': {exc}") from exc
         finally:
             with self._embed_role_lock:
@@ -561,16 +565,7 @@ class LightRAGIngestMixin:
                 await self._verify_doc_status_async(self._lightrag, [doc_id], paper.paper_id, prior_set)
                 return chunks, [doc_id], parents_map
             except Exception as exc:
-                lr = self._lightrag
-                if lr is not None and hasattr(lr, "adelete_by_doc_id") and doc_id not in prior_set:
-                    try:
-                        res = await lr.adelete_by_doc_id(doc_id)
-                        if not _is_delete_ok(res):
-                            logger.warning("Content-list abort adelete_by_doc_id('%s') returned non-OK (%s) for '%s'.", doc_id, res, paper.paper_id)
-                            self._sidecar.add_pending_deletions([doc_id])
-                    except Exception as cleanup_exc:
-                        logger.warning("Content-list abort adelete_by_doc_id('%s') failed for '%s': %s", doc_id, paper.paper_id, cleanup_exc)
-                        self._sidecar.add_pending_deletions([doc_id])
+                await self._cleanup_aborted_docs_async(self._lightrag, [doc_id], prior_set, paper.paper_id, "Content-list abort")
                 raise _LightRAGIndexingError(f"LightRAG indexing failed for '{paper.paper_id}': {exc}") from exc
             finally:
                 with self._embed_role_lock:
@@ -735,6 +730,31 @@ class LightRAGIngestMixin:
                 return {"paper_id": paper_id, "title": inferred_title, "chunks_indexed": indexed}
             except Exception:
                 self._rollback_failed_commit(paper_id, self._sidecar.doc_ids_by_paper.get(paper_id, []), prev_snap)
+                raise
+
+    def reindex_paper_pdf(
+        self, paper: PaperMetadata, pdf_path: Path, llm_client: Optional[LLMClient] = None
+    ) -> int:
+        """Atomically re-index a paper from a local PDF with rollback if graph persistence fails."""
+        with self._storage_io_lock:
+            prev_snap = self._sidecar.export_snapshot()
+            try:
+                indexed = self._index_pdf_for_paper(
+                    paper=paper,
+                    pdf_path=pdf_path,
+                    replace_existing=True,
+                    llm_client=llm_client,
+                    source_file=str(pdf_path),
+                    defer_stale_cleanup=True,
+                )
+                self.citation_graph.add_paper(paper)
+                self.citation_graph.save()
+                self._flush_pending_stale_deletions()
+                return indexed
+            except Exception:
+                self._rollback_failed_commit(
+                    paper.paper_id, self._sidecar.doc_ids_by_paper.get(paper.paper_id, []), prev_snap
+                )
                 raise
 
     def delete_paper(self, paper_id: str) -> int:

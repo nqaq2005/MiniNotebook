@@ -487,3 +487,111 @@ def test_v19_frontend_chat_markdown_i18n_and_css_fixes():
     """
     proc = subprocess.run([node, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_chat_imports_partial_error_badge_offline_css_and_html_i18n():
+    """Verify chat.js imports escapeAttr & preserves error/partial badge, .bg-red-400 exists offline, and HTML Vietnamese strings have EN keys."""
+    import re
+    from html.parser import HTMLParser
+
+    chat_src = Path("app/static/js/chat.js").read_text(encoding="utf-8")
+    assert re.search(r"import\s*\{[^}]*\bescapeAttr\b[^}]*\}\s*from\s*'\./ui\.js'", chat_src)
+    assert "if (!hadError && !ev.is_partial)" in chat_src
+    assert "typeof window.insertChatAnswerToMarkdown === 'function'" in chat_src
+
+    offline_css = Path("app/static/css/offline-utilities.css").read_text(encoding="utf-8")
+    assert ".bg-red-400" in offline_css
+
+    # All visible Vietnamese text nodes and title/placeholder/aria-label attrs in index.html must exist in i18n.js
+    i18n_src = Path("app/static/js/i18n.js").read_text(encoding="utf-8")
+    dict_keys = set(re.findall(r"^\s*['\"](.+?)['\"]\s*:", i18n_src, re.M))
+    vi_re = re.compile(r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]", re.I)
+
+    class _Extractor(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.skip = 0
+            self.texts: list[str] = []
+            self.attrs: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            am = dict(attrs)
+            if tag in ("script", "style"):
+                self.skip += 1
+                return
+            if "data-no-i18n" in am:
+                return
+            for a in ("title", "placeholder", "aria-label"):
+                v = am.get(a)
+                if v and v.strip():
+                    self.attrs.append(v.strip())
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag in ("script", "style") and self.skip > 0:
+                self.skip -= 1
+
+        def handle_data(self, data: str) -> None:
+            if self.skip == 0 and data.strip():
+                self.texts.append(data.strip())
+
+    ex = _Extractor()
+    ex.feed(Path("app/index.html").read_text(encoding="utf-8"))
+    missing_text = [t for t in ex.texts if vi_re.search(t) and t not in dict_keys]
+    missing_attrs = [a for a in ex.attrs if vi_re.search(a) and a not in dict_keys]
+    # Note: textarea placeholder uses literal \n escapes in i18n.js
+    missing_attrs = [a for a in missing_attrs if a.replace("\n", "\\n") not in dict_keys]
+    assert missing_text == [], f"Missing EN i18n keys for HTML text: {missing_text}"
+    assert missing_attrs == [], f"Missing EN i18n keys for HTML attrs: {missing_attrs}"
+
+    # Verify chat.js keeps error/partial badge when done follows error or sets is_partial
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js unavailable")
+    js = r"""
+    import assert from 'node:assert/strict';
+    import { pathToFileURL } from 'node:url';
+    const mk = () => ({
+      textContent: '', innerHTML: '', className: '', style: {}, attributes: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      addEventListener() {}, appendChild() {}, scrollIntoView() {},
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      querySelector(sel) {
+        const m = sel.match(/data-role="([^"]+)"/);
+        return m ? (this._roles[m[1]] ||= mk()) : null;
+      },
+      _roles: {}
+    });
+    const qa = mk();
+    const roles = {};
+    const origMk = mk;
+    globalThis.window = globalThis;
+    globalThis.addEventListener = () => {};
+    globalThis.currentLanguage = 'en';
+    globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+    globalThis.sessionStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+    globalThis.document = {
+      getElementById: id => (id === 'qa-results' ? qa : null),
+      createElement: () => {
+        const el = origMk();
+        el.querySelector = sel => {
+          const m = sel.match(/data-role="([^"]+)"/);
+          return m ? (roles[m[1]] ||= origMk()) : null;
+        };
+        return el;
+      },
+      addEventListener: () => {}
+    };
+    await import(pathToFileURL('app/static/js/chat.js').href);
+    const view1 = globalThis.createStreamingCard('q1');
+    view1.handle({ type: 'error', message: 'boom' });
+    view1.handle({ type: 'done', answer: 'partial', is_grounded: true, is_partial: false, timings: {} });
+    assert.equal(roles.badge.textContent, 'Error');
+    const view2 = globalThis.createStreamingCard('q2');
+    view2.handle({ type: 'done', answer: 'half', is_grounded: true, is_partial: true, timings: {} });
+    assert.equal(roles.badge.textContent, 'Partial answer (interrupted)');
+    console.log('CHAT_BADGE_OK');
+    """
+    proc = subprocess.run([node, "--input-type=module", "-e", js], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "CHAT_BADGE_OK" in proc.stdout

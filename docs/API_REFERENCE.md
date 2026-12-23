@@ -1,6 +1,6 @@
 # MiniNotebook API & CLI Reference
 
-Tài liệu đặc tả đầy đủ cho toàn bộ REST API (`app/server.py`), giao thức NDJSON streaming, cơ chế xác thực/bảo mật và giao diện dòng lệnh (`cli.py`) của **MiniNotebook v8 (LightRAG-Only)**.
+Tài liệu đặc tả đầy đủ cho toàn bộ REST API (`app/server.py`), giao thức NDJSON streaming, cơ chế xác thực/bảo mật và giao diện dòng lệnh (`cli.py`) của **MiniNotebook v0.20 (LightRAG + RAG-Anything Multimodal Graph-RAG)**.
 
 ## 1. Xác thực, CORS & Middleware (`app/server.py`)
 
@@ -9,7 +9,8 @@ Tài liệu đặc tả đầy đủ cho toàn bộ REST API (`app/server.py`), 
 | **Auth Middleware** (`_api_auth_middleware`) | Khi biến môi trường `API_AUTH_TOKEN` được đặt, mọi request tới `/api/*` (trừ `OPTIONS`) phải gửi kèm `Authorization: Bearer <token>` hoặc header `X-API-Key: <token>`. So sánh constant-time bằng `hmac.compare_digest`. Thiếu hoặc sai token trả về `401 Unauthorized`. |
 | **Swagger / OpenAPI Lock** | Khi `API_AUTH_TOKEN` bật, `/docs` và `/openapi.json` tự động bị vô hiệu hóa (`None`). |
 | **CORS** | Đọc từ `CORS_ALLOW_ORIGINS` (phân tách bằng dấu phẩy, mặc định `http://localhost:8000,http://127.0.0.1:8000`, `allow_credentials=False`). |
-| **Lifespan** (`lifespan`) | Khi tắt server, tự động gọi `lightrag_engine.close()` (đóng storage và event-loop thread) và `drive_sync.flush()` (đẩy thay đổi còn tồn lên Drive). |
+| **CSP Report-Only** | `GET /` trả kèm header `Content-Security-Policy-Report-Only` hạn chế nguồn script/style/font/img/connect và khóa `object-src 'none'`, `frame-ancestors 'none'`. |
+| **Lifespan** (`lifespan`) | Khi tắt server, tự động gọi `job_manager.shutdown()`, `notebook_manager.close_all()`, `lightrag_engine.close()` và `drive_sync.flush()`/`drive_sync.close()`. |
 
 ---
 
@@ -39,6 +40,16 @@ Trả về thống kê kho tài liệu, cấu hình engine/model hiện hành, d
 - **Response `200 OK`**:
 ```json
 {
+  "notebook": { "notebook_id": "default", "title": "Sổ tay nghiên cứu" },
+  "notebooks": [
+    {
+      "notebook_id": "default",
+      "title": "Sổ tay nghiên cứu",
+      "is_default": true,
+      "ingested_papers": 3,
+      "indexed_chunks": 42
+    }
+  ],
   "metrics": {
     "ingested_papers": 3,
     "indexed_chunks": 42,
@@ -50,6 +61,7 @@ Trả về thống kê kho tài liệu, cấu hình engine/model hiện hành, d
     "embedding_backend": "fastembed",
     "reranker_backend": "fastembed",
     "lightrag_query_mode": "hybrid",
+    "arxiv_prefer_html": true,
     "drive_sync_enabled": false,
     "llm_provider": "gemini",
     "llm_model": "gemini-2.5-flash",
@@ -169,13 +181,13 @@ Kéo các tệp mới hơn từ Google Drive về đĩa cục bộ, sau đó n�
   "related_papers_from_graph": ["..."],
   "citations": [
     {
-      "chunk_id": "2305.14314_mm_0",
+      "citation_tag": "[2305.14314: Abstract, p.1]",
       "paper_id": "2305.14314",
       "paper_title": "...",
       "section_title": "Abstract",
       "page_numbers": [1],
       "content": "...",
-      "citation_tag": "[2305.14314: Abstract, p.1]",
+      "retrieval_score": 0.42,
       "rerank_score": 0.91
     }
   ]
@@ -206,12 +218,13 @@ Mọi lệnh (trừ `sync`) đều tự động `drive_sync.pull()` lúc mở v�
 
 | Lệnh | Tham số chính | Chức năng |
 | :--- | :--- | :--- |
-| `python cli.py ingest` | `-q/--query` (bắt buộc), `-n/--max-papers` (mặc định `2`) | Tìm kiếm ArXiv/OpenAlex, tải PDF và lập chỉ mục vào LightRAG. |
-| `python cli.py sync-local` | *(không)* | Quét `data/raw_pdfs/*.pdf` và lập chỉ mục các PDF chưa có trong Citation Graph (bỏ qua từng file lỗi mà không dừng toàn lô). |
-| `python cli.py reindex` | *(không)* | Lập lại chỉ mục cho toàn bộ PDF trong `data/raw_pdfs/` (chịu lỗi theo từng tệp). |
-| `python cli.py ask` | `-q/--question`, `--mode` (`hybrid\|mix\|local\|global\|naive`), `--provider`, `--base-url`, `--model`, `--reasoning-effort`, `--language` (`vi\|en`) | Truy vấn LightRAG và in sub-queries, câu trả lời tổng hợp cùng trạng thái grounding. |
-| `python cli.py stats` | *(không)* | In JSON thống kê LightRAG, embedder, reranker và Citation Graph. |
-| `python cli.py eval` | *(không)* | Tạo benchmark động từ các bài báo hiện có và chạy ablation study so sánh các chế độ truy xuất LightRAG (`naive`, `local`, `global`, `hybrid`). |
+| `python cli.py ingest` | `-q/--query` (bắt buộc), `-n/--max-papers` (mặc định `2`), `-N/--notebook` | Tìm kiếm ArXiv/OpenAlex, tải PDF và lập chỉ mục vào LightRAG. |
+| `python cli.py sync-local` | `-N/--notebook` | Quét `raw_pdfs/*.pdf` của sổ tay và lập chỉ mục các PDF chưa có trong Citation Graph (bỏ qua từng file lỗi mà không dừng toàn lô). |
+| `python cli.py reindex` | `-N/--notebook` | Lập lại chỉ mục cho toàn bộ PDF và bài ArXiv HTML trong sổ tay (chịu lỗi theo từng tệp, giữ `Abstract` và rollback khi lỗi lưu đồ thị). |
+| `python cli.py ask` | `-q/--question`, `--mode` (`hybrid\|mix\|local\|global\|naive`), `--provider`, `--base-url`, `--model`, `--reasoning-effort`, `--language` (`vi\|en`), `-N/--notebook` | Truy vấn LightRAG và in sub-queries, câu trả lời tổng hợp cùng trạng thái grounding. |
+| `python cli.py stats` | `-N/--notebook` | In JSON thống kê LightRAG, embedder, reranker và Citation Graph. |
+| `python cli.py eval` | `-N/--notebook` | Tạo benchmark động từ các bài báo hiện có và chạy ablation study so sánh các chế độ truy xuất LightRAG (`naive`, `local`, `global`, `hybrid`). |
+| `python cli.py notebooks <list\|create\|rename\|delete>` | `--title/-t`, `--id` | Quản lý các sổ tay nghiên cứu cô lập (`default` và các sổ tay phụ trong `data/notebooks/<slug>/`). |
 | `python cli.py sync <action>` | `pull \| push \| status`, `--allow-delete` (cho `push`) | Đồng bộ thủ công hoặc xem trạng thái `DriveSync`. |
 
 ### Multi-Notebook Workspace Endpoints (v16)

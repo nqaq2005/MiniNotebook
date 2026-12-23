@@ -176,7 +176,7 @@ python cli.py eval
 - **5 chế độ truy xuất LightRAG**: `hybrid`, `mix`, `local`, `global`, `naive`, kết hợp đồ thị tri thức (Knowledge Graph) và chỉ mục vector (`NanoVectorDB`).
 - **Tách riêng query/document embedding & reranking đa phương thức**:
   - Embedding: mặc định dùng `intfloat/multilingual-e5-large` (đa ngữ Việt/Anh qua FastEmbed ONNX, tự gắn tiền tố `query: ` / `passage: `) hoặc `Qwen3-Embedding` / `Qwen3-VL-Embedding` trên GPU. Hình ảnh được VLM mô tả sang văn bản trước khi lập chỉ mục trong LightRAG; callback embedding tự động tách đường `embed_query()` khi truy vấn và `embed_documents()` khi lập chỉ mục.
-  - **Lưu ý khi đổi `EMBEDDING_MODEL` / `EMBEDDING_BACKEND`**: LightRAG đặt thư mục chỉ mục theo `{embedder}_{dim}` (ví dụ `FastEmbedder_1024`), nên khi đổi sang model mới thư viện cũ sẽ hiển thị rỗng cho tới khi bạn chạy `python cli.py reindex` (và `python cli.py reindex --notebook <id>` cho từng sổ tay tùy chỉnh, ví dụ `robotics`).
+  - **Lưu ý khi đổi `EMBEDDING_MODEL` / `EMBEDDING_BACKEND`**: LightRAG đặt thư mục chỉ mục theo `{model_name}_{dim}` (ví dụ `intfloat_multilingual-e5-large_1024`), nên khi đổi sang model mới thư viện cũ sẽ hiển thị rỗng cho tới khi bạn chạy `python cli.py reindex` (và `python cli.py reindex --notebook <id>` cho từng sổ tay tùy chỉnh, ví dụ `robotics`).
   - Reranking: `Qwen3-VL-Reranker` chấm điểm trực tiếp cả văn bản lẫn ảnh hình vẽ (`image_paths`) khi chunk gắn liền với hình, có fallback sang `FastEmbed` ONNX Cross-Encoder.
 - **Quy trình Agentic 4 giai đoạn**: `decompose_query` → `retrieve_evidence` → `synthesize_answer` (NDJSON streaming) → `verify_grounding` (kiểm định trích dẫn `[paper_id: Section, p.X]` và độ trùng khớp ngữ cảnh).
 

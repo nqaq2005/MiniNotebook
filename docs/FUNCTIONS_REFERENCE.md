@@ -1,6 +1,6 @@
 # MiniNotebook Functions & Modules Reference
 
-Tài liệu tham chiếu chi tiết cho từng module, lớp, phương thức và hàm trong toàn bộ mã nguồn Python của **MiniNotebook v8**.
+Tài liệu tham chiếu chi tiết cho từng module, lớp, phương thức và hàm trong toàn bộ mã nguồn Python của **MiniNotebook v0.20**.
 
 ---
 
@@ -115,10 +115,13 @@ Quản lý đồ thị trích dẫn có hướng bằng `NetworkX DiGraph` (thre
 
 ## 6. LightRAG + RAG-Anything Engine (`src/rag_engines/`)
 
-Kiến trúc tách thành 3 deep modules:
-- `src/rag_engines/vlm_client.py`: Chuẩn hóa ảnh (`detect_image_mime_and_b64`), nhận diện Ollama local (`is_local_ollama`), cấu hình VLM (`build_vlm_llm_client`) và thực thi gọi VLM đa phương thức (`execute_vision_call`).
-- `src/rag_engines/sidecar_store.py`: `ChunkSidecarStore` quản lý atomic `mininotebook_chunks.json` và chuyển đổi `content_list` sang Parent-Child `SectionChunk` (`content_list_to_parent_child_items`).
-- `src/rag_engines/lightrag_engine.py`: Điều phối `LightRAGEngine` (hỗ trợ đa lượt `history`, cô lập theo từng `NotebookWorkspace`).
+Kiến trúc tách thành 6 deep modules:
+- `src/rag_engines/lightrag_engine.py`: Điều phối `LightRAGEngine` (kết hợp `LightRAGIngestMixin`, `LightRAGQueryMixin`, callback LLM/VLM/embed, hỗ trợ đa lượt `history`, cô lập theo từng `NotebookWorkspace`).
+- `src/rag_engines/loop_runner.py`: Event loop nền dùng chung (`_AsyncLoopRunner`), callback proxy an toàn deepcopy (`_EngineMethodProxy`), `ContextVar` theo dõi LLM/embedding role, semaphore Ollama và các shim/helper (`_doc_status_value`, `_is_delete_ok`).
+- `src/rag_engines/ingest_mixin.py`: `LightRAGIngestMixin` triển khai nạp PDF/HTML đa phương thức theo batch, dọn tài liệu bị lỗi/hủy (`_cleanup_aborted_docs_async`), `reindex_paper_pdf()`, rollback và xóa bài báo.
+- `src/rag_engines/query_mixin.py`: `LightRAGQueryMixin` triển khai truy vấn LightRAG, tái tạo passage Parent-Child (backfill theo parent duy nhất) và streaming tổng hợp.
+- `src/rag_engines/sidecar_store.py`: `ChunkSidecarStore` quản lý atomic `mininotebook_chunks.json` (gồm `pending_deletions`, `source_files_by_paper`) và chuyển đổi `content_list` sang Parent-Child `SectionChunk`.
+- `src/rag_engines/vlm_client.py`: Chuẩn hóa ảnh (`detect_image_mime_and_b64` kiểm tra magic bytes & sandbox đường dẫn), nhận diện Ollama local (`is_local_ollama`), cấu hình VLM (`build_vlm_llm_client`) và thực thi gọi VLM đa phương thức (`execute_vision_call`).
 
 ### Helpers nội bộ
 - `_EngineMethodProxy`: Proxy async an toàn với `deepcopy`/`pickle` cho callback truyền vào LightRAG.
@@ -157,24 +160,29 @@ Engine Graph-RAG đa phương thức cốt lõi (kết hợp LightRAG + RAG-Anyt
 
 ## 7. Agentic Workflow & LLM Client (`src/agent/`)
 
-### `src/agent/state.py` & `src/agent/workflow.py`
-- `class ResearchAgentState(TypedDict)`: Trạng thái luân chuyển qua 4 node (`question`, `language`, `sub_queries`, `retrieved_passages`, `related_papers`, `answer`, `is_grounded`, `paper_id_filter`).
-- `passage_to_dict(p: RetrievedPassage) -> Dict`: Chuyển `RetrievedPassage` thành JSON trả ra API.
+Kiến trúc tách thành 5 module:
+- `src/agent/state.py`: `ResearchAgentState(TypedDict)` gồm `question`, `language`, `paper_id_filter`, `history`, `contextual_query`, `sub_queries`, `retrieved_passages`, `related_papers_from_graph`, `draft_answer`, `is_grounded`, `grounding_score`, `verification_notes`, `is_partial`, `ttft_ms`, `llm_ms`.
+- `src/agent/workflow.py`: `passage_to_dict(p: RetrievedPassage) -> Dict` (trả `citation_tag`, `paper_id`, `paper_title`, `section_title`, `page_numbers`, `content`, `retrieval_score`, `rerank_score`).
+- `src/agent/llm_client.py`: `_ThinkTagRouter` và `LLMClient` (streaming Gemini native & OpenAI-compatible, SSRF guard, retry 400/422 cho `reasoning_effort`/`think`/`thinkingConfig`).
+- `src/agent/citations.py`: Prompt tổng hợp song ngữ (`get_synthesis_system_prompt`), phân tích/loại bỏ thẻ trích dẫn lồng nhau (`extract_citation_spans`, `extract_citation_ids`, `strip_citation_spans`, `normalize_arxiv_citation_id`) và giới hạn lịch sử hội thoại (`normalize_chat_history`).
+- `src/agent/nodes.py`: `AgentNodes` (re-export tương thích ngược cho `LLMClient` và các hàm từ `citations.py`).
 
-### `src/agent/nodes.py`
+### `src/agent/llm_client.py`
 - `class _ThinkTagRouter`: Tách luồng token trong cặp thẻ `<think>...</think>` sang kênh `"thinking"`, phần còn lại sang kênh `"token"`.
 - `class LLMClient`:
   - Hỗ trợ Gemini native REST và mọi endpoint OpenAI-compatible (OpenAI, DeepSeek, Groq, OpenRouter, Ollama, Together, Mistral, Custom).
   - `_validate_base_url(raw_url: str)`: Chặn SSRF trên URL do client cung cấp (vẫn cho phép `LLM_BASE_URL` cấu hình sẵn phía server hoặc khi bật `ALLOW_PRIVATE_LLM_URLS=true`).
   - `resolve_endpoint_url(stream: bool = False) -> str`: Sinh URL đích theo provider.
-  - `stream(prompt, temperature=0.2, system=None) -> Iterator[Tuple[str, str]]`: Streaming SSE theo thời gian thực; tự xử lý `think: False` + `/no_think` cho Qwen3 trên Ollama (tự retry khi gặp 400/422).
+  - `stream(prompt, temperature=0.2, system=None, max_tokens=None) -> Iterator[Tuple[str, str]]`: Streaming SSE theo thời gian thực; tự xử lý `think: False` + `/no_think` cho Qwen3 trên Ollama và `thinkingBudget: 0` cho Gemini (tự retry khi gặp 400/422).
   - `generate(prompt, temperature=0.2, system=None) -> Optional[str]`: Wrapper đồng bộ trả về chuỗi hoàn chỉnh.
-- `get_synthesis_system_prompt(language: str = "vi") -> str`: Sinh system prompt học thuật song ngữ.
+
+### `src/agent/nodes.py`
 - `class AgentNodes`:
+  - `resolve_conversational_query(question, history)` & `format_history_block(history)`: Giải quyết đại từ/thứ tự từ lịch sử hội thoại và định dạng block lịch sử đã lọc tag trích dẫn cũ.
   - `decompose_query(state)`: Node 1 — tách câu hỏi so sánh/đa ý thành sub-queries tất định (< 1 ms).
-  - `build_synthesis_prompt(question, passages)` & `build_extractive_answer(...)`: Tạo prompt tổng hợp và câu trả lời trích xuất dự phòng.
+  - `build_synthesis_prompt(question, passages, history=None)` & `build_extractive_answer(...)`: Tạo prompt tổng hợp và câu trả lời trích xuất dự phòng.
   - `synthesize_answer(state, prompt_override=None)` & `synthesize_answer_stream(...)`: Node 3 — tổng hợp câu trả lời có trích dẫn (đồng bộ hoặc streaming).
-  - `verify_grounding(state)`: Node 4 — đối chiếu thẻ trích dẫn `[paper_id: ...]` với danh sách chunk thực tế và đo tỷ lệ trùng khớp từ vựng.
+  - `verify_grounding(state)`: Node 4 — đối chiếu thẻ trích dẫn `[paper_id: ...]` với danh sách chunk thực tế và đo tỷ lệ trùng khớp từ vựng (hỗ trợ cross-lingual VI–EN).
 
 ---
 
@@ -199,3 +207,20 @@ Engine Graph-RAG đa phương thức cốt lõi (kết hợp LightRAG + RAG-Anyt
   - `push(allow_delete=False) -> SyncReport`: Sao lưu thay đổi cục bộ lên Drive; chỉ xóa tệp trên Drive theo manifest nếu tiến trình hiện tại đã `pull()` thành công hoặc truyền `allow_delete=True`.
   - `schedule_push()` / `flush()` / `close()`: Cơ chế debounce tránh ghi dồn lên Google Drive FUSE.
   - `status() -> Dict[str, Any]`: Thống kê số tệp cục bộ/từ xa theo từng target.
+
+### `src/storage/notebook_manager.py`
+- `validate_notebook_id(raw_id)` & `slugify_notebook_id(title, existing_ids=None)`: Chuẩn hóa slug sổ tay an toàn (`default` hoặc `^[a-z0-9][a-z0-9_-]{0,47}$`).
+- `class _NotebookSyncGuard`: Context manager re-entrant theo thread để kết hợp nhiều khóa khi `DriveSync` quét thư mục `notebooks/` và `notebooks_registry.json`.
+- `class NotebookWorkspace` & `class NotebookManager`: Cô lập hoàn toàn thư mục PDF/Markdown/CitationGraph/LightRAG theo từng sổ tay trong khi dùng chung Embedder & Reranker; bảo vệ registry liên tiến trình bằng `flock` (`.notebooks_registry.lock`), xóa hai pha qua `.deleting_notebooks/` kèm `pending_cleanups` và cung cấp `notebooks_sync_lock` / `registry_sync_lock`.
+
+---
+
+## 10. Server Helpers (`app/`)
+
+### `app/jobs.py`
+- `class _JobPollAccessFilter(logging.Filter)`: Ẩn các dòng `200 OK` lặp lại của `GET /api/jobs/...` trên `uvicorn.access`.
+- `class _BackgroundJobManager`: Hàng đợi tác vụ nền thread-safe cho `/api/ingest/async` và `/api/upload/async` (`MAX_HISTORY = 200`, `MAX_PENDING = 20`), theo dõi `track_sync_op(notebook_id)` để chặn race condition khi xóa notebook (`begin_notebook_delete` / `end_notebook_delete` theo token sở hữu) và dọn sạch khi `shutdown()`.
+
+### `app/uploads.py`
+- `_save_uploaded_pdf(file, raw_pdf_dir=None) -> tuple[Path, bool]`: Kiểm tra phần mở rộng `.pdf`, giới hạn **50 MB** (`413`), magic bytes `%PDF-`, dedup theo SHA-256 và gắn hậu tố `_hash6` khi trùng tên khác nội dung.
+- `_commit_upload_ref(save_path)` & `_rollback_uploaded_pdf(save_path, _created_new=False)`: Quản lý ref-count đảm bảo không xóa nhầm tệp PDF đang được tác vụ đồng thời sử dụng khi có upload lỗi.

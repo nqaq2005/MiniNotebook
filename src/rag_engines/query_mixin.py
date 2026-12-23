@@ -163,10 +163,17 @@ class LightRAGQueryMixin:
                 base_s = min(1.0, max(0.0, float(p.rerank_score)))
                 p.rerank_score = min(1.0, base_s + 0.15 * (1.0 - base_s))
 
-        target_k = min(max(1, settings.llm_max_context_passages), max(settings.rerank_top_k, len(explicit)))
+        def _logical_key(ch: SectionChunk) -> str:
+            return ch.parent_id if (ch.parent_id and ch.parent_id in parents_snapshot) else ch.chunk_id
+
+        logical_keys = {_logical_key(p.chunk) for p in explicit}
+        target_k = min(max(1, settings.llm_max_context_passages), max(settings.rerank_top_k, len(logical_keys)))
         merged: Dict[str, RetrievedPassage] = {p.chunk.chunk_id: p for p in explicit}
-        if len(merged) < settings.rerank_top_k:
-            remaining = [c for cid, c in chunks_snapshot.items() if cid not in merged and (not paper_id_filter or c.paper_id == paper_id_filter)]
+        if len(logical_keys) < settings.rerank_top_k:
+            remaining = [
+                c for cid, c in chunks_snapshot.items()
+                if cid not in merged and _logical_key(c) not in logical_keys and (not paper_id_filter or c.paper_id == paper_id_filter)
+            ]
             if remaining:
                 q_toks = set(tokenize_scientific_text(" ".join([active_rerank_query] + sub_queries + ([kg_context[:600]] if kg_context else []))))
                 scored = sorted(
@@ -174,10 +181,14 @@ class LightRAGQueryMixin:
                     key=lambda pair: pair[0], reverse=True,
                 )
                 shortlist = [RetrievedPassage(chunk=c, retrieval_score=ov, rerank_score=ov) for ov, c in scored[: max(settings.initial_top_k * 2, 30)]]
-                for p in self.reranker.rerank(query=active_rerank_query, passages=shortlist, top_k=settings.rerank_top_k):
-                    if len(merged) >= target_k:
+                for p in self.reranker.rerank(query=active_rerank_query, passages=shortlist, top_k=max(settings.rerank_top_k * 3, target_k * 3)):
+                    if len(logical_keys) >= target_k:
                         break
+                    lkey = _logical_key(p.chunk)
+                    if lkey in logical_keys:
+                        continue
                     merged[p.chunk.chunk_id] = p
+                    logical_keys.add(lkey)
 
         ranked = sorted(merged.values(), key=lambda p: p.rerank_score, reverse=True)
         final: List[RetrievedPassage] = []

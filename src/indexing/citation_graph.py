@@ -79,6 +79,8 @@ class CitationGraphStore:
             }
             if getattr(paper, "openalex_id", None):
                 node_attrs["openalex_id"] = paper.openalex_id
+            if getattr(paper, "local_pdf_path", None):
+                node_attrs["local_pdf_path"] = str(paper.local_pdf_path)
             self.graph.add_node(paper.paper_id, **node_attrs)
 
             if getattr(paper, "openalex_id", None):
@@ -134,6 +136,7 @@ class CitationGraphStore:
                     self.graph.nodes[paper_id]["ingested"] = False
                     self.graph.nodes[paper_id]["title"] = title
                     self.graph.nodes[paper_id]["canonical_paper_id"] = paper_id
+                    self.graph.nodes[paper_id].pop("local_pdf_path", None)
             else:
                 self.graph.remove_node(paper_id)
             for nb in neighbors:

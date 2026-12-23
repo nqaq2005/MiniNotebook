@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from src import __version__
 from src.config import settings
 from src.models.schemas import PaperMetadata
 
@@ -30,10 +31,11 @@ class ArxivFetcher:
         r"^(?:(?:https?://(?:(?:export|ar5iv(?:\.labs)?)\.)?arxiv\.org/(?:abs|pdf|html)/)|(?:https?://ar5iv\.org/(?:abs|pdf|html)/)|(?:arxiv:))?((?:\d{4}\.\d{4,5})|(?:[a-zA-Z\-]+(?:\.[a-zA-Z]{2})?/\d{7}))(?:v\d+)?(?:\.pdf|\.html)?$",
         re.IGNORECASE,
     )
-    USER_AGENT = "MiniNotebook/0.3 (mailto:research-assistant@example.org)"
+    USER_AGENT = f"MiniNotebook/{__version__} (mailto:research-assistant@example.org)"
 
     def __init__(self, download_dir: Optional[Path] = None):
         self._explicit_download_dir = download_dir
+        self._oa_fallbacks: Dict[str, str] = {}
         self.download_dir.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -179,7 +181,7 @@ class ArxivFetcher:
             abstract=abstract,
             categories=["arXiv"],
             pdf_url=f"https://arxiv.org/pdf/{arxiv_id}.pdf",
-            citation_count=work.get("cited_by_count", 0),
+            citation_count=int(work.get("cited_by_count") or 0),
             references=[w.split("/")[-1] for w in referenced_works[:50]],
             openalex_id=openalex_id,
         )
@@ -291,7 +293,9 @@ class ArxivFetcher:
                     pdf_url = str(oa_pdf) if (oa_pdf and not raw_arxiv) else f"https://arxiv.org/pdf/{paper_id}.pdf"
                     # Preserve openAccessPdf as a secondary download candidate when arXiv PDF endpoints fail
                     if raw_arxiv and oa_pdf and str(oa_pdf) != pdf_url:
-                        setattr(self, f"_oa_fallback_{paper_id}", str(oa_pdf))
+                        if len(self._oa_fallbacks) >= 256 and paper_id not in self._oa_fallbacks:
+                            self._oa_fallbacks.pop(next(iter(self._oa_fallbacks)))
+                        self._oa_fallbacks[paper_id] = str(oa_pdf)
 
                     pub_date_str = item.get("publicationDate")
                     pub_date = None
@@ -320,7 +324,7 @@ class ArxivFetcher:
                     )
                     if len(papers) >= max_results:
                         break
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Semantic Scholar fallback search failed for '%s': %s", cleaned_query, exc)
 
         return papers
@@ -411,7 +415,7 @@ class ArxivFetcher:
             except OSError:
                 pass
 
-        oa_fallback = getattr(self, f"_oa_fallback_{paper.paper_id}", None)
+        oa_fallback = self._oa_fallbacks.get(paper.paper_id)
         raw_candidates = [
             paper.pdf_url,
             f"https://arxiv.org/pdf/{paper.paper_id}.pdf",
@@ -468,7 +472,7 @@ class ArxivFetcher:
                     wid = (data.get("id") or "").split("/")[-1]
                     if wid.startswith("W"):
                         paper.openalex_id = wid
-                    paper.citation_count = data.get("cited_by_count", 0)
+                    paper.citation_count = int(data.get("cited_by_count") or 0)
                     referenced_works = data.get("referenced_works", [])
                     paper.references = [w.split("/")[-1] for w in referenced_works[:50]]
         except (httpx.HTTPError, ValueError):

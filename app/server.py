@@ -53,6 +53,8 @@ notebook_manager = NotebookManager(
 if drive_sync is not None:
     drive_sync.register_lock("citation_graph", citation_graph._lock)
     drive_sync.register_lock("lightrag_storage", lightrag_engine._storage_io_lock)
+    drive_sync.register_lock("notebooks", notebook_manager.notebooks_sync_lock)
+    drive_sync.register_lock("notebooks_registry", notebook_manager.registry_sync_lock)
 
 
 logging.getLogger("uvicorn.access").addFilter(_JobPollAccessFilter())
@@ -78,6 +80,7 @@ async def lifespan(_app: FastAPI):
         lightrag_engine.close()
     if drive_sync is not None:
         drive_sync.flush()
+        drive_sync.close()
 
 
 logger = logging.getLogger(__name__)
@@ -666,19 +669,21 @@ def sync_pull():
 
 @app.post("/api/ask")
 def ask_question(req: AskRequest, request: Request):
-    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
+    nb_id = _extract_notebook_id(request, explicit_id=req.notebook_id)
     question, lang, llm_client = _prepare_ask(req)
     mode = req.lightrag_mode or req.search_mode
     try:
-        ask_kw: Dict[str, Any] = {
-            "language": lang,
-            "paper_id_filter": req.paper_id_filter,
-            "mode": mode,
-            "llm_client": llm_client,
-        }
-        if req.history:
-            ask_kw["history"] = req.history
-        resp = ws.engine.run(question, **ask_kw)
+        with job_manager.track_sync_op(nb_id):
+            ws = _resolve_notebook(request, explicit_id=nb_id)
+            ask_kw: Dict[str, Any] = {
+                "language": lang,
+                "paper_id_filter": req.paper_id_filter,
+                "mode": mode,
+                "llm_client": llm_client,
+            }
+            if req.history:
+                ask_kw["history"] = req.history
+            resp = ws.engine.run(question, **ask_kw)
     except ImportError as exc:
         raise HTTPException(
             status_code=503,
@@ -696,18 +701,25 @@ def ask_question(req: AskRequest, request: Request):
 
 @app.post("/api/ask/stream")
 def ask_question_stream(req: AskRequest, request: Request):
-    ws = _resolve_notebook(request, explicit_id=req.notebook_id)
+    nb_id = _extract_notebook_id(request, explicit_id=req.notebook_id)
     question, lang, llm_client = _prepare_ask(req)
     mode = req.lightrag_mode or req.search_mode
-    stream_kw: Dict[str, Any] = {
-        "language": lang,
-        "paper_id_filter": req.paper_id_filter,
-        "mode": mode,
-        "llm_client": llm_client,
-    }
-    if req.history:
-        stream_kw["history"] = req.history
-    stream_iter = ws.engine.run_stream(question, **stream_kw)
+    sync_cm = job_manager.track_sync_op(nb_id)
+    sync_cm.__enter__()
+    try:
+        ws = _resolve_notebook(request, explicit_id=nb_id)
+        stream_kw: Dict[str, Any] = {
+            "language": lang,
+            "paper_id_filter": req.paper_id_filter,
+            "mode": mode,
+            "llm_client": llm_client,
+        }
+        if req.history:
+            stream_kw["history"] = req.history
+        stream_iter = ws.engine.run_stream(question, **stream_kw)
+    except BaseException:
+        sync_cm.__exit__(*sys.exc_info())
+        raise
 
     def event_lines():
         try:
@@ -718,5 +730,7 @@ def ask_question_stream(req: AskRequest, request: Request):
                 yield json.dumps(event, ensure_ascii=False) + "\n"
         except Exception as exc:
             yield json.dumps({"type": "error", "message": f"{type(exc).__name__}: {exc}"}) + "\n"
+        finally:
+            sync_cm.__exit__(None, None, None)
 
     return StreamingResponse(event_lines(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

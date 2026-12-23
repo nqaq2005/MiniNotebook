@@ -345,8 +345,13 @@ class DriveSync:
                                 for rel_str, rpath, lpath in to_copy:
                                     try:
                                         c_size, c_mtime_ns, c_sha = self._atomic_copy(rpath, lpath)
+                                        try:
+                                            r_post = rpath.stat()
+                                            remote_mtime_ns = r_post.st_mtime_ns if r_post.st_size == c_size else c_mtime_ns
+                                        except OSError:
+                                            remote_mtime_ns = c_mtime_ns
                                         t_lhashes[rel_str] = c_sha
-                                        t_vers[rel_str] = (c_size, c_mtime_ns, c_sha)
+                                        t_vers[rel_str] = (c_size, remote_mtime_ns, c_sha)
                                         report.copied += 1
                                     except OSError as exc:
                                         report.errors.append(f"pull {target.name}/{rel_str}: {exc}")
@@ -447,7 +452,8 @@ class DriveSync:
                                                 obs = observed_map.get(rel_str)
                                                 if (
                                                     obs is None
-                                                    or (cur_st.st_size, cur_st.st_mtime_ns) != (obs[0], obs[1])
+                                                    or cur_st.st_size != obs[0]
+                                                    or abs(cur_st.st_mtime_ns - obs[1]) > MTIME_TOLERANCE_NS
                                                     or self._file_sha256(rpath) != obs[2]
                                                 ):
                                                     retained_rels.add(rel_str)

@@ -92,3 +92,33 @@ def test_notebook_manager_cross_process_and_drivesync_conflict(tmp_path: Path):
     # Pull newer remote even when byte length matches
     rep_pull = ds.pull()
     assert rep_pull.ok and '"b":2' in local_reg.read_text(encoding="utf-8")
+
+
+def test_notebook_manager_explicit_data_dir_and_sync_locks(tmp_path: Path):
+    """_dirs_for('default') respects explicit data_dir; notebooks_sync_lock and registry_sync_lock work with DriveSync."""
+    custom_dir = tmp_path / "custom_root"
+    nm = NotebookManager(data_dir=custom_dir)
+    root, raw_dir, md_dir, cg_path, lr_dir = nm._dirs_for("default")
+    assert root == custom_dir
+    assert raw_dir == custom_dir / "raw_pdfs"
+    assert md_dir == custom_dir / "parsed_md"
+    assert cg_path == custom_dir / "citation_graph" / "graph.json"
+    assert lr_dir == custom_dir / "lightrag_storage"
+
+    nm.create_notebook("Sync NB", notebook_id="sync-nb")
+    ws = nm.get_workspace("sync-nb")
+    (ws.raw_pdf_dir / "x.pdf").write_bytes(b"%PDF-1.4")
+
+    remote_dir = tmp_path / "drive_remote"
+    ds = DriveSync(
+        remote_root=remote_dir,
+        targets=[
+            SyncTarget("notebooks", nm.notebooks_root, lock=nm.notebooks_sync_lock),
+            SyncTarget("notebooks_registry", nm.registry_path, is_file=True, lock=nm.registry_sync_lock),
+        ],
+    )
+    assert ds.push().ok
+    assert ds.pull().ok
+    assert (remote_dir / "notebooks" / "sync-nb" / "raw_pdfs" / "x.pdf").is_file()
+    assert (remote_dir / "notebooks_registry" / "notebooks_registry.json").is_file()
+    nm.close_all()

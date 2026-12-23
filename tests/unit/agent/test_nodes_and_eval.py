@@ -791,3 +791,44 @@ def test_soft_wrap_citation_and_question_starter_entity_resolution():
     ]
     resolved = nodes.resolve_conversational_query("What pretraining data did the second model use?", hist)
     assert "RoBERTa" in resolved and "1907.11692" in resolved
+
+
+def test_agent_nodes_synthesize_includes_history_without_prompt_override():
+    """synthesize_answer and synthesize_answer_stream pass state['history'] when prompt_override is None."""
+    seen_prompts: List[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompts.append(body["messages"][-1]["content"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json={"choices": [{"message": {"content": "Answer [p1: Method, p.1]."}}]},
+        )
+
+    llm = LLMClient(
+        provider="custom",
+        base_url="http://localhost:11434/v1",
+        model_name="qwen",
+        transport=httpx.MockTransport(_handler),
+    )
+    nodes = AgentNodes(llm_client=llm)
+    p = RetrievedPassage(
+        chunk=SectionChunk(
+            chunk_id="c1",
+            paper_id="p1",
+            paper_title="Paper 1",
+            section_title="Method",
+            page_numbers=[1],
+            content="QLoRA uses 4-bit NormalFloat quantization.",
+        ),
+        rerank_score=0.9,
+    )
+    history = [ChatTurn(role="user", content="Tell me about QLoRA memory savings")]
+    state = {"question": "What about its precision?", "language": "en", "retrieved_passages": [p], "history": history}
+
+    nodes.synthesize_answer(dict(state))
+    list(nodes.synthesize_answer_stream(dict(state)))
+
+    assert len(seen_prompts) == 2
+    assert all("Recent Conversation History" in pr and "QLoRA memory savings" in pr for pr in seen_prompts)

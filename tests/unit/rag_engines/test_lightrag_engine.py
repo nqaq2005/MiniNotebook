@@ -207,7 +207,9 @@ def test_audit_lightrag_atomic_reingest_preserves_old_on_failure_and_cleans_stal
         except RuntimeError:
             pass
         assert "p1_old_0" in eng.chunks_by_id
-        assert deleted_ids == []
+        # Old doc ID must never be deleted on failed re-ingest; aborted new doc IDs are cleaned up.
+        assert "p1_old_0" not in deleted_ids
+        assert "p1_sec0_0" in deleted_ids
 
         # 2. Successful re-ingest must replace with new chunk and delete stale p1_old_0
         lr.fail = False
@@ -1164,3 +1166,178 @@ def test_v19_lightrag_reindex_deletes_old_doc_defers_cleanup_and_scopes_images(t
         assert worker_other_dir.exists()
     finally:
         eng.close()
+
+
+def test_mid_batch_ainsert_failure_cleans_prior_batches_and_queues_failed_deletes(tmp_path: Path):
+    """Local Ollama batch_size=3: if batch 2 raises, batch 1 docs are deleted (or queued in pending_deletions)."""
+    inserted: List[str] = []
+    deleted: List[str] = []
+
+    class _BatchFailLR:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def ainsert(self, texts, ids=None):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("batch 2 crashed")
+            inserted.extend(ids or [])
+
+        async def adelete_by_doc_id(self, did: str):
+            deleted.append(did)
+            if did.endswith("_1"):
+                raise RuntimeError("delete temporarily down")
+            return {"status": "success"}
+
+    lr = _BatchFailLR()
+    eng = LightRAGEngine(
+        working_dir=tmp_path / "lr_batch",
+        embedder=HashingEmbedder(dimension=32),
+        reranker=CrossEncoderReranker(use_cross_encoder=False),
+        citation_graph=CitationGraphStore(graph_path=tmp_path / "g.json"),
+        llm_client=LLMClient(provider="ollama", base_url="http://127.0.0.1:11434/v1", model_name="qwen3:4b"),
+        lightrag_instance=lr,
+    )
+    try:
+        paper = PaperMetadata(paper_id="2501.00001", title="Batch Test")
+        chunks = [
+            SectionChunk(
+                chunk_id=f"c_{i}",
+                paper_id=paper.paper_id,
+                paper_title=paper.title,
+                section_title=f"Sec {i}",
+                page_numbers=[i + 1],
+                content=f"Chunk body {i}",
+            )
+            for i in range(6)
+        ]
+        with pytest.raises(RuntimeError, match="batch 2 crashed"):
+            asyncio.run(eng._insert_chunks_lightrag_async(paper, chunks))
+
+        assert inserted == ["c_0", "c_1", "c_2"]
+        # Both batch 1 and attempted batch 2 IDs must be cleaned up
+        assert deleted == ["c_0", "c_1", "c_2", "c_3", "c_4", "c_5"]
+        assert eng._sidecar.pending_deletions == ["c_1"]
+    finally:
+        eng.close()
+
+
+def test_parent_child_retrieval_backfills_distinct_parents(tmp_path: Path, monkeypatch):
+    """1 matched parent with 5 children + 4 other parents in sidecar must return rerank_top_k (5) distinct parents."""
+    monkeypatch.setattr(settings, "rerank_top_k", 5)
+    monkeypatch.setattr(settings, "llm_max_context_passages", 6)
+
+    eng = _build_test_engine(tmp_path)
+    try:
+        # Parent 0 has 5 children; parents 1..4 each have 1 child
+        for ci in range(5):
+            cid = f"p0_c{ci}"
+            eng.chunks_by_id[cid] = SectionChunk(
+                chunk_id=cid,
+                paper_id="paper0",
+                paper_title="Alpha Paper",
+                section_title="Method",
+                parent_id="p0_parent",
+                page_numbers=[ci + 1],
+                content=f"Alpha transformer attention detail {ci}",
+            )
+        eng.parents_by_id["p0_parent"] = "Full alpha transformer attention parent passage."
+
+        for pi in range(1, 5):
+            cid = f"p{pi}_c0"
+            eng.chunks_by_id[cid] = SectionChunk(
+                chunk_id=cid,
+                paper_id=f"paper{pi}",
+                paper_title=f"Paper {pi}",
+                section_title="Results",
+                parent_id=f"p{pi}_parent",
+                page_numbers=[1],
+                content=f"Paper {pi} transformer attention benchmark results",
+            )
+            eng.parents_by_id[f"p{pi}_parent"] = f"Full parent passage for paper {pi}."
+
+        raw_ctx = ["-----Document Chunks-----\n[SOURCE_TAG: [paper0: Method, p.1] | Title: Alpha | chunk_id: p0_parent]"]
+        passages, _, _ = eng._reconstruct_passages_and_kg(
+            question="transformer attention benchmark",
+            sub_queries=["transformer attention benchmark"],
+            raw_contexts=raw_ctx,
+        )
+        assert len(passages) == 5
+        assert {p.chunk.paper_id for p in passages} == {"paper0", "paper1", "paper2", "paper3", "paper4"}
+    finally:
+        eng.close()
+
+
+def test_vlm_client_detect_image_and_gemini_multimodal_parts(tmp_path: Path, monkeypatch):
+    """detect_image_mime_and_b64 rejects missing paths/malformed data URIs, decodes raw base64 PNG; Gemini handles image parts & thinkingBudget retry."""
+    import base64
+
+    missing = tmp_path / "does_not_exist.png"
+    assert detect_image_mime_and_b64(str(missing)) is None
+    assert detect_image_mime_and_b64(missing) is None
+    assert detect_image_mime_and_b64("data:image/png;notbase64") is None
+    assert detect_image_mime_and_b64("data:image/png;base64,!!!invalid!!!") is None
+
+    # Valid raw base64 PNG gets image/png MIME type
+    png_raw = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    png_b64 = base64.b64encode(png_raw).decode("ascii")
+    res_b64 = detect_image_mime_and_b64(png_b64)
+    assert res_b64 is not None and res_b64[0] == "image/png"
+
+    # Gemini native execute_vision_call handles image_url (dict & str), image, input_image, list system prompt, and thinkingBudget=0 retry
+    seen_payloads: List[Dict[str, Any]] = []
+
+    def _gemini_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if "thinkingConfig" in body.get("generationConfig", {}):
+            return httpx.Response(400, json={"error": "thinkingBudget unsupported"})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "Gemini vision OK"}]}}]},
+        )
+
+    monkeypatch.setattr(settings, "vlm_base_url", "")
+    monkeypatch.setattr(settings, "vlm_model", "")
+    gemini_llm = LLMClient(
+        provider="gemini",
+        api_key="AIza-test",
+        model_name="gemini-2.5-flash",
+        reasoning_effort="off",
+        transport=httpx.MockTransport(_gemini_handler),
+    )
+
+    async def _noop_text(*a, **kw):
+        return ""
+
+    data_url = f"data:image/png;base64,{png_b64}"
+    out = asyncio.run(
+        execute_vision_call(
+            prompt="",
+            system_prompt=None,
+            history_messages=None,
+            image_data=None,
+            messages=[
+                {"role": "system", "content": [{"type": "text", "text": "Be precise."}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Analyze figures"},
+                        {"type": "image_url", "image_url": {"url": data_url}},
+                        {"type": "image", "image": png_b64},
+                        {"type": "input_image", "url": data_url},
+                    ],
+                },
+            ],
+            active_llm=gemini_llm,
+            text_fallback=_noop_text,
+        )
+    )
+    assert out == "Gemini vision OK"
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert "thinkingConfig" not in seen_payloads[1]["generationConfig"]
+    assert seen_payloads[0]["systemInstruction"]["parts"][0]["text"] == "Be precise."
+    inline_parts = [p for p in seen_payloads[0]["contents"][0]["parts"] if "inline_data" in p]
+    assert len(inline_parts) == 3
+    assert all(p["inline_data"]["mime_type"] == "image/png" for p in inline_parts)

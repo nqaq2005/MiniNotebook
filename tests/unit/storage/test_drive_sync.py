@@ -488,3 +488,33 @@ def test_v19_drive_sync_stream_hash_conflicts_and_timer_gen(tmp_path: Path, monk
     sync.close()
     sync._timer_fire(sync._timer_gen)
     assert push_calls["n"] == 1
+
+
+def test_drivesync_pull_tracks_remote_mtime_when_utime_fails(tmp_path: Path, monkeypatch):
+    """If os.utime fails on local copy during pull, push() must still delete without a false remote-mtime conflict."""
+    import os
+
+    local_dir = tmp_path / "local" / "raw_pdfs"
+    remote_root = tmp_path / "remote"
+    rem_pdfs = remote_root / "raw_pdfs"
+    rem_pdfs.mkdir(parents=True)
+    rem_file = rem_pdfs / "paper.pdf"
+    rem_file.write_bytes(b"%PDF-1.4 remote")
+    sync = DriveSync(remote_root=remote_root, targets=[SyncTarget("raw_pdfs", local_dir)])
+    # Seed manifest with paper.pdf tracked on remote
+    sync._save_manifest({"raw_pdfs": ["paper.pdf"]})
+    old_ns = 1_700_000_000_000_000_000
+    os.utime(rem_file, ns=(old_ns, old_ns))
+
+    def _fail_utime(*a, **kw):
+        raise OSError("utime unsupported on mount")
+
+    monkeypatch.setattr(os, "utime", _fail_utime)
+    rep_pull = sync.pull()
+    assert rep_pull.ok and rep_pull.copied == 1
+    assert sync._pulled_versions["raw_pdfs"]["paper.pdf"][1] == old_ns
+
+    (local_dir / "paper.pdf").unlink()
+    rep_push = sync.push()
+    assert rep_push.ok and rep_push.deleted == 1
+    assert not rem_file.exists()

@@ -258,12 +258,21 @@ def main():
                                 pub_date = date.fromisoformat(raw_pub.strip()[:10])
                             except ValueError:
                                 pub_date = None
+                        with engine._lock:
+                            existing_abs = next(
+                                (
+                                    c.content
+                                    for c in engine.chunks_by_id.values()
+                                    if c.paper_id == existing_aid and c.section_title.lower() == "abstract"
+                                ),
+                                "",
+                            )
                         paper = PaperMetadata(
                             paper_id=existing_aid,
                             title=str(node.get("title") or existing_aid),
                             authors=list(node.get("authors") or []),
                             published_date=pub_date,
-                            abstract="",
+                            abstract=existing_abs,
                             pdf_url=None,
                             categories=list(node.get("categories") or ["arXiv"]),
                             citation_count=int(node.get("citation_count") or 0),
@@ -271,10 +280,7 @@ def main():
                             local_pdf_path=str(pdf),
                             openalex_id=node.get("openalex_id"),
                         )
-                        total_chunks += int(engine._index_pdf_for_paper(paper=paper, pdf_path=pdf, replace_existing=True, source_file=str(pdf)))
-                        with engine._storage_io_lock:
-                            engine.citation_graph.add_paper(paper)
-                            engine.citation_graph.save()
+                        total_chunks += int(engine.reindex_paper_pdf(paper=paper, pdf_path=pdf))
                     else:
                         pid = local_id_map[pdf]
                         reindexed_ids.add(pid)
@@ -315,12 +321,21 @@ def main():
                             pub_date = date.fromisoformat(raw_pub.strip()[:10])
                         except ValueError:
                             pub_date = None
+                    with engine._lock:
+                        existing_abs = next(
+                            (
+                                c.content
+                                for c in engine.chunks_by_id.values()
+                                if c.paper_id == pid and c.section_title.lower() == "abstract"
+                            ),
+                            "",
+                        )
                     paper = PaperMetadata(
                         paper_id=pid,
                         title=str(node.get("title") or pid),
                         authors=list(node.get("authors") or []),
                         published_date=pub_date,
-                        abstract="",
+                        abstract=existing_abs,
                         pdf_url=None,
                         categories=cats or ["arXiv"],
                         citation_count=int(node.get("citation_count") or 0),

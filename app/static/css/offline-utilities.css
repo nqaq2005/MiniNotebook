@@ -204,6 +204,7 @@ button { background: transparent; border: 0; cursor: pointer; }
 .bg-transparent { background-color: transparent; }
 .bg-emerald-400 { background-color: #34d399; }
 .bg-amber-400 { background-color: #fbbf24; }
+.bg-red-400 { background-color: #f87171; }
 .text-emerald-400 { color: #34d399; }
 .text-sky-400 { color: #38bdf8; }
 .text-red-400 { color: #f87171; }

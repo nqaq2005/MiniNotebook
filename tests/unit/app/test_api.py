@@ -639,3 +639,130 @@ def test_api_validation_and_error_status_codes(tmp_path: Path, monkeypatch):
 
     # Unknown job status lookup
     assert client.get("/api/jobs/nonexistent_job_id").status_code == 404
+
+
+def test_ask_and_stream_hold_track_sync_op_against_notebook_delete(tmp_path: Path, monkeypatch):
+    """POST /api/ask and /api/ask/stream must block begin_notebook_delete while active and release afterward."""
+    orig_mgr = srv.job_manager
+    orig_nm = srv.notebook_manager
+    jm = srv._BackgroundJobManager(max_workers=2)
+    nm = NotebookManager(data_dir=tmp_path / "race_data", shared_embedder=HashingEmbedder(dimension=32))
+    nm.create_notebook("Ask Race", notebook_id="ask-race")
+    monkeypatch.setattr(srv, "job_manager", jm)
+    monkeypatch.setattr(srv, "notebook_manager", nm)
+    try:
+        ws = nm.get_workspace("ask-race")
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_run(question, **kw):
+            entered.set()
+            release.wait(2.0)
+            from src.models.schemas import SynthesisResponse
+            return SynthesisResponse(question=question, answer="done", citations=[], is_grounded=True)
+
+        monkeypatch.setattr(ws.engine, "run", _slow_run)
+        client = TestClient(srv.app)
+        res_box: List[Any] = []
+        t = threading.Thread(
+            target=lambda: res_box.append(
+                client.post("/api/ask", json={"question": "hi", "notebook_id": "ask-race"})
+            )
+        )
+        t.start()
+        assert entered.wait(2.0)
+        with pytest.raises(srv.HTTPException) as ei:
+            jm.begin_notebook_delete("ask-race", timeout=0.05)
+        assert ei.value.status_code == 409
+        release.set()
+        t.join(timeout=3.0)
+        assert res_box and res_box[0].status_code == 200
+        tok = jm.begin_notebook_delete("ask-race", timeout=0.5)
+        jm.end_notebook_delete("ask-race", tok)
+
+        # Streaming case
+        entered.clear()
+        release.clear()
+
+        def _slow_stream(question, **kw):
+            entered.set()
+            release.wait(2.0)
+            yield {"type": "token", "text": "hello"}
+            yield {"type": "done", "answer": "hello", "is_grounded": True, "timings": {}}
+
+        monkeypatch.setattr(ws.engine, "run_stream", _slow_stream)
+        stream_box: List[Any] = []
+        t2 = threading.Thread(
+            target=lambda: stream_box.append(
+                client.post("/api/ask/stream", json={"question": "hi", "notebook_id": "ask-race"})
+            )
+        )
+        t2.start()
+        assert entered.wait(2.0)
+        with pytest.raises(srv.HTTPException) as ei2:
+            jm.begin_notebook_delete("ask-race", timeout=0.05)
+        assert ei2.value.status_code == 409
+        release.set()
+        t2.join(timeout=3.0)
+        assert stream_box and stream_box[0].status_code == 200
+        tok2 = jm.begin_notebook_delete("ask-race", timeout=0.5)
+        jm.end_notebook_delete("ask-race", tok2)
+    finally:
+        jm.shutdown(timeout=1.0)
+        nm.close_all()
+        monkeypatch.setattr(srv, "job_manager", orig_mgr)
+        monkeypatch.setattr(srv, "notebook_manager", orig_nm)
+
+
+def test_uploads_dedup_collision_refcount_and_size_limit(tmp_path: Path, monkeypatch):
+    """Cover app/uploads.py SHA-256 dedup, _hash6 suffixing, ref-counted rollback, commit, and 413 limit."""
+    import io
+
+    from fastapi import UploadFile
+
+    from app import uploads
+
+    raw_dir = tmp_path / "pdfs"
+
+    def _mk_upload(name: str, data: bytes) -> UploadFile:
+        return UploadFile(filename=name, file=io.BytesIO(data))
+
+    p1, c1 = uploads._save_uploaded_pdf(_mk_upload("paper.pdf", b"%PDF-1.4 AAA"), raw_pdf_dir=raw_dir)
+    assert c1 is True and p1.name == "paper.pdf"
+
+    # Duplicate content returns same path with created_new=False and increments ref-count
+    p1_dup, c1_dup = uploads._save_uploaded_pdf(_mk_upload("paper.pdf", b"%PDF-1.4 AAA"), raw_pdf_dir=raw_dir)
+    assert p1_dup == p1 and c1_dup is False
+
+    # Rolling back one concurrent ref keeps the file alive until the other ref finishes
+    uploads._rollback_uploaded_pdf(p1_dup, c1_dup)
+    assert p1.exists()
+    uploads._rollback_uploaded_pdf(p1, c1)
+    assert not p1.exists()
+
+    # Commit keeps file on disk even after subsequent rollback
+    p_keep, c_keep = uploads._save_uploaded_pdf(_mk_upload("paper.pdf", b"%PDF-1.4 BBB"), raw_pdf_dir=raw_dir)
+    assert c_keep is True
+    uploads._commit_upload_ref(p_keep)
+    uploads._rollback_uploaded_pdf(p_keep, False)
+    assert p_keep.exists()
+
+    # Same filename, different content gets _<sha[:6]>.pdf suffix
+    p_diff, c_diff = uploads._save_uploaded_pdf(_mk_upload("paper.pdf", b"%PDF-1.4 CCC"), raw_pdf_dir=raw_dir)
+    assert c_diff is True and p_diff != p_keep and p_diff.name.startswith("paper_")
+    uploads._commit_upload_ref(p_diff)
+
+    # Duplicate of suffixed file resolves cleanly
+    p_diff2, c_diff2 = uploads._save_uploaded_pdf(_mk_upload("paper.pdf", b"%PDF-1.4 CCC"), raw_pdf_dir=raw_dir)
+    assert p_diff2 == p_diff and c_diff2 is False
+    uploads._rollback_uploaded_pdf(p_diff2, False)
+
+    # Non-pdf and oversized (> MAX_UPLOAD_BYTES) rejected
+    with pytest.raises(srv.HTTPException) as bad_ext:
+        uploads._save_uploaded_pdf(_mk_upload("notes.txt", b"%PDF-1.4"), raw_pdf_dir=raw_dir)
+    assert bad_ext.value.status_code == 400
+
+    monkeypatch.setattr(uploads, "MAX_UPLOAD_BYTES", 8)
+    with pytest.raises(srv.HTTPException) as too_big:
+        uploads._save_uploaded_pdf(_mk_upload("huge.pdf", b"%PDF-1.4 0123456789"), raw_pdf_dir=raw_dir)
+    assert too_big.value.status_code == 413

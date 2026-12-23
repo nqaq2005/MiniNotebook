@@ -305,7 +305,7 @@ class AgentNodes:
         system_prompt = get_synthesis_system_prompt(lang)
         if self.llm.is_configured:
             generated = self.llm.generate(
-                prompt_override or self.build_synthesis_prompt(question, passages),
+                prompt_override or self.build_synthesis_prompt(question, passages, history=state.get("history")),
                 temperature=0.1,
                 system=system_prompt,
             )
@@ -343,7 +343,7 @@ class AgentNodes:
             first_token_at: Optional[float] = None
             try:
                 for kind, text in self.llm.stream(
-                    prompt_override or self.build_synthesis_prompt(question, passages),
+                    prompt_override or self.build_synthesis_prompt(question, passages, history=state.get("history")),
                     temperature=0.1,
                     system=system_prompt,
                 ):

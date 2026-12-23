@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import binascii
 import io
 import logging
 import re
@@ -69,15 +70,35 @@ def detect_image_mime_and_b64(image_data: Any) -> Optional[Tuple[str, str]]:
                     logger.warning("Refusing unreadable or unsupported image format at '%s'", p)
                     return None
                 return res[0], base64.b64encode(res[1]).decode("ascii")
-        except OSError:
-            pass
+            if isinstance(image_data, Path):
+                return None
+        except OSError as exc:
+            logger.debug("Failed to inspect candidate image path '%s': %s", image_data, exc)
+            if isinstance(image_data, Path):
+                return None
     if isinstance(image_data, str) and image_data.strip():
         s = image_data.strip()
         if s.startswith("data:"):
             m = re.match(r"^data:([^;]+);base64,(.+)$", s, re.DOTALL)
-            if m:
-                return m.group(1).strip(), re.sub(r"\s+", "", m.group(2))
-        return "image/jpeg", re.sub(r"\s+", "", s)
+            if not m:
+                return None
+            b64_part = re.sub(r"\s+", "", m.group(2))
+            if not b64_part:
+                return None
+            try:
+                base64.b64decode(b64_part, validate=True)
+            except (ValueError, binascii.Error):
+                return None
+            return m.group(1).strip(), b64_part
+        b64_clean = re.sub(r"\s+", "", s)
+        try:
+            decoded = base64.b64decode(b64_clean, validate=True)
+        except (ValueError, binascii.Error):
+            return None
+        res = _detect_mime_and_normalize_bytes(decoded)
+        if res is None:
+            return None
+        return res[0], base64.b64encode(res[1]).decode("ascii")
     return None
 
 
@@ -279,18 +300,33 @@ async def execute_vision_call(
                 if not isinstance(m, dict):
                     continue
                 c = m.get("content", "")
-                if m.get("role") == "system" and isinstance(c, str) and not eff_sys:
-                    eff_sys = c
+                if m.get("role") == "system" and not eff_sys:
+                    if isinstance(c, str):
+                        eff_sys = c
+                    elif isinstance(c, list):
+                        eff_sys = "\n".join(
+                            str(it.get("text", ""))
+                            for it in c
+                            if isinstance(it, dict) and it.get("type") == "text" and it.get("text")
+                        ).strip() or None
                 elif isinstance(c, str) and c.strip():
                     parts.append({"text": c})
                 elif isinstance(c, list):
                     for it in c:
                         if not isinstance(it, dict):
                             continue
-                        if it.get("type") == "text" and it.get("text"):
+                        it_type = it.get("type")
+                        if it_type == "text" and it.get("text"):
                             parts.append({"text": str(it["text"])})
-                        elif it.get("type") == "image_url":
-                            parsed = detect_image_mime_and_b64((it.get("image_url") or {}).get("url"))
+                        elif it_type in ("image_url", "image", "input_image"):
+                            img_field = it.get("image_url")
+                            if isinstance(img_field, dict):
+                                raw_img = img_field.get("url")
+                            elif isinstance(img_field, str):
+                                raw_img = img_field
+                            else:
+                                raw_img = it.get("url") or it.get("image") or it.get("data")
+                            parsed = detect_image_mime_and_b64(raw_img)
                             if parsed:
                                 parts.append({"inline_data": {"mime_type": parsed[0], "data": parsed[1]}})
             if norm_img is not None and not messages_have_images(messages):
@@ -306,10 +342,16 @@ async def execute_vision_call(
         gen_cfg: Dict[str, Any] = {"temperature": temperature}
         if vlm.max_tokens and vlm.max_tokens > 0:
             gen_cfg["maxOutputTokens"] = vlm.max_tokens
+        if (vlm.reasoning_effort or "").lower() in ("off", "none"):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         payload = {"contents": [{"role": "user", "parts": parts}], "generationConfig": gen_cfg}
         if eff_sys:
             payload["systemInstruction"] = {"parts": [{"text": eff_sys}]}
         resp = await _post_vlm(url, payload, headers)
+        if "thinkingConfig" in gen_cfg and resp.status_code in (400, 422):
+            retry_cfg = {k: v for k, v in gen_cfg.items() if k != "thinkingConfig"}
+            retry_payload = {**payload, "generationConfig": retry_cfg}
+            resp = await _post_vlm(url, retry_payload, headers)
         if resp.status_code >= 400:
             logger.warning("Gemini VLM HTTP %s: %s", resp.status_code, resp.text[:250])
             return ""

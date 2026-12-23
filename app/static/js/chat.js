@@ -4,7 +4,7 @@
 import { Api } from './api.js';
 import { t } from './i18n.js';
 import { renderSafeMarkdown } from './markdown-fallback.js';
-import { escapeHtml, fmtMs, getActiveLlmConfig } from './ui.js';
+import { escapeAttr, escapeHtml, fmtMs, getActiveLlmConfig } from './ui.js';
 
 const MAX_HISTORY_TURNS = 6;
 let _conversationGeneration = 0;
@@ -382,7 +382,12 @@ function createStreamingCard(question, originNotebookId = null, turnGen = null) 
         ${t('Chèn vào Markdown')}
       </button>
       <button data-act="copy" class="btn-outline !py-1.5 !text-xs">${t('Sao chép')}</button>`;
-    actions.querySelector('[data-act="save"]').onclick = ev => { insertChatAnswerToMarkdown(question, answerText); ev.currentTarget.textContent = t('✓ Đã chèn'); };
+    actions.querySelector('[data-act="save"]').onclick = ev => {
+      if (typeof window.insertChatAnswerToMarkdown === 'function') {
+        window.insertChatAnswerToMarkdown(question, answerText);
+        ev.currentTarget.textContent = t('✓ Đã chèn');
+      }
+    };
     actions.querySelector('[data-act="copy"]').onclick = async ev => { try { await navigator.clipboard.writeText(answerText); ev.currentTarget.textContent = t('✓ Đã chép'); } catch (e) {} };
   }
 
@@ -409,7 +414,11 @@ function createStreamingCard(question, originNotebookId = null, turnGen = null) 
       } else if (ev.type === 'done') {
         if (ev.answer) answerText = ev.answer;
         const tm = ev.timings || {};
-        setBadge(ev.is_grounded ? t('✓ Trích dẫn đã xác minh') : t('Đoạn trích nguồn'), ev.is_grounded ? 'var(--ok)' : 'var(--warn)');
+        if (!hadError && !ev.is_partial) {
+          setBadge(ev.is_grounded ? t('✓ Trích dẫn đã xác minh') : t('Đoạn trích nguồn'), ev.is_grounded ? 'var(--ok)' : 'var(--warn)');
+        } else if (ev.is_partial) {
+          setBadge(t('Câu trả lời bị ngắt quãng'), 'var(--warn)');
+        }
         $('timings').textContent = `retrieval ${fmtMs(tm.retrieval_ms)} • first token ${fmtMs(tm.ttft_ms)} • generation ${fmtMs(tm.llm_ms)} • total ${fmtMs(tm.total_ms)}`;
       } else if (ev.type === 'error') {
         hadError = true;
