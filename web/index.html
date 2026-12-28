@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MiniNotebook v2 — Graph RAG</title>
+    <link rel="stylesheet" href="/static/css/styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">MN</span>
+        <div>
+          <h1 class="brand-title">MiniNotebook v2</h1>
+          <p class="brand-subtitle">Graph RAG cá nhân • LightRAG &amp; Gemini API</p>
+        </div>
+      </div>
+      <div class="header-status">
+        <span id="health-meta" class="health-meta">Đang kiểm tra cấu hình…</span>
+        <span id="api-status-badge" class="status-badge status-neutral">Đang kết nối</span>
+      </div>
+    </header>
+
+    <div id="api-warning-banner" class="warning-banner hidden" role="alert">
+      Chưa cấu hình <code>GEMINI_API_KEY</code> trong tệp <code>.env</code>. Hãy điền khóa Google AI Studio và khởi động lại server trước khi nạp tài liệu hoặc hỏi đáp.
+    </div>
+
+    <main class="workspace">
+      <aside id="sidebar" class="panel sidebar">
+        <section class="sidebar-section">
+          <div class="section-header">
+            <h2>Notebooks</h2>
+            <button id="toggle-create-notebook-btn" type="button" class="btn btn-sm btn-primary">
+              + Tạo mới
+            </button>
+          </div>
+
+          <form id="create-notebook-form" class="create-form hidden">
+            <label class="field-label" for="notebook-name-input">Tên notebook</label>
+            <input
+              id="notebook-name-input"
+              type="text"
+              class="input"
+              placeholder="Ví dụ: Đồ án Tốt nghiệp"
+              maxlength="120"
+              required
+            />
+            <label class="field-label" for="notebook-id-input">Mã ID (a-z, 0-9, -, _)</label>
+            <input
+              id="notebook-id-input"
+              type="text"
+              class="input input-mono"
+              placeholder="do-an-tot-nghiep"
+              maxlength="64"
+            />
+            <div class="form-actions">
+              <button type="submit" class="btn btn-sm btn-primary">Tạo</button>
+              <button id="cancel-create-notebook-btn" type="button" class="btn btn-sm btn-ghost">
+                Hủy
+              </button>
+            </div>
+          </form>
+
+          <ul id="notebook-list" class="item-list" aria-label="Danh sách notebook"></ul>
+        </section>
+
+        <section class="sidebar-section sidebar-docs">
+          <div class="section-header">
+            <h2>Tài liệu</h2>
+            <span id="upload-hint" class="muted-text">.pdf, .md, .txt ≤ 50 MB</span>
+          </div>
+
+          <div id="upload-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Tải lên tài liệu">
+            <p class="dropzone-title">Kéo thả tệp vào đây</p>
+            <p class="dropzone-sub">hoặc</p>
+            <button id="pick-file-btn" type="button" class="btn btn-sm btn-secondary">
+              Chọn tệp từ máy
+            </button>
+            <input id="file-input" type="file" accept=".pdf,.md,.txt" multiple hidden />
+          </div>
+
+          <div id="upload-status" class="upload-status hidden" aria-live="polite"></div>
+
+          <ul id="document-list" class="item-list doc-list" aria-label="Danh sách tài liệu"></ul>
+        </section>
+      </aside>
+
+      <section id="chat-pane" class="panel chat-pane">
+        <div class="chat-toolbar">
+          <div class="active-notebook">
+            <h2 id="active-notebook-title">Chưa chọn notebook</h2>
+            <span id="active-notebook-id" class="notebook-id-pill hidden"></span>
+          </div>
+          <div class="toolbar-controls">
+            <div class="mode-toggle" role="group" aria-label="Chế độ truy xuất">
+              <button id="mode-mix-btn" type="button" class="mode-btn active" data-mode="mix">
+                Mix (Đồ thị + Vector)
+              </button>
+              <button id="mode-naive-btn" type="button" class="mode-btn" data-mode="naive">
+                Naive (Chỉ Vector)
+              </button>
+            </div>
+            <select
+              id="chat-model-select"
+              class="model-select"
+              aria-label="Model trả lời"
+              title="Đổi model trả lời trực tiếp cho lượt hỏi tiếp theo (không cần restart server)"
+            ></select>
+            <button id="clear-history-btn" type="button" class="btn btn-sm btn-ghost" disabled>
+              Xóa lịch sử
+            </button>
+          </div>
+        </div>
+
+        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+        <form id="chat-form" class="chat-composer">
+          <div id="stream-status" class="stream-status hidden" aria-live="polite"></div>
+          <div class="composer-row">
+            <textarea
+              id="question-input"
+              class="question-input"
+              rows="2"
+              placeholder="Chọn hoặc tạo một notebook để bắt đầu hỏi đáp…"
+              disabled
+            ></textarea>
+            <button id="send-btn" type="submit" class="btn btn-primary send-btn" disabled>
+              Gửi
+            </button>
+          </div>
+          <p class="composer-hint">Enter để gửi • Shift+Enter xuống dòng</p>
+        </form>
+      </section>
+
+      <aside id="inspector-pane" class="panel inspector-pane">
+        <div class="inspector-tabs" role="tablist">
+          <button
+            id="tab-sources-btn"
+            type="button"
+            class="tab-btn active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="sources-panel"
+          >
+            Nguồn [S#] <span id="sources-count-badge" class="count-badge">0</span>
+          </button>
+          <button
+            id="tab-graph-btn"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="graph-panel"
+          >
+            Đồ thị <span id="graph-count-badge" class="count-badge">0</span>
+          </button>
+        </div>
+
+        <div id="sources-panel" class="inspector-panel" role="tabpanel" aria-labelledby="tab-sources-btn"></div>
+        <div id="graph-panel" class="inspector-panel hidden" role="tabpanel" aria-labelledby="tab-graph-btn"></div>
+      </aside>
+    </main>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+    <script type="module" src="/static/js/app.js"></script>
+  </body>
+</html>
