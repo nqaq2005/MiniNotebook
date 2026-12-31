@@ -32,6 +32,21 @@
   <a href="#phát-triển--kiểm-thử">Phát triển</a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ui-dark.png" />
+    <img src="docs/screenshots/ui-light.png" alt="Giao diện MiniNotebook — Hỏi đáp có trích dẫn nguồn" width="100%" />
+  </picture>
+</p>
+
+<details>
+  <summary>Xem thêm: Khám phá Đồ thị tri thức (Knowledge Graph)</summary>
+  <br />
+  <p align="center">
+    <img src="docs/screenshots/ui-graph.png" alt="Đồ thị tri thức LightRAG trên MiniNotebook" width="100%" />
+  </p>
+</details>
+
 ## Tính năng chính
 
 - **Nạp tài liệu theo mục (`.pdf` có lớp chữ, `.md`, `.txt`, ≤ 50 MB):** chuẩn hóa NFC, chunk theo mục kèm ngữ cảnh (`Contextual Prefix`), chống trùng SHA-256 và tự rollback khi lỗi.
