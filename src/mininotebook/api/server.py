@@ -60,6 +60,8 @@ class AppContainer:
     engine: LightRAGEngine
     ingest_service: IngestService
     query_service: QueryService
+    default_gemini_api_key: str
+    api_key_overridden: bool = False
 
 
 def get_container(request: Request) -> AppContainer:
@@ -104,6 +106,8 @@ def create_app(
         engine=rag_engine,
         ingest_service=ingest_svc,
         query_service=query_svc,
+        default_gemini_api_key=cfg.gemini_api_key.strip(),
+        api_key_overridden=False,
     )
 
     @asynccontextmanager
@@ -175,8 +179,16 @@ def create_app(
     async def _handle_runtime_error(_request: Request, exc: RuntimeError) -> JSONResponse:
         return _json_error(502, exc)
 
+    # Import router bên trong factory để tránh vòng lặp import với AppContainer/get_container.
+    from mininotebook.api.routes_chat import router as chat_router
+    from mininotebook.api.routes_documents import router as documents_router
+    from mininotebook.api.routes_notebooks import router as notebooks_router
+    from mininotebook.api.routes_settings import build_api_key_status
+    from mininotebook.api.routes_settings import router as settings_router
+
     @application.get("/healthz", tags=["system"])
     async def healthz() -> dict[str, object]:
+        key_status = build_api_key_status(container)
         return {
             "status": "ok",
             "version": APP_VERSION,
@@ -185,17 +197,16 @@ def create_app(
             "chat_model": cfg.chat_llm_model,
             "embedding_model": cfg.embedding_model,
             "max_upload_mb": cfg.max_upload_mb,
-            "api_key_configured": bool(cfg.gemini_api_key.strip()),
+            "api_key_configured": key_status.configured,
+            "api_key_source": key_status.source,
+            "api_key_masked": key_status.masked_key,
+            "api_key_has_env_default": key_status.has_env_default,
         }
-
-    # Import router bên trong factory để tránh vòng lặp import với AppContainer/get_container.
-    from mininotebook.api.routes_chat import router as chat_router
-    from mininotebook.api.routes_documents import router as documents_router
-    from mininotebook.api.routes_notebooks import router as notebooks_router
 
     application.include_router(notebooks_router, prefix="/api/notebooks", tags=["notebooks"])
     application.include_router(documents_router, prefix="/api/notebooks", tags=["documents"])
     application.include_router(chat_router, prefix="/api/notebooks", tags=["chat"])
+    application.include_router(settings_router, prefix="/api/settings", tags=["settings"])
 
     effective_web_dir = web_dir or DEFAULT_WEB_DIR
     static_dir = effective_web_dir / "static"

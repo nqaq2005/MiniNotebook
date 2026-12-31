@@ -23,9 +23,9 @@ EMBED_DIM = 128
 
 
 def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    overrides.setdefault("gemini_api_key", "fake-secret-do-not-leak")
     return Settings(
         _env_file=None,
-        gemini_api_key="fake-secret-do-not-leak",
         data_dir=tmp_path / "data",
         embedding_dim=EMBED_DIM,
         cosine_threshold=0.05,
@@ -623,3 +623,104 @@ def test_notebook_graph_api_empty_populated_and_errors(tmp_path: Path) -> None:
         limited_payload = limited.json()
         assert len(limited_payload["entities"]) == 1
         assert len(limited_payload["relationships"]) <= 1
+
+
+def test_api_key_runtime_override_and_reset(tmp_path: Path) -> None:
+    from mininotebook.models.llm import get_gemini_client
+
+    # Kịch bản 1: có key mặc định từ .env
+    settings_with_env = _make_settings(tmp_path / "with_env", gemini_api_key="fake-env-key-1234")
+    app = create_app(settings=settings_with_env, engine=_make_engine(settings_with_env))
+    with TestClient(app) as client:
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        assert "fake-env-key-1234" not in health.text
+        h_json = health.json()
+        assert h_json["api_key_configured"] is True
+        assert h_json["api_key_source"] == "env"
+        assert h_json["api_key_masked"] == "fake••••1234"
+        assert h_json["api_key_has_env_default"] is True
+
+        status = client.get("/api/settings/api-key")
+        assert status.status_code == 200
+        assert "fake-env-key-1234" not in status.text
+        assert status.json() == {
+            "configured": True,
+            "source": "env",
+            "masked_key": "fake••••1234",
+            "has_env_default": True,
+        }
+
+        for bad_key in ("", "   ", "bad key", "line1\nline2"):
+            bad_resp = client.put("/api/settings/api-key", json={"api_key": bad_key})
+            assert bad_resp.status_code == 400
+
+        # Nạp cache trước rồi kiểm tra PUT xóa cache client cũ.
+        get_gemini_client("fake-env-key-1234")
+        assert get_gemini_client.cache_info().currsize >= 1
+
+        updated = client.put("/api/settings/api-key", json={"api_key": "  AIzaSyOverrideKey9876  "})
+        assert updated.status_code == 200
+        assert "AIzaSyOverrideKey9876" not in updated.text
+        assert updated.json() == {
+            "configured": True,
+            "source": "override",
+            "masked_key": "AIza••••9876",
+            "has_env_default": True,
+        }
+        assert settings_with_env.gemini_api_key == "AIzaSyOverrideKey9876"
+        assert get_gemini_client.cache_info().currsize == 0
+
+        health_after = client.get("/healthz")
+        assert "AIzaSyOverrideKey9876" not in health_after.text
+        assert health_after.json()["api_key_source"] == "override"
+        assert health_after.json()["api_key_masked"] == "AIza••••9876"
+
+        short_resp = client.put("/api/settings/api-key", json={"api_key": "short12"})
+        assert short_resp.status_code == 200
+        assert "short12" not in short_resp.text
+        assert short_resp.json()["masked_key"] == "••••"
+
+        reset_resp = client.delete("/api/settings/api-key")
+        assert reset_resp.status_code == 200
+        assert "fake-env-key-1234" not in reset_resp.text
+        assert reset_resp.json() == {
+            "configured": True,
+            "source": "env",
+            "masked_key": "fake••••1234",
+            "has_env_default": True,
+        }
+        assert settings_with_env.gemini_api_key == "fake-env-key-1234"
+
+    # Kịch bản 2: không có key mặc định trong .env
+    settings_empty = _make_settings(tmp_path / "empty_env", gemini_api_key="")
+    app_empty = create_app(settings=settings_empty, engine=_make_engine(settings_empty))
+    with TestClient(app_empty) as client:
+        initial = client.get("/api/settings/api-key")
+        assert initial.status_code == 200
+        assert initial.json() == {
+            "configured": False,
+            "source": "none",
+            "masked_key": None,
+            "has_env_default": False,
+        }
+
+        added = client.put("/api/settings/api-key", json={"api_key": "AIzaSyTempSession4321"})
+        assert added.status_code == 200
+        assert "AIzaSyTempSession4321" not in added.text
+        assert added.json() == {
+            "configured": True,
+            "source": "override",
+            "masked_key": "AIza••••4321",
+            "has_env_default": False,
+        }
+
+        cleared = client.delete("/api/settings/api-key")
+        assert cleared.status_code == 200
+        assert cleared.json() == {
+            "configured": False,
+            "source": "none",
+            "masked_key": None,
+            "has_env_default": False,
+        }
+        assert settings_empty.gemini_api_key == ""

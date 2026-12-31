@@ -70,6 +70,24 @@ export function getHealth() {
   return requestJson("/healthz");
 }
 
+export function getApiKeyStatus() {
+  return requestJson("/api/settings/api-key");
+}
+
+export function updateApiKey(apiKey) {
+  return requestJson("/api/settings/api-key", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ api_key: apiKey }),
+  });
+}
+
+export function resetApiKey() {
+  return requestJson("/api/settings/api-key", {
+    method: "DELETE",
+  });
+}
+
 export function listNotebooks() {
   return requestJson("/api/notebooks");
 }

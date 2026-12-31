@@ -369,12 +369,31 @@ body {
   align-items: center;
   gap: 6px;
   padding: 5px 11px;
+  border: 1px solid var(--border);
   border-radius: var(--radius-pill);
+  font-family: inherit;
   font-size: 12px;
   font-weight: 600;
   background: var(--bg-surface);
   color: var(--text-secondary);
   box-shadow: var(--shadow-pane);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.status-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.status-pill:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  outline-offset: 2px;
+}
+
+.status-key-icon {
+  flex-shrink: 0;
+  opacity: 0.8;
 }
 
 .status-dot {
@@ -401,6 +420,11 @@ body {
 }
 
 .warning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   margin: 0 14px 10px;
   padding: 9px 14px;
   border-radius: var(--radius-md);
@@ -1851,6 +1875,77 @@ body {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 6px;
+}
+
+.api-key-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.api-key-source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.api-key-source-badge.source-env {
+  background: var(--bg-success-soft);
+  color: var(--success);
+}
+
+.api-key-source-badge.source-override {
+  background: var(--bg-accent-soft);
+  color: var(--accent);
+}
+
+.api-key-source-badge.source-none {
+  background: var(--bg-warn-soft);
+  color: var(--warn);
+}
+
+.api-key-masked {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.input-with-action {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.input-with-action .input {
+  padding-right: 40px;
+}
+
+.input-action-btn {
+  position: absolute;
+  right: 6px;
+}
+
+.api-key-modal-footer {
+  justify-content: space-between;
+  align-items: center;
+}
+
+.modal-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 
 .upload-dropzone {

@@ -73,10 +73,32 @@
       </div>
 
       <div class="topbar-right">
-        <div id="api-status-badge" class="status-pill status-neutral" title="Đang kiểm tra kết nối server…">
+        <button
+          id="api-status-badge"
+          type="button"
+          class="status-pill status-neutral"
+          aria-haspopup="dialog"
+          title="Cài đặt Gemini API Key"
+        >
           <span class="status-dot" aria-hidden="true"></span>
+          <svg
+            class="status-key-icon"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="7.5" cy="15.5" r="5.5" />
+            <path d="m21 2-9.6 9.6" />
+            <path d="m15.5 7.5 3 3L22 7l-3-3" />
+          </svg>
           <span id="api-status-text">Đang kết nối</span>
-        </div>
+        </button>
 
         <button
           id="theme-toggle-btn"
@@ -104,7 +126,8 @@
     </header>
 
     <div id="api-warning-banner" class="warning-banner hidden" role="alert">
-      Chưa cấu hình <code>GEMINI_API_KEY</code> trong tệp <code>.env</code>. Hãy điền khóa Google AI Studio và khởi động lại server trước khi nạp tài liệu hoặc hỏi đáp.
+      <span>Chưa cấu hình <code>GEMINI_API_KEY</code>. Hãy thêm vào tệp <code>.env</code> hoặc nhập tạm cho phiên hiện tại.</span>
+      <button id="open-api-key-from-banner-btn" type="button" class="btn btn-sm btn-primary">Nhập API key</button>
     </div>
 
     <main id="workspace" class="workspace">
@@ -489,6 +512,70 @@
             <span class="format-chip"><span class="file-dot dot-txt"></span>Văn bản (.txt)</span>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Modal: Gemini API Key -->
+    <div id="api-key-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="api-key-modal-title">
+      <div class="modal-dialog modal-sm">
+        <div class="modal-header">
+          <div>
+            <h3 id="api-key-modal-title" class="modal-title">Gemini API Key</h3>
+            <p class="modal-subtitle">Mặc định lấy từ .env. Key nhập tại đây chỉ có hiệu lực trong phiên chạy hiện tại.</p>
+          </div>
+          <button id="close-api-key-modal-btn" type="button" class="icon-btn-sm" aria-label="Đóng">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <form id="api-key-form" class="modal-body">
+          <div class="api-key-status-card">
+            <span id="api-key-source-badge" class="api-key-source-badge source-none">Chưa cấu hình</span>
+            <span id="api-key-masked-value" class="api-key-masked">Chưa có khóa</span>
+          </div>
+
+          <label class="field-label" for="api-key-input">API Key mới</label>
+          <div class="input-with-action">
+            <input
+              id="api-key-input"
+              type="password"
+              class="input input-mono"
+              placeholder="AIza..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="toggle-api-key-visibility-btn"
+              type="button"
+              class="icon-btn-sm input-action-btn"
+              aria-label="Hiện API key"
+              title="Hiện / ẩn API key"
+            >
+              <svg id="api-key-eye-show" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <svg id="api-key-eye-hide" class="hidden" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94" />
+                <path d="M9.9 4.24A10.9 10.9 0 0 1 12 4c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19" />
+                <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                <line x1="1" y1="1" x2="23" y2="23" />
+              </svg>
+            </button>
+          </div>
+
+          <p class="field-hint">Không lưu vào trình duyệt và không ghi đè tệp <code>.env</code>; khởi động lại server sẽ quay lại mặc định.</p>
+
+          <div class="modal-footer api-key-modal-footer">
+            <button id="reset-api-key-btn" type="button" class="btn btn-ghost hidden">Dùng lại .env</button>
+            <div class="modal-footer-actions">
+              <button id="cancel-api-key-btn" type="button" class="btn btn-ghost">Hủy</button>
+              <button id="save-api-key-btn" type="submit" class="btn btn-primary">Áp dụng</button>
+            </div>
+          </div>
+        </form>
       </div>
     </div>
 

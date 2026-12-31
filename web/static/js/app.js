@@ -3,7 +3,7 @@
  * documents.js và chat.js).
  */
 
-import { getHealth } from "./api.js";
+import { getApiKeyStatus, getHealth, resetApiKey, updateApiKey } from "./api.js";
 import { createChatController } from "./chat.js";
 import { createDocumentsController } from "./documents.js";
 
@@ -44,6 +44,7 @@ function gatherElements() {
     apiStatusBadge: document.getElementById("api-status-badge"),
     apiStatusText: document.getElementById("api-status-text"),
     apiWarningBanner: document.getElementById("api-warning-banner"),
+    openApiKeyFromBannerBtn: document.getElementById("open-api-key-from-banner-btn"),
     themeToggleBtn: document.getElementById("theme-toggle-btn"),
     themeIconSun: document.getElementById("theme-icon-sun"),
     themeIconMoon: document.getElementById("theme-icon-moon"),
@@ -97,6 +98,18 @@ function gatherElements() {
     uploadHint: document.getElementById("upload-hint"),
     pickFileBtn: document.getElementById("pick-file-btn"),
     fileInput: document.getElementById("file-input"),
+    apiKeyModal: document.getElementById("api-key-modal"),
+    closeApiKeyModalBtn: document.getElementById("close-api-key-modal-btn"),
+    apiKeyForm: document.getElementById("api-key-form"),
+    apiKeySourceBadge: document.getElementById("api-key-source-badge"),
+    apiKeyMaskedValue: document.getElementById("api-key-masked-value"),
+    apiKeyInput: document.getElementById("api-key-input"),
+    toggleApiKeyVisibilityBtn: document.getElementById("toggle-api-key-visibility-btn"),
+    apiKeyEyeShow: document.getElementById("api-key-eye-show"),
+    apiKeyEyeHide: document.getElementById("api-key-eye-hide"),
+    resetApiKeyBtn: document.getElementById("reset-api-key-btn"),
+    cancelApiKeyBtn: document.getElementById("cancel-api-key-btn"),
+    saveApiKeyBtn: document.getElementById("save-api-key-btn"),
     toastContainer: document.getElementById("toast-container"),
   };
 }
@@ -302,11 +315,185 @@ async function bootstrap() {
     setRightCollapsed(false);
   });
 
+  // API Key modal state (never persisted in browser storage)
+  let apiKeyState = {
+    configured: false,
+    source: "none",
+    masked_key: null,
+    has_env_default: false,
+  };
+  let modelTooltip = "";
+
+  const syncApiKeyUI = (status) => {
+    apiKeyState = {
+      configured: Boolean(status?.configured),
+      source: status?.source || (status?.configured ? "env" : "none"),
+      masked_key: status?.masked_key || null,
+      has_env_default: Boolean(status?.has_env_default),
+    };
+
+    if (apiKeyState.source === "override") {
+      elements.apiStatusText.textContent = "API Key (tạm)";
+      elements.apiStatusBadge.className = "status-pill status-ok";
+    } else if (apiKeyState.source === "env") {
+      elements.apiStatusText.textContent = "Sẵn sàng";
+      elements.apiStatusBadge.className = "status-pill status-ok";
+    } else {
+      elements.apiStatusText.textContent = "Thiếu API key";
+      elements.apiStatusBadge.className = "status-pill status-warn";
+    }
+
+    const baseTitle = "Bấm để xem hoặc đổi Gemini API Key (chỉ trong phiên chạy hiện tại)";
+    elements.apiStatusBadge.title = modelTooltip ? `${baseTitle}\n${modelTooltip}` : baseTitle;
+    elements.apiWarningBanner.classList.toggle("hidden", apiKeyState.configured);
+
+    if (elements.apiKeySourceBadge) {
+      if (apiKeyState.source === "override") {
+        elements.apiKeySourceBadge.textContent = "Ghi đè phiên này";
+        elements.apiKeySourceBadge.className = "api-key-source-badge source-override";
+      } else if (apiKeyState.source === "env") {
+        elements.apiKeySourceBadge.textContent = "Mặc định (.env)";
+        elements.apiKeySourceBadge.className = "api-key-source-badge source-env";
+      } else {
+        elements.apiKeySourceBadge.textContent = "Chưa cấu hình";
+        elements.apiKeySourceBadge.className = "api-key-source-badge source-none";
+      }
+    }
+    if (elements.apiKeyMaskedValue) {
+      elements.apiKeyMaskedValue.textContent = apiKeyState.masked_key || "Chưa có khóa";
+    }
+    if (elements.resetApiKeyBtn) {
+      const showReset = apiKeyState.source === "override";
+      elements.resetApiKeyBtn.classList.toggle("hidden", !showReset);
+      elements.resetApiKeyBtn.textContent = apiKeyState.has_env_default
+        ? "Dùng lại .env"
+        : "Xóa key tạm";
+    }
+  };
+
+  const setApiKeyVisibility = (visible) => {
+    const show = Boolean(visible);
+    if (elements.apiKeyInput) {
+      elements.apiKeyInput.type = show ? "text" : "password";
+    }
+    elements.apiKeyEyeShow?.classList.toggle("hidden", show);
+    elements.apiKeyEyeHide?.classList.toggle("hidden", !show);
+    elements.toggleApiKeyVisibilityBtn?.setAttribute(
+      "aria-label",
+      show ? "Ẩn API key" : "Hiện API key",
+    );
+  };
+
+  const closeApiKeyModal = () => {
+    elements.apiKeyModal?.classList.add("hidden");
+    if (elements.apiKeyInput) {
+      elements.apiKeyInput.value = "";
+    }
+    setApiKeyVisibility(false);
+  };
+
+  const openApiKeyModal = async () => {
+    setPopoverOpen(false);
+    if (elements.apiKeyInput) {
+      elements.apiKeyInput.value = "";
+    }
+    setApiKeyVisibility(false);
+    elements.apiKeyModal?.classList.remove("hidden");
+    elements.apiKeyInput?.focus();
+    try {
+      const status = await getApiKeyStatus();
+      syncApiKeyUI(status);
+    } catch (err) {
+      notify(err.message || "Không thể đọc trạng thái API key.", "error");
+    }
+  };
+
+  elements.apiStatusBadge?.addEventListener("click", openApiKeyModal);
+  elements.openApiKeyFromBannerBtn?.addEventListener("click", openApiKeyModal);
+  elements.closeApiKeyModalBtn?.addEventListener("click", closeApiKeyModal);
+  elements.cancelApiKeyBtn?.addEventListener("click", closeApiKeyModal);
+  elements.apiKeyModal?.addEventListener("click", (event) => {
+    if (event.target === elements.apiKeyModal) {
+      closeApiKeyModal();
+    }
+  });
+  elements.toggleApiKeyVisibilityBtn?.addEventListener("click", () => {
+    const isHidden = elements.apiKeyInput?.type !== "text";
+    setApiKeyVisibility(isHidden);
+    elements.apiKeyInput?.focus();
+  });
+
+  elements.apiKeyForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const raw = (elements.apiKeyInput?.value || "").trim();
+    if (!raw) {
+      notify("Vui lòng nhập Gemini API key.", "warn");
+      elements.apiKeyInput?.focus();
+      return;
+    }
+    if (elements.saveApiKeyBtn) {
+      elements.saveApiKeyBtn.disabled = true;
+    }
+    if (elements.resetApiKeyBtn) {
+      elements.resetApiKeyBtn.disabled = true;
+    }
+    try {
+      const updated = await updateApiKey(raw);
+      syncApiKeyUI(updated);
+      closeApiKeyModal();
+      notify(
+        updated.source === "override"
+          ? "Đã áp dụng Gemini API key cho phiên hiện tại."
+          : "API key trùng với mặc định trong .env.",
+        "success",
+      );
+    } catch (err) {
+      notify(err.message || "Không thể cập nhật API key.", "error");
+    } finally {
+      if (elements.saveApiKeyBtn) {
+        elements.saveApiKeyBtn.disabled = false;
+      }
+      if (elements.resetApiKeyBtn) {
+        elements.resetApiKeyBtn.disabled = false;
+      }
+    }
+  });
+
+  elements.resetApiKeyBtn?.addEventListener("click", async () => {
+    if (elements.saveApiKeyBtn) {
+      elements.saveApiKeyBtn.disabled = true;
+    }
+    if (elements.resetApiKeyBtn) {
+      elements.resetApiKeyBtn.disabled = true;
+    }
+    try {
+      const updated = await resetApiKey();
+      syncApiKeyUI(updated);
+      closeApiKeyModal();
+      notify(
+        updated.configured
+          ? "Đã khôi phục Gemini API key mặc định từ .env."
+          : "Đã xóa API key tạm của phiên này.",
+        "info",
+      );
+    } catch (err) {
+      notify(err.message || "Không thể khôi phục API key.", "error");
+    } finally {
+      if (elements.saveApiKeyBtn) {
+        elements.saveApiKeyBtn.disabled = false;
+      }
+      if (elements.resetApiKeyBtn) {
+        elements.resetApiKeyBtn.disabled = false;
+      }
+    }
+  });
+
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       setPopoverOpen(false);
       docs.closeCreateNotebookModal();
       docs.closeUploadModal();
+      closeApiKeyModal();
       closeMobileDrawers();
     }
   });
@@ -320,20 +507,16 @@ async function bootstrap() {
       setMode(health.default_mode);
       chat.syncModeUI();
     }
-    const modelTooltip = `Extract: ${health.extract_model} • Chat: ${health.chat_model} • Embed: ${health.embedding_model}`;
-    elements.apiStatusBadge.title = modelTooltip;
+    modelTooltip = `Extract: ${health.extract_model} • Chat: ${health.chat_model} • Embed: ${health.embedding_model}`;
     elements.uploadHint.textContent = `Hỗ trợ .pdf, .md, .txt ≤ ${health.max_upload_mb} MB`;
     populateModelSelect(health.chat_model);
 
-    if (health.api_key_configured) {
-      elements.apiStatusText.textContent = "Sẵn sàng";
-      elements.apiStatusBadge.className = "status-pill status-ok";
-      elements.apiWarningBanner.classList.add("hidden");
-    } else {
-      elements.apiStatusText.textContent = "Thiếu API key";
-      elements.apiStatusBadge.className = "status-pill status-warn";
-      elements.apiWarningBanner.classList.remove("hidden");
-    }
+    syncApiKeyUI({
+      configured: Boolean(health.api_key_configured),
+      source: health.api_key_source || (health.api_key_configured ? "env" : "none"),
+      masked_key: health.api_key_masked || null,
+      has_env_default: Boolean(health.api_key_has_env_default),
+    });
   } catch (err) {
     elements.apiStatusText.textContent = "Mất kết nối";
     elements.apiStatusBadge.className = "status-pill status-warn";
