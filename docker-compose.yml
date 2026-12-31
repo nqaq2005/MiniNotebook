@@ -1,0 +1,24 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mininotebook
+    ports:
+      # Mặc định chỉ mở cổng trên localhost; đổi BIND_HOST nếu cần truy cập LAN
+      - "${BIND_HOST:-127.0.0.1}:${HOST_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      DATA_DIR: "/app/data"
+    volumes:
+      # Named volume tự khớp quyền appuser (UID/GID 1000).
+      # Nếu muốn bind-mount thư mục ./data trên máy: tạo data/ (chown 1000:1000) rồi đổi thành ./data:/app/data
+      - mininotebook_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  mininotebook_data: {}
