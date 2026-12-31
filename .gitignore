@@ -1,38 +1,23 @@
 # ==========================================
-# Python & Environment
+# Python & Virtual Environments
 # ==========================================
-.venv/
 .venv*/
 venv/
 env/
 ENV/
-env.bak/
-venv.bak/
 
-# Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / native files
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 
-# Distribution / packaging
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
+# Packaging / build artifacts
+/build/
+/dist/
 .eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
 *.egg
-MANIFEST
 
 # ==========================================
 # Testing & Code Quality
@@ -42,61 +27,43 @@ MANIFEST
 .mypy_cache/
 .coverage
 .coverage.*
+coverage.xml
 htmlcov/
-.tox/
-.nox/
-.hypothesis/
 
 # ==========================================
 # Environment Variables & Secrets
 # ==========================================
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.pem
 *.key
 
 # ==========================================
-# Data & Storage Artifacts
+# Runtime Data & Storage
 # ==========================================
-# Raw downloaded PDFs & parsed markdown
-data/raw_pdfs/*
-!data/raw_pdfs/.gitkeep
+# Runtime storage (app.db, tmp/, uploads/, lightrag/)
+/data/
 
-data/parsed_md/*
-!data/parsed_md/.gitkeep
-
-# Vector DB, LightRAG & Citation Graph persistence
-data/vector_db/*
-!data/vector_db/.gitkeep
-
-data/lightrag_storage/*
-!data/lightrag_storage/.gitkeep
-
-data/notebooks/
-data/notebooks_registry.json
-data/.notebooks_registry.lock
-
-data/qdrant_server_storage/
-
-data/citation_graph/*.json
-data/citation_graph/*.gpickle
-!data/citation_graph/.gitkeep
-
-# Downloaded HuggingFace/ONNX model weights cache
-data/models_cache/
-
-# Qdrant Docker Server storage volume
-
-# General database files
+# SQLite databases & sidecar files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # ==========================================
 # Logs & Temporary Files
 # ==========================================
 *.log
-logs/
+/logs/
 *.tmp
 *.temp
 *.bak
@@ -118,37 +85,16 @@ ehthumbs.db
 # Linux
 *~
 
-# Visual Studio Code
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
+# VS Code / JetBrains / Vim / Emacs
+.vscode/
 *.code-workspace
-
-# JetBrains (PyCharm, IntelliJ)
 .idea/
-
-# Vim / Emacs
 *.swp
 *.swo
 *#
 .#*
 
-# Archive & Backup files
-*.zip
-*.tar.gz
-*.tgz
-mininotebook.zip
-BAO_CAO_DANH_GIA_MA_NGUON.md
-
 # ==========================================
-# Node.js (if any frontend tooling used)
+# Local-only Repository Files
 # ==========================================
-node_modules/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# Local GitHub Ruleset JSON exports
-github-rulesets/
+/github-rulesets/
