@@ -5,121 +5,100 @@
   </picture>
 </p>
 
-Ứng dụng **Graph RAG cá nhân** xây dựng trên **LightRAG (`lightrag-hku==1.5.8`)**, **Gemini API (`google-genai`)**, **FastAPI** và **SQLite** — chạy trực tiếp trên máy cá nhân tại `http://127.0.0.1:8000`.
+<p align="center">
+  <strong>Graph RAG cá nhân với LightRAG, Gemini API, FastAPI và SQLite — chạy gọn trên máy local, Docker hoặc Google Colab.</strong>
+</p>
 
-Xem đặc tả kiến trúc đầy đủ tại [docs/ARCHITECTURE_V2_SPEC.md](docs/ARCHITECTURE_V2_SPEC.md).
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.13+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python 3.13+" />
+  <img src="https://img.shields.io/badge/FastAPI-0.115+-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/LightRAG-Graph--RAG-6D28D9?style=for-the-badge" alt="LightRAG" />
+  <img src="https://img.shields.io/badge/Gemini-API-4285F4?style=for-the-badge&logo=googlegemini&logoColor=white" alt="Gemini API" />
+  <img src="https://img.shields.io/badge/SQLite-Local-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite" />
+  <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker" />
+  <a href="https://colab.research.google.com/github/nqaq2005/MiniNotebook/blob/main/notebooks/MiniNotebook_Colab.ipynb">
+    <img src="https://img.shields.io/badge/Colab-Open%20in%20Colab-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white" alt="Open in Colab" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License: MIT" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="#tính-năng-chính">Tính năng</a> ·
+  <a href="#bắt-đầu-nhanh">Bắt đầu nhanh</a> ·
+  <a href="#kiến-trúc">Kiến trúc</a> ·
+  <a href="#api-chính">API</a> ·
+  <a href="#phát-triển--kiểm-thử">Phát triển</a>
+</p>
 
 ## Tính năng chính
 
-- **Nạp tài liệu theo mục (`.pdf`, `.md`, `.txt`, ≤ 50 MB/tệp)**:
-  - Hỗ trợ PDF có lớp chữ (tự từ chối PDF scan nếu trung bình `< 50` ký tự/trang).
-  - Chuẩn hóa **NFC**, tách mục tôn trọng code fence, lặp header bảng dài và gắn **Contextual Prefix** `[Doc: ... | Section: ... | p.X]`.
-  - Chống trùng **SHA-256** (`200 skipped`), chặn trùng tên tệp (`409` — xóa bản cũ trước khi nạp lại), tự rollback bản dở trong LightRAG khi gặp lỗi.
-- **Đồ thị tri thức + Vector theo từng notebook**:
-  - Mỗi notebook tương ứng một workspace độc lập tại `data/lightrag/<notebook_id>/`.
-  - Chỉ `src/mininotebook/rag/engine.py` import `lightrag`.
-- **So sánh trực tiếp `mix` vs `naive`**:
-  - `mix` (mặc định): truy xuất đồ thị tri thức (thực thể + quan hệ) kết hợp vector.
-  - `naive`: chỉ vector để làm mốc đối chiếu.
-- **Hỏi đáp SSE có trích dẫn & kiểm soát ảo giác**:
-  - Tự viết lại câu hỏi độc lập theo lịch sử chat (`HISTORY_TURNS`).
-  - Trả lời theo luồng SSE (`status`, `sources`, `token`, `done`, `error`) kèm thẻ `[S1]`, `[S2]` trỏ đúng tệp gốc, mục và trang.
-  - Hiện danh sách **thực thể** và **quan hệ** đã dùng trong panel bên phải.
-  - Từ chối ngay khi notebook rỗng, không có chunk phù hợp hoặc LLM trả `NOT_FOUND` (giữ bộ đệm đầu luồng để không lộ token).
+- **Nạp tài liệu theo mục (`.pdf` có lớp chữ, `.md`, `.txt`, ≤ 50 MB):** chuẩn hóa NFC, chunk theo mục kèm ngữ cảnh (`Contextual Prefix`), chống trùng SHA-256 và tự rollback khi lỗi.
+- **Cô lập dữ liệu theo notebook:** mỗi notebook có workspace LightRAG (đồ thị + vector) và bản ghi SQLite riêng; duyệt đồ thị thực thể/quan hệ ngay sau khi nạp.
+- **So sánh chế độ truy xuất:** chuyển đổi trực tiếp giữa `mix` (Đồ thị + Vector) và `naive` (chỉ Vector).
+- **Hỏi đáp SSE kiểm soát ảo giác:** tự viết lại câu hỏi theo ngữ cảnh, trích dẫn `[S#]` trỏ đúng tệp/mục/trang và từ chối ngay khi nguồn không đủ (`NOT_FOUND`).
+- **Web UI tĩnh tối giản (không CDN):** giao diện sáng/tối, chọn model trả lời và nhập/ghi đè `GEMINI_API_KEY` trực tiếp cho phiên chạy.
 
-## Kiến trúc hệ thống
+## Bắt đầu nhanh
 
-![MiniNotebook — System Architecture](docs/diagrams/system_architecture.svg)
+### Google Colab (CPU miễn phí)
 
-Chiều phụ thuộc: `api/` → `rag/` → `ingestion/`, `models/`, `storage/`. Ba gói dưới chỉ phụ thuộc `config.py` và `schemas.py`; `api/` chỉ **đọc** thẳng `storage/` cho thao tác liệt kê đơn giản, mọi thao tác **ghi** đi qua `rag/`.
+Mở [notebooks/MiniNotebook_Colab.ipynb](notebooks/MiniNotebook_Colab.ipynb) — notebook tự clone repo từ nhánh `main`, cài phụ thuộc và chạy `uvicorn` trực tiếp trong Colab. Đặt `GEMINI_API_KEY` qua **Colab Secrets** hoặc nhập ngay trên Web UI.
 
-## Cài đặt và khởi chạy local
-
-**Yêu cầu:** Python 3.13+ và API key Google AI Studio (`GEMINI_API_KEY`).
+### Docker Compose
 
 ```bash
-# 1. Tạo và kích hoạt môi trường ảo
-python3 -m venv .venv
-source .venv/bin/activate
+cp .env.example .env          # tùy chọn; có thể bỏ qua và nhập API key trên UI
+docker compose up -d --build  # mặc định bind tại http://127.0.0.1:8000
+```
 
-# 2. Cài đặt phụ thuộc
+Dữ liệu runtime (SQLite, uploads, đồ thị LightRAG) lưu bền vững trong volume `mininotebook_data` (`/app/data`).
+
+### Python cục bộ (3.13+)
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 pip install -e ".[dev]"
-
-# 3. Tạo tệp cấu hình từ mẫu và điền GEMINI_API_KEY
-cp .env.example .env
-```
-
-> **Lưu ý:**
-> - **Quyền riêng tư:** Gói miễn phí của Google AI Studio có thể sử dụng dữ liệu để cải thiện sản phẩm. Không nạp tài liệu nhạy cảm bằng API key miễn phí.
-> - **Chi phí & hạn mức:** Nạp tài liệu gọi LLM cho từng chunk; mỗi câu hỏi `mix` gọi LLM tách từ khóa trước khi trả lời. Giá trị mặc định `LLM_MAX_ASYNC=1`, `ENTITY_EXTRACT_MAX_GLEANING=0` giúp hạn chế lỗi `429`.
-
-### Chạy thử nhanh qua CLI (`try.py`)
-
-```bash
-python try.py --reset
-# Tùy chọn đổi model chat nếu model mặc định tạm quá tải:
-python try.py --chat-model gemini-3.5-flash-lite
-```
-
-### Khởi chạy Web UI (1 tiến trình)
-
-```bash
+cp .env.example .env          # điền GEMINI_API_KEY (hoặc nhập trên UI)
 uvicorn mininotebook.api.server:app --host 127.0.0.1 --port 8000
 ```
 
-Sau đó mở trình duyệt tại <http://127.0.0.1:8000> (tài liệu OpenAPI: <http://127.0.0.1:8000/docs>).
+Truy cập Web UI tại <http://127.0.0.1:8000> · OpenAPI tại <http://127.0.0.1:8000/docs>.
+
+> [!NOTE]
+> Tham khảo toàn bộ biến cấu hình trong [.env.example](.env.example). Gói miễn phí Google AI Studio có thể sử dụng dữ liệu để cải thiện dịch vụ — không nạp tài liệu nhạy cảm; mặc định `LLM_MAX_ASYNC=1` và `ENTITY_EXTRACT_MAX_GLEANING=0` giúp hạn chế lỗi `429`.
+
+## Kiến trúc
+
+![MiniNotebook — System Architecture](docs/diagrams/system_architecture.svg)
+
+Chiều phụ thuộc: `api/` → `rag/` → `ingestion/`, `models/`, `storage/`. Duy nhất `src/mininotebook/rag/engine.py` import `lightrag`. Xem đặc tả chi tiết tại [docs/ARCHITECTURE_V2_SPEC.md](docs/ARCHITECTURE_V2_SPEC.md).
 
 ## API chính
 
-| Endpoint | Chức năng |
+| Endpoint | Mô tả |
 | :--- | :--- |
-| `GET /healthz` | Trạng thái server và tên model đang cấu hình (không lộ API key) |
-| `GET /api/notebooks` | Liệt kê notebook kèm số lượng tài liệu |
-| `POST /api/notebooks` | Tạo notebook mới (tự sinh slug từ tên tiếng Việt nếu bỏ trống `notebook_id`) |
-| `DELETE /api/notebooks/{id}` | Xóa notebook, workspace LightRAG, tệp uploads và cascade SQLite |
-| `GET /api/notebooks/{id}/documents` | Liệt kê tài liệu trong notebook |
-| `POST /api/notebooks/{id}/documents` | Upload đồng bộ (`201` mới, `200 skipped` trùng SHA-256, `409` trùng tên, `400`/`413` lỗi đầu vào) |
-| `DELETE /api/notebooks/{id}/documents/{doc_id}` | Xóa khỏi LightRAG trước rồi mới xóa SQLite và tệp vật lý |
-| `POST /api/notebooks/{id}/ask/stream` | `{question, mode?}` — SSE `status`, `sources`, `token`, `done`, `error` |
-| `GET /api/notebooks/{id}/history` | Lấy lịch sử hội thoại của notebook |
-| `DELETE /api/notebooks/{id}/history` | Xóa lịch sử hội thoại của notebook |
+| `GET /healthz` | Trạng thái server, model và nguồn API key (không lộ khóa gốc) |
+| `GET / PUT / DELETE /api/settings/api-key` | Xem, ghi đè tạm trong RAM hoặc khôi phục `GEMINI_API_KEY` từ `.env` |
+| `GET / POST / DELETE /api/notebooks` | Liệt kê, tạo (tự sinh slug tiếng Việt) và xóa notebook (`/{id}`) |
+| `GET /api/notebooks/{id}/graph` | Lấy đồ thị thực thể & quan hệ toàn notebook |
+| `GET / POST / DELETE /api/notebooks/{id}/documents` | Liệt kê, upload đồng bộ (`201` / `200 skipped` / `409`) và xóa tài liệu (`/{doc_id}`) |
+| `POST /api/notebooks/{id}/ask/stream` | Hỏi đáp qua SSE (`status`, `sources`, `token`, `done`, `error`) |
+| `GET / DELETE /api/notebooks/{id}/history` | Đọc và xóa lịch sử hội thoại |
 
-## Cấu trúc thư mục
+## Phát triển & Kiểm thử
 
-```text
-MiniNotebook/
-├── pyproject.toml / requirements.txt / .env.example
-├── try.py                          # Thử nghiệm đầu-cuối, so naive với mix
-├── docs/
-│   ├── ARCHITECTURE_V2_SPEC.md
-│   └── diagrams/
-├── src/mininotebook/
-│   ├── config.py                   # Settings (Pydantic BaseSettings)
-│   ├── schemas.py                  # Schema dữ liệu & chuẩn hóa NFC
-│   ├── ingestion/                  # Markdown/TXT, PDF (PyMuPDF4LLM), SectionAwareChunker
-│   ├── models/                     # Gemini LLM & Embedding (không dùng gemini_embed sẵn)
-│   ├── storage/                    # SQLite (aiosqlite): notebooks, documents, chat_turns
-│   ├── rag/                        # engine.py (duy nhất import lightrag), ingest, query, citations
-│   └── api/                        # FastAPI server & REST/SSE routes
-├── web/                            # Giao diện tĩnh HTML/CSS/ES Modules thuần (không CDN)
-├── tests/                          # Unit & API tests chạy hoàn toàn offline
-└── data/                           # Tự tạo, không commit (app.db, tmp/, uploads/, lightrag/)
-```
-
-## Kiểm thử
-
-Toàn bộ bộ kiểm thử chạy **100% offline** bằng model và tokenizer giả:
+Toàn bộ bộ test chạy **100% offline** bằng model và tokenizer giả:
 
 ```bash
-# Python unit & API tests
-pytest -v
-
-# Lint Python
+pytest -q
 ruff check src tests try.py
-
-# Kiểm tra cú pháp JavaScript ES Modules
 node --check web/static/js/api.js web/static/js/documents.js web/static/js/chat.js web/static/js/app.js
+
+# Chạy thử CLI so sánh naive vs mix (cần GEMINI_API_KEY)
+python try.py --reset
 ```
 
 ## Giấy phép
