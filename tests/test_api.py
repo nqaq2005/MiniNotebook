@@ -139,11 +139,13 @@ def test_healthz_static_assets_and_startup_tmp_cleanup(tmp_path: Path) -> None:
         index = client.get("/")
         assert index.status_code == 200
         assert "MiniNotebook v2" in index.text
+        assert index.headers.get("cache-control") == "no-cache"
 
         css = client.get("/static/css/styles.css")
         assert css.status_code == 200
         js = client.get("/static/js/app.js")
         assert js.status_code == 200
+        assert js.headers.get("cache-control") == "no-cache"
 
 
 def test_notebooks_api_crud_slug_and_errors(tmp_path: Path) -> None:
@@ -569,3 +571,50 @@ def test_gemini_retry_delay_parsing_daily_fast_fail_and_429_api_response(
         )
         assert resp.status_code == 429
         assert "429" in resp.json()["detail"]
+
+
+def test_notebook_graph_api_empty_populated_and_errors(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings=settings, engine=_make_engine(settings))
+    with TestClient(app) as client:
+        assert client.get("/api/notebooks/khong_ton_tai/graph").status_code == 404
+        assert client.get("/api/notebooks/INVALID_ID/graph").status_code == 400
+
+        assert (
+            client.post("/api/notebooks", json={"notebook_id": "graph_api_nb", "name": "Graph API"}).status_code
+            == 201
+        )
+        empty = client.get("/api/notebooks/graph_api_nb/graph")
+        assert empty.status_code == 200
+        assert empty.json() == {
+            "notebook_id": "graph_api_nb",
+            "entities": [],
+            "relationships": [],
+            "total_entities": 0,
+            "total_relationships": 0,
+            "truncated": False,
+        }
+
+        doc_content = (
+            "# Kiến trúc Hải Đăng\n\n"
+            "Hệ thống Hải Đăng đặt tại trung tâm dữ liệu Đà Nẵng và dùng PostgreSQL.\n"
+        ).encode()
+        upload = client.post(
+            "/api/notebooks/graph_api_nb/documents",
+            files={"file": ("kien_truc.md", doc_content, "text/markdown")},
+        )
+        assert upload.status_code == 201
+
+        full = client.get("/api/notebooks/graph_api_nb/graph")
+        assert full.status_code == 200
+        payload = full.json()
+        assert payload["total_entities"] >= 1
+        assert payload["total_relationships"] >= 1
+        assert len(payload["entities"]) == payload["total_entities"]
+        assert len(payload["relationships"]) == payload["total_relationships"]
+
+        limited = client.get("/api/notebooks/graph_api_nb/graph?limit=1")
+        assert limited.status_code == 200
+        limited_payload = limited.json()
+        assert len(limited_payload["entities"]) == 1
+        assert len(limited_payload["relationships"]) <= 1

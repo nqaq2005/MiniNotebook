@@ -6,10 +6,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from google.genai import errors as genai_errors
 
@@ -36,6 +37,15 @@ from mininotebook.storage import (
 
 DEFAULT_WEB_DIR = Path(__file__).resolve().parents[3] / "web"
 APP_VERSION = "2.0.0"
+
+
+class _RevalidatingStaticFiles(StaticFiles):
+    """Buộc trình duyệt revalidate static assets để tránh lệch cache ES modules khi cập nhật."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 @dataclass(slots=True)
@@ -192,13 +202,21 @@ def create_app(
     index_file = effective_web_dir / "index.html"
 
     if static_dir.is_dir():
-        application.mount("/static", StaticFiles(directory=static_dir), name="static")
+        application.mount(
+            "/static",
+            _RevalidatingStaticFiles(directory=static_dir),
+            name="static",
+        )
 
     if index_file.is_file():
 
         @application.get("/", include_in_schema=False)
         async def serve_index() -> FileResponse:
-            return FileResponse(index_file, media_type="text/html")
+            return FileResponse(
+                index_file,
+                media_type="text/html",
+                headers={"Cache-Control": "no-cache"},
+            )
 
     return application
 

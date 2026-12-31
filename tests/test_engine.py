@@ -338,3 +338,41 @@ async def test_engine_batches_large_pdf_embeddings_under_rpm_budget(tmp_path: Pa
         assert embed_http_calls <= 12
     finally:
         await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_get_notebook_graph_empty_and_populated(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    engine = LightRAGEngine(
+        settings,
+        llm_func=_fake_llm_func,
+        embed_func=_fake_embed_func,
+        tokenizer=SimpleCharTokenizer(),
+    )
+    try:
+        empty = await engine.get_notebook_graph("empty_graph_nb")
+        assert empty.notebook_id == "empty_graph_nb"
+        assert empty.entities == []
+        assert empty.relationships == []
+        assert empty.total_entities == 0
+        assert empty.total_relationships == 0
+        assert empty.truncated is False
+        assert not (settings.lightrag_dir / "empty_graph_nb").exists()
+
+        await engine.insert_chunks("graph_nb", "doc_1", "doc_1.md", _sample_chunks())
+        full = await engine.get_notebook_graph("graph_nb")
+        assert full.total_entities == 3
+        assert full.total_relationships == 2
+        assert full.truncated is False
+        assert full.entities[0].name == "Hệ thống Hải Đăng"
+        assert {e.name for e in full.entities} == {"Hệ thống Hải Đăng", "Đà Nẵng", "PostgreSQL"}
+        assert len(full.relationships) == 2
+
+        limited = await engine.get_notebook_graph("graph_nb", limit=1)
+        assert len(limited.entities) == 1
+        assert len(limited.relationships) == 1
+        assert limited.total_entities == 3
+        assert limited.total_relationships == 2
+        assert limited.truncated is True
+    finally:
+        await engine.close()

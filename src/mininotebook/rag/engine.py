@@ -24,6 +24,7 @@ from mininotebook.schemas import (
     CHUNK_DELIMITER,
     DocumentChunk,
     EntityItem,
+    NotebookGraphData,
     QueryMode,
     RelationItem,
     RetrievalData,
@@ -76,6 +77,28 @@ def _status_str(raw_status: Any) -> str:
     if raw_status is None:
         return ""
     return str(raw_status.value if hasattr(raw_status, "value") else raw_status)
+
+
+def _clean_graph_field(value: Any, *, sep: str = "\n") -> str:
+    """Tách chuỗi ghép <SEP> của LightRAG, bỏ trùng và giữ nguyên thứ tự."""
+    raw = str(value or "")
+    if not raw:
+        return ""
+    seen: set[str] = set()
+    parts: list[str] = []
+    for seg in raw.split("<SEP>"):
+        cleaned = seg.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    return sep.join(parts)
+
+
+def _safe_weight(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 1.0
 
 
 class LightRAGEngine:
@@ -266,6 +289,86 @@ class LightRAGEngine:
             entities=entities,
             relationships=relationships,
             chunks=chunks,
+        )
+
+    async def get_notebook_graph(
+        self,
+        notebook_id: str,
+        *,
+        limit: int = 150,
+    ) -> NotebookGraphData:
+        """Đọc đồ thị tri thức toàn bộ notebook trực tiếp từ storage LightRAG (không tạo workspace rỗng)."""
+        validate_notebook_id(notebook_id)
+        capped_limit = max(1, min(int(limit), 500))
+        graph_file = (
+            self.settings.lightrag_dir / notebook_id / "graph_chunk_entity_relation.graphml"
+        )
+        if notebook_id not in self._instances and not graph_file.exists():
+            return NotebookGraphData(notebook_id=notebook_id)
+
+        rag = await self.get_or_create(notebook_id)
+        raw_nodes = await rag.chunk_entity_relation_graph.get_all_nodes()
+        raw_edges = await rag.chunk_entity_relation_graph.get_all_edges()
+
+        degree: dict[str, int] = {}
+        relationships: list[RelationItem] = []
+        for edge in raw_edges or []:
+            if not isinstance(edge, dict):
+                continue
+            src = str(edge.get("source") or edge.get("src_id") or "").strip()
+            tgt = str(edge.get("target") or edge.get("tgt_id") or "").strip()
+            if not src and not tgt:
+                continue
+            if src:
+                degree[src] = degree.get(src, 0) + 1
+            if tgt:
+                degree[tgt] = degree.get(tgt, 0) + 1
+            relationships.append(
+                RelationItem(
+                    source=src,
+                    target=tgt,
+                    description=_clean_graph_field(edge.get("description"), sep="\n"),
+                    keywords=_clean_graph_field(edge.get("keywords"), sep=", "),
+                    weight=_safe_weight(edge.get("weight", 1.0)),
+                    file_path=_clean_graph_field(edge.get("file_path"), sep=", "),
+                )
+            )
+
+        entities: list[EntityItem] = []
+        for node in raw_nodes or []:
+            if not isinstance(node, dict):
+                continue
+            name = str(node.get("id") or node.get("entity_id") or "").strip()
+            if not name:
+                continue
+            entities.append(
+                EntityItem(
+                    name=name,
+                    entity_type=str(node.get("entity_type") or "UNKNOWN").strip() or "UNKNOWN",
+                    description=_clean_graph_field(node.get("description"), sep="\n"),
+                    file_path=_clean_graph_field(node.get("file_path"), sep=", "),
+                )
+            )
+
+        entities.sort(key=lambda e: (-degree.get(e.name, 0), e.name.lower()))
+        relationships.sort(
+            key=lambda r: (
+                -r.weight,
+                -(degree.get(r.source, 0) + degree.get(r.target, 0)),
+                r.source.lower(),
+                r.target.lower(),
+            )
+        )
+
+        total_entities = len(entities)
+        total_relationships = len(relationships)
+        return NotebookGraphData(
+            notebook_id=notebook_id,
+            entities=entities[:capped_limit],
+            relationships=relationships[:capped_limit],
+            total_entities=total_entities,
+            total_relationships=total_relationships,
+            truncated=(total_entities > capped_limit or total_relationships > capped_limit),
         )
 
     async def delete_document(

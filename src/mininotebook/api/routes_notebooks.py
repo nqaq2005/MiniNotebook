@@ -6,11 +6,12 @@ import re
 import unicodedata
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from mininotebook.api.server import AppContainer, get_container
-from mininotebook.schemas import NotebookRecord
+from mininotebook.schemas import NotebookGraphData, NotebookRecord, validate_notebook_id
+from mininotebook.storage import NotebookNotFoundError
 
 router = APIRouter()
 
@@ -69,3 +70,15 @@ async def delete_notebook(
 ) -> dict[str, object]:
     await container.ingest_service.delete_notebook(notebook_id)
     return {"deleted": True, "notebook_id": notebook_id}
+
+
+@router.get("/{notebook_id}/graph", response_model=NotebookGraphData)
+async def get_notebook_graph(
+    notebook_id: str,
+    container: Annotated[AppContainer, Depends(get_container)],
+    limit: Annotated[int, Query(ge=1, le=500)] = 150,
+) -> NotebookGraphData:
+    validate_notebook_id(notebook_id)
+    if not await container.notebook_repo.exists(notebook_id):
+        raise NotebookNotFoundError(f"Không tìm thấy notebook {notebook_id!r}.")
+    return await container.engine.get_notebook_graph(notebook_id, limit=limit)

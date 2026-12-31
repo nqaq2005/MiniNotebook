@@ -133,6 +133,17 @@ class GraphContext(BaseModel):
     relationships: list[RelationItem] = Field(default_factory=list)
 
 
+class NotebookGraphData(BaseModel):
+    """Đồ thị tri thức tổng quan của toàn bộ một notebook."""
+
+    notebook_id: str
+    entities: list[EntityItem] = Field(default_factory=list)
+    relationships: list[RelationItem] = Field(default_factory=list)
+    total_entities: int = 0
+    total_relationships: int = 0
+    truncated: bool = False
+
+
 class ChatHistoryTurn(BaseModel):
     """Một lượt hỏi-đáp trước đó trong lịch sử chat."""
 
