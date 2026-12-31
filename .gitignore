@@ -1,38 +1,23 @@
 # ==========================================
-# Python & Environment
+# Python & Virtual Environments
 # ==========================================
-.venv/
 .venv*/
 venv/
 env/
 ENV/
-env.bak/
-venv.bak/
 
-# Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / native files
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 
-# Distribution / packaging
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
+# Packaging / build artifacts
+/build/
+/dist/
 .eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
 *.egg
-MANIFEST
 
 # ==========================================
 # Testing & Code Quality
@@ -42,39 +27,43 @@ MANIFEST
 .mypy_cache/
 .coverage
 .coverage.*
+coverage.xml
 htmlcov/
-.tox/
-.nox/
-.hypothesis/
 
 # ==========================================
 # Environment Variables & Secrets
 # ==========================================
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.pem
 *.key
 
 # ==========================================
-# Data & Storage Artifacts
+# Runtime Data & Storage
 # ==========================================
-# v2 runtime storage (app.db, tmp/, uploads/, lightrag/)
-data/
+# Runtime storage (app.db, tmp/, uploads/, lightrag/)
+/data/
 
-# General SQLite database files (+ WAL / SHM sidecars)
+# SQLite databases & sidecar files
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-journal
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 
 # ==========================================
 # Logs & Temporary Files
 # ==========================================
 *.log
-logs/
+/logs/
 *.tmp
 *.temp
 *.bak
@@ -96,37 +85,16 @@ ehthumbs.db
 # Linux
 *~
 
-# Visual Studio Code
-.vscode/*
-!.vscode/settings.json
-!.vscode/tasks.json
-!.vscode/launch.json
-!.vscode/extensions.json
+# VS Code / JetBrains / Vim / Emacs
+.vscode/
 *.code-workspace
-
-# JetBrains (PyCharm, IntelliJ)
 .idea/
-
-# Vim / Emacs
 *.swp
 *.swo
 *#
 .#*
 
-# Local repository settings / non-project files
-github-rulesets/
-
-# Archive & Backup files
-*.zip
-*.tar.gz
-*.tgz
-mininotebook.zip
-BAO_CAO_DANH_GIA_MA_NGUON.md
-
 # ==========================================
-# Node.js (if any frontend tooling used)
+# Local-only Repository Files
 # ==========================================
-node_modules/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
+/github-rulesets/
