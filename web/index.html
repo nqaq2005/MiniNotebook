@@ -4,20 +4,100 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>MiniNotebook v2 — Graph RAG</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem("mininotebook.theme");
+          const prefersDark =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          const theme = saved === "dark" || saved === "light" ? saved : prefersDark ? "dark" : "light";
+          document.documentElement.dataset.theme = theme;
+        } catch {
+          document.documentElement.dataset.theme = "light";
+        }
+      })();
+    </script>
     <link rel="stylesheet" href="/static/css/styles.css" />
   </head>
   <body>
-    <header class="app-header">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">MN</span>
-        <div>
-          <h1 class="brand-title">MiniNotebook v2</h1>
-          <p class="brand-subtitle">Graph RAG cá nhân • LightRAG &amp; Gemini API</p>
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" aria-label="MiniNotebook">
+          <span class="brand-logo" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+              <circle cx="11" cy="9" r="1.5" fill="currentColor" stroke="none" />
+              <circle cx="15.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+              <path d="M12.2 9.8l2.1 1.4" stroke-width="1.5" />
+            </svg>
+          </span>
+          <span class="brand-wordmark">MiniNotebook</span>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true">/</span>
+
+        <div class="notebook-switcher">
+          <button
+            id="notebook-switcher-btn"
+            type="button"
+            class="switcher-btn"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-controls="notebook-popover"
+            title="Chuyển hoặc tạo notebook"
+          >
+            <span id="active-notebook-title" class="switcher-title">Chưa chọn notebook</span>
+            <span id="active-notebook-doc-count" class="switcher-meta hidden">0 nguồn</span>
+            <svg class="switcher-chevron" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+
+          <div id="notebook-popover" class="notebook-popover hidden" role="menu" aria-label="Danh sách notebook">
+            <div class="popover-header">
+              <span class="popover-title">Notebooks</span>
+              <button id="open-create-notebook-btn" type="button" class="btn btn-sm btn-tonal">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+                <span>Mới</span>
+              </button>
+            </div>
+            <ul id="notebook-list" class="notebook-list"></ul>
+          </div>
         </div>
       </div>
-      <div class="header-status">
-        <span id="health-meta" class="health-meta">Đang kiểm tra cấu hình…</span>
-        <span id="api-status-badge" class="status-badge status-neutral">Đang kết nối</span>
+
+      <div class="topbar-right">
+        <div id="api-status-badge" class="status-pill status-neutral" title="Đang kiểm tra kết nối server…">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="api-status-text">Đang kết nối</span>
+        </div>
+
+        <button
+          id="theme-toggle-btn"
+          type="button"
+          class="icon-btn-round"
+          aria-label="Chuyển giao diện sáng / tối"
+          title="Chuyển giao diện sáng / tối"
+        >
+          <svg id="theme-icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+          </svg>
+          <svg id="theme-icon-sun" class="hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4.5" />
+            <line x1="12" y1="2.5" x2="12" y2="5" />
+            <line x1="12" y1="19" x2="12" y2="21.5" />
+            <line x1="4.22" y1="4.22" x2="5.98" y2="5.98" />
+            <line x1="18.02" y1="18.02" x2="19.78" y2="19.78" />
+            <line x1="2.5" y1="12" x2="5" y2="12" />
+            <line x1="19" y1="12" x2="21.5" y2="12" />
+            <line x1="4.22" y1="19.78" x2="5.98" y2="18.02" />
+            <line x1="18.02" y1="5.98" x2="19.78" y2="4.22" />
+          </svg>
+        </button>
       </div>
     </header>
 
@@ -25,27 +105,334 @@
       Chưa cấu hình <code>GEMINI_API_KEY</code> trong tệp <code>.env</code>. Hãy điền khóa Google AI Studio và khởi động lại server trước khi nạp tài liệu hoặc hỏi đáp.
     </div>
 
-    <main class="workspace">
-      <aside id="sidebar" class="panel sidebar">
-        <section class="sidebar-section">
-          <div class="section-header">
-            <h2>Notebooks</h2>
-            <button id="toggle-create-notebook-btn" type="button" class="btn btn-sm btn-primary">
-              + Tạo mới
+    <main id="workspace" class="workspace">
+      <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+
+      <!-- Cột trái: Nguồn tài liệu -->
+      <aside id="sources-sidebar" class="pane sources-pane" aria-label="Nguồn tài liệu">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <h2 class="pane-title">Nguồn</h2>
+            <span id="sources-sidebar-count" class="count-badge">0</span>
+          </div>
+          <button
+            id="toggle-left-pane-btn"
+            type="button"
+            class="icon-btn-sm"
+            aria-label="Thu gọn cột nguồn"
+            title="Thu gọn cột nguồn"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <line x1="9" y1="4" x2="9" y2="20" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="pane-rail">
+          <button
+            id="expand-left-pane-btn"
+            type="button"
+            class="icon-btn-sm"
+            aria-label="Mở rộng cột nguồn"
+            title="Mở rộng cột nguồn"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <line x1="9" y1="4" x2="9" y2="20" />
+            </svg>
+          </button>
+          <button
+            id="rail-add-source-btn"
+            type="button"
+            class="rail-add-btn"
+            aria-label="Thêm nguồn tài liệu"
+            title="Thêm nguồn tài liệu"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+          </button>
+          <span id="rail-sources-count" class="rail-count" title="Số nguồn trong notebook">0</span>
+        </div>
+
+        <div class="pane-body sources-body">
+          <button id="open-upload-modal-btn" type="button" class="btn-add-source">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            <span>Thêm nguồn</span>
+          </button>
+
+          <div id="upload-status" class="upload-status hidden" aria-live="polite"></div>
+
+          <ul id="document-list" class="source-list" aria-label="Danh sách tài liệu"></ul>
+        </div>
+
+        <div id="sidebar-drop-overlay" class="drop-overlay hidden" aria-hidden="true">
+          <div class="drop-overlay-card">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <p>Thả tệp để nạp vào notebook</p>
+            <span>.pdf, .md, .txt</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Cột giữa: Trò chuyện -->
+      <section id="chat-pane" class="pane chat-pane" aria-label="Khung trò chuyện">
+        <div class="pane-header chat-header">
+          <div class="chat-header-left">
+            <button
+              id="mobile-sources-btn"
+              type="button"
+              class="mobile-chip-btn"
+              aria-label="Mở danh sách nguồn"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+              </svg>
+              <span>Nguồn</span>
+              <span id="mobile-sources-count" class="count-badge">0</span>
+            </button>
+            <h2 class="pane-title chat-pane-title">Trò chuyện</h2>
+          </div>
+
+          <div class="chat-controls">
+            <div class="mode-toggle" role="group" aria-label="Chế độ truy xuất">
+              <button
+                id="mode-mix-btn"
+                type="button"
+                class="mode-btn active"
+                data-mode="mix"
+                title="Mix: truy xuất kết hợp Đồ thị tri thức (thực thể + quan hệ) và Vector"
+              >
+                Mix
+              </button>
+              <button
+                id="mode-naive-btn"
+                type="button"
+                class="mode-btn"
+                data-mode="naive"
+                title="Naive: chỉ truy xuất Vector để đối chiếu"
+              >
+                Naive
+              </button>
+            </div>
+
+            <select
+              id="chat-model-select"
+              class="model-select hidden"
+              aria-label="Model trả lời"
+              title="Đổi model trả lời trực tiếp cho lượt hỏi tiếp theo"
+            ></select>
+
+            <button
+              id="clear-history-btn"
+              type="button"
+              class="icon-btn-sm"
+              aria-label="Xóa lịch sử hội thoại"
+              title="Xóa lịch sử hội thoại"
+              disabled
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6" />
+                <path d="M14 11v6" />
+                <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+              </svg>
+            </button>
+
+            <button
+              id="mobile-inspector-btn"
+              type="button"
+              class="mobile-chip-btn"
+              aria-label="Mở trích dẫn và đồ thị"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <circle cx="12" cy="16" r="0.6" fill="currentColor" />
+              </svg>
+              <span>Trích dẫn</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+        <form id="chat-form" class="composer-wrap">
+          <div id="stream-status" class="stream-status hidden" aria-live="polite"></div>
+
+          <div class="composer-pill">
+            <textarea
+              id="question-input"
+              class="question-input"
+              rows="1"
+              placeholder="Chọn hoặc tạo một notebook để bắt đầu…"
+              disabled
+            ></textarea>
+            <div class="composer-actions">
+              <span id="composer-source-count" class="composer-source-count">0 nguồn</span>
+              <button
+                id="send-btn"
+                type="submit"
+                class="composer-circle-btn btn-send"
+                aria-label="Gửi câu hỏi"
+                title="Gửi câu hỏi (Enter)"
+                disabled
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="12" y1="19" x2="12" y2="5" />
+                  <polyline points="5 12 12 5 19 12" />
+                </svg>
+              </button>
+              <button
+                id="stop-btn"
+                type="button"
+                class="composer-circle-btn btn-stop hidden"
+                aria-label="Dừng sinh câu trả lời"
+                title="Dừng sinh câu trả lời"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <rect x="4" y="4" width="16" height="16" rx="3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <p class="composer-hint">Enter để gửi · Shift+Enter xuống dòng</p>
+        </form>
+      </section>
+
+      <!-- Cột phải: Trích dẫn & Đồ thị -->
+      <aside id="inspector-pane" class="pane inspector-pane" aria-label="Trích dẫn và đồ thị">
+        <div class="pane-header">
+          <h2 class="pane-title">Trích dẫn &amp; Đồ thị</h2>
+          <button
+            id="toggle-right-pane-btn"
+            type="button"
+            class="icon-btn-sm"
+            aria-label="Thu gọn cột trích dẫn"
+            title="Thu gọn cột trích dẫn"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <line x1="15" y1="4" x2="15" y2="20" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="pane-rail">
+          <button
+            id="expand-right-pane-btn"
+            type="button"
+            class="icon-btn-sm"
+            aria-label="Mở rộng cột trích dẫn"
+            title="Mở rộng cột trích dẫn"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="3" />
+              <line x1="15" y1="4" x2="15" y2="20" />
+            </svg>
+          </button>
+          <button
+            id="rail-tab-sources-btn"
+            type="button"
+            class="rail-tab-btn"
+            aria-label="Xem nguồn trích dẫn"
+            title="Nguồn trích dẫn"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+              <polyline points="14 2 14 8 20 8" />
+              <line x1="8" y1="13" x2="16" y2="13" />
+              <line x1="8" y1="17" x2="13" y2="17" />
+            </svg>
+            <span id="rail-sources-badge" class="rail-badge">0</span>
+          </button>
+          <button
+            id="rail-tab-graph-btn"
+            type="button"
+            class="rail-tab-btn"
+            aria-label="Xem đồ thị tri thức"
+            title="Đồ thị tri thức"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="6" cy="18" r="2.5" />
+              <circle cx="18" cy="6" r="2.5" />
+              <circle cx="18" cy="18" r="2.5" />
+              <line x1="8" y1="16.5" x2="16" y2="7.5" />
+              <line x1="8.5" y1="18" x2="15.5" y2="18" />
+            </svg>
+            <span id="rail-graph-badge" class="rail-badge">0</span>
+          </button>
+        </div>
+
+        <div class="pane-body inspector-body">
+          <div class="inspector-tabs" role="tablist">
+            <button
+              id="tab-sources-btn"
+              type="button"
+              class="tab-btn active"
+              role="tab"
+              aria-selected="true"
+              aria-controls="sources-panel"
+            >
+              <span>Nguồn</span>
+              <span id="sources-count-badge" class="count-badge">0</span>
+            </button>
+            <button
+              id="tab-graph-btn"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="graph-panel"
+            >
+              <span>Đồ thị</span>
+              <span id="graph-count-badge" class="count-badge">0</span>
             </button>
           </div>
 
-          <form id="create-notebook-form" class="create-form hidden">
-            <label class="field-label" for="notebook-name-input">Tên notebook</label>
-            <input
-              id="notebook-name-input"
-              type="text"
-              class="input"
-              placeholder="Ví dụ: Đồ án Tốt nghiệp"
-              maxlength="120"
-              required
-            />
-            <label class="field-label" for="notebook-id-input">Mã ID (a-z, 0-9, -, _)</label>
+          <div id="sources-panel" class="inspector-panel" role="tabpanel" aria-labelledby="tab-sources-btn"></div>
+          <div id="graph-panel" class="inspector-panel hidden" role="tabpanel" aria-labelledby="tab-graph-btn"></div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Modal: Tạo notebook mới -->
+    <div id="create-notebook-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="create-nb-title">
+      <div class="modal-dialog modal-sm">
+        <div class="modal-header">
+          <h3 id="create-nb-title" class="modal-title">Tạo notebook mới</h3>
+          <button id="close-create-notebook-btn" type="button" class="icon-btn-sm" aria-label="Đóng">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <form id="create-notebook-form" class="modal-body">
+          <label class="field-label" for="notebook-name-input">Tên notebook</label>
+          <input
+            id="notebook-name-input"
+            type="text"
+            class="input"
+            placeholder="Ví dụ: Đồ án Tốt nghiệp"
+            maxlength="120"
+            required
+          />
+
+          <details class="advanced-field">
+            <summary>Tùy chỉnh mã ID (tùy chọn)</summary>
             <input
               id="notebook-id-input"
               type="text"
@@ -53,113 +440,55 @@
               placeholder="do-an-tot-nghiep"
               maxlength="64"
             />
-            <div class="form-actions">
-              <button type="submit" class="btn btn-sm btn-primary">Tạo</button>
-              <button id="cancel-create-notebook-btn" type="button" class="btn btn-sm btn-ghost">
-                Hủy
-              </button>
-            </div>
-          </form>
+            <p class="field-hint">Tự động sinh từ tên nếu bỏ trống. Chỉ dùng chữ thường không dấu, số, dấu gạch ngang và gạch dưới.</p>
+          </details>
 
-          <ul id="notebook-list" class="item-list" aria-label="Danh sách notebook"></ul>
-        </section>
-
-        <section class="sidebar-section sidebar-docs">
-          <div class="section-header">
-            <h2>Tài liệu</h2>
-            <span id="upload-hint" class="muted-text">.pdf, .md, .txt ≤ 50 MB</span>
+          <div class="modal-footer">
+            <button id="cancel-create-notebook-btn" type="button" class="btn btn-ghost">Hủy</button>
+            <button type="submit" class="btn btn-primary">Tạo notebook</button>
           </div>
+        </form>
+      </div>
+    </div>
 
-          <div id="upload-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Tải lên tài liệu">
+    <!-- Modal: Thêm nguồn tài liệu -->
+    <div id="upload-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h3 id="upload-modal-title" class="modal-title">Thêm nguồn tài liệu</h3>
+            <p class="modal-subtitle">Tài liệu sẽ được tách mục và lập chỉ mục đồ thị tri thức LightRAG.</p>
+          </div>
+          <button id="close-upload-modal-btn" type="button" class="icon-btn-sm" aria-label="Đóng">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div id="upload-dropzone" class="upload-dropzone" tabindex="0" role="region" aria-label="Vùng kéo thả tài liệu">
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </div>
             <p class="dropzone-title">Kéo thả tệp vào đây</p>
-            <p class="dropzone-sub">hoặc</p>
-            <button id="pick-file-btn" type="button" class="btn btn-sm btn-secondary">
-              Chọn tệp từ máy
-            </button>
+            <p id="upload-hint" class="dropzone-sub">Hỗ trợ .pdf, .md, .txt ≤ 50 MB</p>
+            <button id="pick-file-btn" type="button" class="btn btn-primary">Chọn tệp từ máy</button>
             <input id="file-input" type="file" accept=".pdf,.md,.txt" multiple hidden />
           </div>
 
-          <div id="upload-status" class="upload-status hidden" aria-live="polite"></div>
-
-          <ul id="document-list" class="item-list doc-list" aria-label="Danh sách tài liệu"></ul>
-        </section>
-      </aside>
-
-      <section id="chat-pane" class="panel chat-pane">
-        <div class="chat-toolbar">
-          <div class="active-notebook">
-            <h2 id="active-notebook-title">Chưa chọn notebook</h2>
-            <span id="active-notebook-id" class="notebook-id-pill hidden"></span>
-          </div>
-          <div class="toolbar-controls">
-            <div class="mode-toggle" role="group" aria-label="Chế độ truy xuất">
-              <button id="mode-mix-btn" type="button" class="mode-btn active" data-mode="mix">
-                Mix (Đồ thị + Vector)
-              </button>
-              <button id="mode-naive-btn" type="button" class="mode-btn" data-mode="naive">
-                Naive (Chỉ Vector)
-              </button>
-            </div>
-            <select
-              id="chat-model-select"
-              class="model-select"
-              aria-label="Model trả lời"
-              title="Đổi model trả lời trực tiếp cho lượt hỏi tiếp theo (không cần restart server)"
-            ></select>
-            <button id="clear-history-btn" type="button" class="btn btn-sm btn-ghost" disabled>
-              Xóa lịch sử
-            </button>
+          <div class="format-chips" aria-label="Định dạng hỗ trợ">
+            <span class="format-chip"><span class="file-dot dot-pdf"></span>PDF (có lớp chữ)</span>
+            <span class="format-chip"><span class="file-dot dot-md"></span>Markdown (.md)</span>
+            <span class="format-chip"><span class="file-dot dot-txt"></span>Văn bản (.txt)</span>
           </div>
         </div>
-
-        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
-
-        <form id="chat-form" class="chat-composer">
-          <div id="stream-status" class="stream-status hidden" aria-live="polite"></div>
-          <div class="composer-row">
-            <textarea
-              id="question-input"
-              class="question-input"
-              rows="2"
-              placeholder="Chọn hoặc tạo một notebook để bắt đầu hỏi đáp…"
-              disabled
-            ></textarea>
-            <button id="send-btn" type="submit" class="btn btn-primary send-btn" disabled>
-              Gửi
-            </button>
-          </div>
-          <p class="composer-hint">Enter để gửi • Shift+Enter xuống dòng</p>
-        </form>
-      </section>
-
-      <aside id="inspector-pane" class="panel inspector-pane">
-        <div class="inspector-tabs" role="tablist">
-          <button
-            id="tab-sources-btn"
-            type="button"
-            class="tab-btn active"
-            role="tab"
-            aria-selected="true"
-            aria-controls="sources-panel"
-          >
-            Nguồn [S#] <span id="sources-count-badge" class="count-badge">0</span>
-          </button>
-          <button
-            id="tab-graph-btn"
-            type="button"
-            class="tab-btn"
-            role="tab"
-            aria-selected="false"
-            aria-controls="graph-panel"
-          >
-            Đồ thị <span id="graph-count-badge" class="count-badge">0</span>
-          </button>
-        </div>
-
-        <div id="sources-panel" class="inspector-panel" role="tabpanel" aria-labelledby="tab-sources-btn"></div>
-        <div id="graph-panel" class="inspector-panel hidden" role="tabpanel" aria-labelledby="tab-graph-btn"></div>
-      </aside>
-    </main>
+      </div>
+    </div>
 
     <div id="toast-container" class="toast-container" aria-live="polite"></div>
 

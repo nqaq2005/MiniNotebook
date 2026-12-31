@@ -92,6 +92,12 @@ export function deleteNotebook(notebookId) {
   });
 }
 
+export function getNotebookGraph(notebookId, limit = 150) {
+  return requestJson(
+    `/api/notebooks/${encodeURIComponent(notebookId)}/graph?limit=${encodeURIComponent(limit)}`,
+  );
+}
+
 export function listDocuments(notebookId) {
   return requestJson(`/api/notebooks/${encodeURIComponent(notebookId)}/documents`);
 }
