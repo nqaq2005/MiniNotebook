@@ -1,5 +1,5 @@
 /**
- * Client gọi REST + SSE cho MiniNotebook v2 và các hàm tiện ích an toàn HTML.
+ * Client gọi REST + SSE cho MiniNotebook và các hàm tiện ích an toàn HTML.
  */
 
 export class ApiError extends Error {

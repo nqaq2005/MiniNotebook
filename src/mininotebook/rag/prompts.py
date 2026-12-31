@@ -30,7 +30,7 @@ REWRITE_SYSTEM_PROMPT = (
     "không giải thích và không tự trả lời."
 )
 
-ANSWER_SYSTEM_PROMPT = """Bạn là trợ lý hỏi đáp tài liệu nghiêm ngặt của MiniNotebook v2.
+ANSWER_SYSTEM_PROMPT = """Bạn là trợ lý hỏi đáp tài liệu nghiêm ngặt của MiniNotebook.
 Hãy tuân thủ tuyệt đối các quy tắc sau:
 1. Các đoạn trong phần NGUỒN TÀI LIỆU ([S1], [S2], ...) chính là nội dung trích từ sổ tay (notebook) hiện tại của người dùng. Chỉ trả lời dựa trên phần NGUỒN TÀI LIỆU này; phần BỐI CẢNH ĐỒ THỊ TRI THỨC chỉ giúp bạn hiểu liên kết giữa các thực thể. Nếu người dùng yêu cầu tóm tắt hoặc hỏi tổng quan về sổ tay / notebook / các tài liệu đã nạp, hãy tổng hợp trực tiếp từ các NGUỒN TÀI LIỆU đang có kèm trích dẫn [S#].
 2. Không sử dụng kiến thức bên ngoài tài liệu để suy đoán hoặc bổ sung sự kiện không có trong NGUỒN TÀI LIỆU.

@@ -30,8 +30,8 @@ const COPY_ICON_SVG =
 const ARROW_RIGHT_SVG =
   '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" /></svg>';
 
-const BOOK_ICON_SVG =
-  '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>';
+const HERO_BRAND_MARK_HTML =
+  '<img src="/static/img/logo-mark.svg" alt="MiniNotebook" width="56" height="56" class="hero-brand-mark" />';
 
 function formatInlineMarkdown(escapedLine) {
   return escapedLine
@@ -460,7 +460,7 @@ export function createChatController({
     if (!state.activeNotebookId) {
       container.innerHTML = `
         <div class="hero-state">
-          <div class="hero-icon">${BOOK_ICON_SVG}</div>
+          ${HERO_BRAND_MARK_HTML}
           <h3 class="hero-title">Chào mừng đến MiniNotebook</h3>
           <p class="hero-subtitle">Không gian nghiên cứu cá nhân dựa trên đồ thị tri thức LightRAG và Gemini API. Mọi câu trả lời đều đi kèm trích dẫn rõ ràng.</p>
           <button type="button" class="btn btn-primary" data-action="create-notebook">+ Tạo notebook đầu tiên</button>
@@ -473,7 +473,7 @@ export function createChatController({
       if (!state.documents.length) {
         container.innerHTML = `
           <div class="hero-state">
-            <div class="hero-icon">${BOOK_ICON_SVG}</div>
+            ${HERO_BRAND_MARK_HTML}
             <h3 class="hero-title">${escapeHtml(state.activeNotebook?.name || "Notebook mới")}</h3>
             <p class="hero-subtitle">Thêm tài liệu PDF, Markdown hoặc TXT để bắt đầu đặt câu hỏi và khám phá đồ thị tri thức.</p>
             <button type="button" class="btn btn-primary" data-action="add-source">+ Thêm tài liệu đầu tiên</button>

@@ -1,4 +1,4 @@
-"""FastAPI server chính của MiniNotebook v2 (1 tiến trình, chạy local)."""
+"""FastAPI server chính của MiniNotebook (1 tiến trình, chạy local)."""
 
 from __future__ import annotations
 
@@ -119,7 +119,7 @@ def create_app(
             await db.close()
 
     application = FastAPI(
-        title="MiniNotebook v2",
+        title="MiniNotebook",
         version=APP_VERSION,
         description="Graph RAG cá nhân với LightRAG và Gemini API",
         lifespan=lifespan,

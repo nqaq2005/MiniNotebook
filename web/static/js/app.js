@@ -1,5 +1,5 @@
 /**
- * Điểm khởi chạy Web UI MiniNotebook v2 (kết nối theme, panel collapse, popover, /healthz,
+ * Điểm khởi chạy Web UI MiniNotebook (kết nối theme, panel collapse, popover, /healthz,
  * documents.js và chat.js).
  */
 

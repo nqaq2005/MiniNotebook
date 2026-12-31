@@ -138,7 +138,7 @@ def test_healthz_static_assets_and_startup_tmp_cleanup(tmp_path: Path) -> None:
 
         index = client.get("/")
         assert index.status_code == 200
-        assert "MiniNotebook v2" in index.text
+        assert "<title>MiniNotebook</title>" in index.text
         assert index.headers.get("cache-control") == "no-cache"
 
         css = client.get("/static/css/styles.css")
@@ -146,6 +146,11 @@ def test_healthz_static_assets_and_startup_tmp_cleanup(tmp_path: Path) -> None:
         js = client.get("/static/js/app.js")
         assert js.status_code == 200
         assert js.headers.get("cache-control") == "no-cache"
+
+        favicon = client.get("/static/img/favicon.svg")
+        assert favicon.status_code == 200
+        logo_mark = client.get("/static/img/logo-mark.svg")
+        assert logo_mark.status_code == 200
 
 
 def test_notebooks_api_crud_slug_and_errors(tmp_path: Path) -> None:

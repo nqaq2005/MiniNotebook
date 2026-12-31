@@ -3,7 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MiniNotebook v2 — Graph RAG</title>
+    <meta name="application-name" content="MiniNotebook" />
+    <meta name="theme-color" content="#3a5bd9" />
+    <title>MiniNotebook</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/static/img/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/static/img/favicon-16.png" />
+    <link rel="shortcut icon" href="/static/img/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/static/img/apple-touch-icon.png" />
+    <link rel="manifest" href="/static/img/site.webmanifest" />
     <script>
       (() => {
         try {
@@ -23,16 +31,10 @@
     <header class="topbar">
       <div class="topbar-left">
         <div class="brand" aria-label="MiniNotebook">
-          <span class="brand-logo" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-              <circle cx="11" cy="9" r="1.5" fill="currentColor" stroke="none" />
-              <circle cx="15.5" cy="12" r="1.5" fill="currentColor" stroke="none" />
-              <path d="M12.2 9.8l2.1 1.4" stroke-width="1.5" />
-            </svg>
+          <img src="/static/img/favicon.svg" alt="" width="34" height="34" class="brand-mark-img" />
+          <span class="brand-wordmark">
+            <span class="brand-mini">Mini</span><span class="brand-notebook">Notebook</span>
           </span>
-          <span class="brand-wordmark">MiniNotebook</span>
         </div>
 
         <span class="topbar-divider" aria-hidden="true">/</span>

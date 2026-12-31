@@ -1,0 +1,12 @@
+{
+  "name": "MiniNotebook",
+  "short_name": "MiniNotebook",
+  "icons": [
+    { "src": "/static/img/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/img/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/static/img/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "theme_color": "#3a5bd9",
+  "background_color": "#131314",
+  "display": "standalone"
+}

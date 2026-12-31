@@ -1,4 +1,9 @@
-# MiniNotebook v2
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/logo-dark.svg" />
+    <img src="docs/branding/logo.svg" alt="MiniNotebook" width="420" />
+  </picture>
+</p>
 
 Ứng dụng **Graph RAG cá nhân** xây dựng trên **LightRAG (`lightrag-hku==1.5.8`)**, **Gemini API (`google-genai`)**, **FastAPI** và **SQLite** — chạy trực tiếp trên máy cá nhân tại `http://127.0.0.1:8000`.
 
@@ -24,7 +29,7 @@ Xem đặc tả kiến trúc đầy đủ tại [docs/ARCHITECTURE_V2_SPEC.md](d
 
 ## Kiến trúc hệ thống
 
-![MiniNotebook v2 — System Architecture](docs/diagrams/system_architecture.svg)
+![MiniNotebook — System Architecture](docs/diagrams/system_architecture.svg)
 
 Chiều phụ thuộc: `api/` → `rag/` → `ingestion/`, `models/`, `storage/`. Ba gói dưới chỉ phụ thuộc `config.py` và `schemas.py`; `api/` chỉ **đọc** thẳng `storage/` cho thao tác liệt kê đơn giản, mọi thao tác **ghi** đi qua `rag/`.
 

@@ -1,4 +1,4 @@
-/* MiniNotebook v2 — Giao diện nghiên cứu tối giản lấy cảm hứng từ NotebookLM */
+/* MiniNotebook — Giao diện nghiên cứu tối giản lấy cảm hứng từ NotebookLM */
 
 :root {
   --bg-canvas: #edeff5;
@@ -20,9 +20,11 @@
   --border: #e1e5ed;
   --border-strong: #cdd4e0;
 
-  --accent: #2b5ce6;
-  --accent-hover: #2149ba;
+  --accent: #3a5bd9;
+  --accent-hover: #2d4bc2;
   --on-accent: #ffffff;
+  --brand-mini: #3a5bd9;
+  --brand-notebook: #1f1f1f;
   --danger: #c62828;
   --warn: #945200;
   --success: #1b7a43;
@@ -72,9 +74,11 @@ html[data-theme="dark"] {
   --border: #2c313b;
   --border-strong: #3b4250;
 
-  --accent: #8ab4f8;
-  --accent-hover: #a6c7fa;
-  --on-accent: #0f172a;
+  --accent: #a8c7fa;
+  --accent-hover: #c2d8fc;
+  --on-accent: #062e6f;
+  --brand-mini: #a8c7fa;
+  --brand-notebook: #ffffff;
   --danger: #f28b82;
   --warn: #fdd663;
   --success: #81c995;
@@ -166,22 +170,29 @@ body {
   flex-shrink: 0;
 }
 
-.brand-logo {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: var(--on-accent);
+.brand-mark-img {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .brand-wordmark {
-  font-size: 15px;
+  display: inline-flex;
+  align-items: baseline;
+  font-size: 16px;
+  letter-spacing: -0.02em;
+}
+
+.brand-mini {
+  font-weight: 500;
+  color: var(--brand-mini);
+}
+
+.brand-notebook {
   font-weight: 700;
-  letter-spacing: -0.015em;
-  color: var(--text-main);
+  color: var(--brand-notebook);
 }
 
 .topbar-divider {
@@ -1036,6 +1047,14 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 14px;
+}
+
+.hero-brand-mark {
+  width: 56px;
+  height: 56px;
+  border-radius: 15px;
+  display: block;
+  box-shadow: var(--shadow-pane);
 }
 
 .hero-icon {
