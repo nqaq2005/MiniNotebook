@@ -1,6 +1,0 @@
-# Dòng bắt đầu bằng dấu thăng không được coi là heading trong tệp txt.
-
-Đây là đoạn ghi chú thứ nhất của nhóm vận hành tại Đà Nẵng.
-Mọi thay đổi cấu hình phải được ghi lại trước khi triển khai.
-
-Đây là đoạn ghi chú thứ hai về lịch trực cuối tuần và đầu mối liên hệ khi xảy ra sự cố.
