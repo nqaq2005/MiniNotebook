@@ -1,46 +1,25 @@
-# Version control & local repo metadata
+# Version control
 .git
 .gitignore
-github-rulesets/
 
-# Python environments & caches
-.venv*
-venv/
-env/
-ENV/
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage*
-coverage.xml
-htmlcov/
-*.egg-info/
-build/
-dist/
+# Python cache & virtualenvs
+.venv
+venv
+ENV
+env
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
 
-# Secrets & local configs
+# Local secrets & configs
 .env
-.env.*
-!.env.example
 
-# Runtime data & logs
+# Large archives and evaluation reports
+*.zip
+mininotebook.zip
+BAO_CAO_DANH_GIA_MA_NGUON.md
+
+# Runtime data (mounted dynamically via Docker volumes)
 data/
-*.db
-*.db-*
-*.sqlite*
-*.log
-
-# Non-runtime files (keep README.md and LICENSE for pyproject.toml)
-docs/
-notebooks/
-tests/
-try.py
-
-# OS & IDEs
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db

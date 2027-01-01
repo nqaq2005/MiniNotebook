@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="application-name" content="MiniNotebook" />
+  <title>MiniNotebook</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect x=%274%27 y=%274%27 width=%2756%27 height=%2756%27 rx=%2715%27 fill=%27%234f7cff%27/%3E%3Cpath d=%27M20 16h23a5 5 0 015 5v28H25a5 5 0 01-5-5V16zm0 0v28a5 5 0 005 5m-5-28h28M28 25v16m8-16v16%27 fill=%27none%27 stroke=%27white%27 stroke-width=%273.5%27 stroke-linecap=%27round%27 stroke-linejoin=%27round%27/%3E%3C/svg%3E" />
+  <script>
+    // Apply saved theme before first paint (no flash)
+    (function () {
+      try {
+        var t = localStorage.getItem('mininotebook_theme') || localStorage.getItem('scholar_theme');
+        if (!t) t = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', t);
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com/3.4.16"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Plus Jakarta Sans"', '"Inter"', 'system-ui', 'sans-serif'],
+            mono: ['"JetBrains Mono"', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+  <link rel=stylesheet href="/static/css/tokens.css">
+  <link rel=stylesheet href="/static/css/base.css">
+  <link rel=stylesheet href="/static/css/components.css">
+  <link rel=stylesheet href="/static/css/markdown.css">
+</head>
+<body class="h-screen overflow-hidden flex flex-col">
+
+  <!-- ================= TOP BAR ================= -->
+  <header class="h-16 px-4 flex items-center justify-between shrink-0 gap-4">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 shadow-sm" style="background: linear-gradient(145deg, #5b8cff, #7656d6);">
+        <svg class="w-[21px] h-[21px] text-white" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M5 4.75A1.75 1.75 0 016.75 3H20v17H6.75A1.75 1.75 0 015 18.25v-13.5zM5 6h15M9 3v17m4-12h4m-4 4h4"/>
+        </svg>
+      </div>
+      <span id="system-name" class="text-lg font-semibold tracking-tight t-strong select-none">MiniNotebook</span>
+    </div>
+
+    <div class="flex items-center gap-1.5 shrink-0">
+      <div class="chip hidden sm:inline-flex">
+        <span id="llm-dot" class="w-2 h-2 rounded-full" style="background: var(--faint)"></span>
+        <span id="llm-status-badge" class="font-mono text-[11px]">Checking...</span>
+      </div>
+      <button onclick="toggleTheme()" id="btn-theme" class="icon-btn" title="Chuyển Dark / Light">
+        <svg id="icon-theme-sun" class="w-[18px] h-[18px] hidden" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path stroke-linecap="round" d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+        <svg id="icon-theme-moon" class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M21 12.79A9 9 0 1111.21 3a7 7 0 009.79 9.79z"/></svg>
+      </button>
+      <div class="flex items-center p-0.5 rounded-full border hairline text-[11px] font-semibold shrink-0" style="background: var(--panel)" role="group" aria-label="Chọn ngôn ngữ giao diện">
+        <button type="button" onclick="setLanguage('vi')" id="lang-btn-vi" class="px-2.5 py-1 rounded-full transition-colors">VI</button>
+        <button type="button" onclick="setLanguage('en')" id="lang-btn-en" class="px-2.5 py-1 rounded-full transition-colors">EN</button>
+      </div>
+      <button onclick="openSettingsModal()" class="btn-outline" title="Cài đặt (Ctrl+I)" aria-label="Cài đặt (Ctrl+I)">
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/>
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
+        </svg>
+        <span class="hidden sm:inline">Cài đặt</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ================= THREE-PANEL WORKSPACE ================= -->
+  <div class="flex-1 flex gap-3 px-3 pb-3 overflow-hidden min-h-0">
+
+    <!-- ===== LEFT: SOURCES ===== -->
+    <aside id="sources-sidebar" class="panel w-[300px] xl:w-[330px] flex flex-col overflow-hidden shrink-0">
+      <div class="h-14 px-4 flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2">
+          <span class="text-[15px] font-medium t-strong">Nguồn</span>
+          <span id="stat-papers" class="chip !py-0.5 !px-2 font-mono">0</span>
+        </div>
+        <button onclick="toggleSourcesSidebar()" class="icon-btn sm" title="Thu gọn (Ctrl+Shift+S)" aria-label="Thu gọn (Ctrl+Shift+S)">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7"/></svg>
+        </button>
+      </div>
+
+      <div class="px-4 pb-3 space-y-2.5">
+        <button onclick="openAddSourceModal()" class="btn-outline w-full !py-2.5">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" d="M12 5v14M5 12h14"/></svg>
+          Thêm nguồn
+        </button>
+        <input id="paper-filter" oninput="renderSourcesList()" type="text" placeholder="Lọc nguồn..." class="field !rounded-full !py-1.5 !text-xs" />
+      </div>
+
+      <div id="sources-list-container" class="flex-1 overflow-y-auto px-2.5 pb-2 space-y-0.5"></div>
+
+      <div class="px-4 py-3 border-t hairline flex items-center justify-between text-[11px] t-muted font-mono" style="background: var(--panel-2)">
+        <span><b id="stat-papers-bottom" class="t-strong">0</b> nguồn</span>
+        <span>•</span>
+        <span><b id="stat-chunks" class="t-strong">0</b> phân đoạn</span>
+      </div>
+    </aside>
+
+    <!-- ===== CENTER: CHAT ===== -->
+    <main id="chat-main-panel" class="panel flex-1 min-w-0 flex flex-col overflow-hidden relative">
+
+      <div class="h-14 px-4 flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-1">
+          <button onclick="toggleSourcesSidebar()" id="btn-open-sources" class="icon-btn sm hidden" title="Mở thanh nguồn (Ctrl+Shift+S)" aria-label="Mở thanh nguồn (Ctrl+Shift+S)">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+          </button>
+          <span id="center-title" class="text-[15px] font-medium t-strong px-1">Trò chuyện</span>
+        </div>
+        <div class="flex items-center gap-1">
+          <button onclick="clearConversation()" id="btn-clear" class="icon-btn" title="Xóa cuộc trò chuyện">
+            <svg class="w-[18px] h-[18px]" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 7h16M10 11v6m4-6v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3"/></svg>
+          </button>
+          <button onclick="toggleMarkdownPanel()" id="btn-toggle-markdown" class="icon-btn flex items-center gap-1.5 px-2.5 !w-auto" title="Ẩn/hiện Soạn thảo Markdown (Ctrl+M)" aria-label="Ẩn/hiện Soạn thảo Markdown (Ctrl+M)">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5 4.75A2.75 2.75 0 017.75 2H20v17H7.75A2.75 2.75 0 015 16.25v-11.5z"/><path stroke-linecap="round" stroke-linejoin="round" d="M5 5v14.25A2.75 2.75 0 017.75 22H20M9 7h7M9 10.5h7"/></svg>
+            <span class="text-xs font-medium hidden md:inline">Ghi chú Markdown</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- ---------- CHAT VIEW ---------- -->
+      <div id="view-panel-chat" class="flex-1 flex flex-col overflow-hidden min-h-0">
+        <div id="chat-scroll-area" class="flex-1 overflow-y-auto px-5 sm:px-8 pt-2 pb-6">
+          <div class="max-w-[760px] mx-auto">
+
+            <!-- Notebook overview (empty state) -->
+            <div id="notebook-overview" class="pt-6 pb-4 space-y-5">
+              <div class="text-5xl">📚</div>
+              <div>
+                <h2 id="overview-title" class="text-[28px] leading-tight font-medium t-strong">Sổ tay nghiên cứu</h2>
+                <div id="overview-sub" class="text-xs t-muted mt-1.5 font-mono">0 nguồn</div>
+              </div>
+              <p class="text-sm t-muted leading-relaxed max-w-xl">
+                Đặt câu hỏi, so sánh và tổng hợp các bài báo trong thư viện. Mỗi câu trả lời đều có trích dẫn đến đúng mục và trang của nguồn.
+              </p>
+              <div id="suggestions-box" class="flex flex-wrap gap-2 pt-1"></div>
+            </div>
+
+            <div id="qa-results" class="flex flex-col gap-7"></div>
+          </div>
+        </div>
+
+        <!-- Composer -->
+        <div class="px-5 sm:px-8 pb-4 pt-1 shrink-0">
+          <form onsubmit="submitQuestion(event)" class="composer max-w-[760px] mx-auto flex items-center gap-2 pl-5 pr-2 py-2">
+            <input id="question-input" type="text" autocomplete="off" placeholder="Bắt đầu nhập..." class="flex-1 min-w-0 bg-transparent text-sm focus:outline-none" style="color: var(--text-strong)" />
+
+            <span id="input-source-badge" class="hidden sm:inline-block text-[11px] t-muted px-2 shrink-0 whitespace-nowrap">0 nguồn</span>
+            <button type="submit" id="btn-ask" class="w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition" style="background: var(--accent); color: var(--on-accent)">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </button>
+          </form>
+          <div class="max-w-[760px] mx-auto text-center text-[11px] t-faint mt-2">MiniNotebook có thể mắc lỗi. Hãy đối chiếu với nguồn trích dẫn.</div>
+        </div>
+      </div>
+
+      <!-- ---------- SLIDE-OVER DRAWER ---------- -->
+      <div id="source-drawer" class="hidden absolute top-0 right-0 bottom-0 w-full sm:w-[440px] z-20 flex flex-col overlay-card" style="border-radius: 20px 0 0 20px">
+        <div class="h-14 px-4 flex items-center justify-between border-b hairline shrink-0">
+          <span id="drawer-badge" class="chip font-mono !text-[11px]">Chi tiết</span>
+          <button onclick="closeSourceDrawer()" class="icon-btn sm">✕</button>
+        </div>
+        <div id="drawer-body" class="flex-1 overflow-y-auto p-5 space-y-4 text-xs"></div>
+      </div>
+    </main>
+
+    <!-- ===== RIGHT: MARKDOWN EDITOR ===== -->
+    <aside id="markdown-panel" class="panel w-[380px] xl:w-[460px] 2xl:w-[500px] hidden lg:flex flex-col overflow-hidden shrink-0">
+      
+      <!-- Panel Header -->
+      <div class="h-14 px-3.5 flex items-center justify-between border-b hairline shrink-0">
+        <div class="flex items-center gap-2 min-w-0 flex-1 mr-2">
+          <span class="w-7 h-7 rounded-lg flex items-center justify-center shrink-0" style="background: var(--accent-bg); color: var(--accent)">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"/></svg>
+          </span>
+          <input id="md-doc-title" type="text" value="Ghi chú nghiên cứu.md" spellcheck="false"
+                 class="bg-transparent text-sm font-semibold t-strong border border-transparent hover:border-[var(--border-strong)] focus:border-[var(--accent)] px-1.5 py-0.5 rounded-lg focus:outline-none min-w-0 flex-1 truncate"
+                 title="Bấm để đổi tên tài liệu" oninput="saveMarkdownDocTitle(this.value)" />
+        </div>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          <!-- Vị trí hiển thị ghi chú: cạnh chat hoặc phủ lên chat -->
+          <div class="seg md-layout-switch" aria-label="Vị trí hiển thị ghi chú">
+            <button type="button" onclick="setMarkdownLayoutMode('split')" id="btn-md-layout-split" class="active" title="Chia đôi với khung chat" aria-label="Chia đôi với khung chat" aria-pressed="true">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M12 4v16" stroke-linecap="round"/><path d="M7 8h2M7 11h2m6-3h2m-2 3h2" stroke-linecap="round" opacity=".65"/></svg>
+            </button>
+            <button type="button" onclick="setMarkdownLayoutMode('overlay')" id="btn-md-layout-overlay" title="Phủ toàn bộ khung chat" aria-label="Phủ toàn bộ khung chat" aria-pressed="false">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="7" width="14" height="14" rx="2.5"/><rect x="7" y="3" width="14" height="14" rx="2.5" fill="var(--panel)"/><path d="M11 7h6m-6 3h4" stroke-linecap="round" opacity=".65"/></svg>
+            </button>
+          </div>
+
+          <!-- Editor modes: Edit / Preview / Split -->
+          <div class="seg !p-0.5" title="Chế độ soạn thảo">
+            <button type="button" onclick="setEditorViewMode('edit')" id="btn-md-mode-edit" class="!py-1 !px-2.5 !text-xs active" title="Chỉ soạn thảo" aria-label="Chỉ soạn thảo"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 20h9" stroke-linecap="round"/><path d="M16.5 3.5a2.12 2.12 0 013 3L8 18l-4 1 1-4 11.5-11.5z" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+            <button type="button" onclick="setEditorViewMode('split')" id="btn-md-mode-split" class="!py-1 !px-2.5 !text-xs hidden sm:inline-block" title="Chia đôi màn hình" aria-label="Chia đôi màn hình"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M12 4v16" stroke-linecap="round"/><path d="M6.5 8h2m-2 3h2m7-3h2m-2 3h2" stroke-linecap="round" opacity=".65"/></svg></button>
+            <button type="button" onclick="setEditorViewMode('preview')" id="btn-md-mode-preview" class="!py-1 !px-2.5 !text-xs" title="Xem trước tài liệu" aria-label="Xem trước tài liệu"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2.5 12s3.3-6 9.5-6 9.5 6 9.5 6-3.3 6-9.5 6-9.5-6-9.5-6z" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.5"/></svg></button>
+          </div>
+
+          <!-- Actions: Copy, Download, Clear -->
+          <button onclick="copyMarkdownContent()" class="icon-btn sm" title="Sao chép toàn bộ Markdown">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2" stroke-linecap="round" stroke-linejoin="round"/><path stroke-linecap="round" stroke-linejoin="round" d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
+          </button>
+          <button onclick="downloadMarkdownFile()" class="icon-btn sm" title="Tải về file .md">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
+          </button>
+          <button onclick="toggleMarkdownPanel()" class="icon-btn sm" title="Đóng ghi chú (Ctrl+M)" aria-label="Đóng ghi chú (Ctrl+M)"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke-linecap="round"/></svg></button>
+        </div>
+      </div>
+
+      <!-- Editor Content Container -->
+      <div id="md-workspace-container" class="flex-1 flex overflow-hidden min-h-0 relative">
+        
+        <!-- Editor Textarea Area -->
+        <div id="md-editor-pane" class="flex-1 flex flex-col h-full min-h-0 min-w-0">
+          <textarea id="md-textarea" spellcheck="false"
+            placeholder="# Bắt đầu ghi chú tại đây...&#10;&#10;Bạn có thể tự do gõ Markdown hoặc bấm 'Chèn vào Markdown' từ bất kỳ câu trả lời nào của AI bên cạnh."
+            class="w-full flex-1 p-4 bg-transparent resize-none focus:outline-none text-xs sm:text-[13px] font-mono leading-relaxed overflow-y-auto"
+            style="color: var(--text-strong)"
+            oninput="handleMarkdownInput()"></textarea>
+        </div>
+
+        <!-- Preview Pane -->
+        <div id="md-preview-pane" class="hidden flex-1 overflow-y-auto p-4 markdown-body text-xs sm:text-[13px] border-l hairline h-full" style="background: var(--panel-2)"></div>
+      </div>
+
+      <!-- Footer / Status Bar -->
+      <div class="px-4 py-2 flex items-center justify-between text-[10px] t-faint shrink-0">
+        <div class="flex items-center gap-3">
+          <span id="md-stat-words">0 từ</span>
+          <span>•</span>
+          <span id="md-stat-chars">0 ký tự</span>
+          <span>•</span>
+          <span id="md-stat-lines">1 dòng</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <span id="md-save-indicator" class="text-emerald-400 flex items-center gap-1">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Đã lưu
+          </span>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ================= MODAL: ADD SOURCE ================= -->
+  <div id="modal-add-source" class="hidden fixed inset-0 z-50 modal-backdrop flex items-center justify-center p-4" onclick="if(event.target===this)closeAddSourceModal()">
+    <div class="overlay-card rounded-[28px] w-full max-w-[640px] max-h-[92vh] flex flex-col overflow-hidden">
+
+      <div class="relative px-7 pt-7 pb-5 shrink-0 overflow-hidden">
+        <div class="absolute -top-16 -right-10 w-56 h-56 rounded-full opacity-30 blur-3xl pointer-events-none" style="background: conic-gradient(from 210deg, #4285f4, #9b72cb, #d96570, #4285f4)"></div>
+        <div class="relative flex items-start justify-between gap-4">
+          <div class="flex items-center gap-4">
+            <div class="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0" style="background: var(--accent-bg); color: var(--accent)">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 16V4m0 0L8 8m4-4l4 4M4 14v4a2 2 0 002 2h12a2 2 0 002-2v-4"/></svg>
+            </div>
+            <div>
+              <h3 class="text-xl font-medium t-strong leading-tight">Thêm nguồn</h3>
+              <p class="text-[13px] t-muted mt-1">Nạp bài báo vào sổ tay để hỏi đáp và trích dẫn.</p>
+            </div>
+          </div>
+          <button onclick="closeAddSourceModal()" class="icon-btn shrink-0" title="Đóng (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="px-7 shrink-0">
+        <div class="seg w-full">
+          <button onclick="switchIngestTab('arxiv')" id="btn-ingest-arxiv" class="flex-1 flex items-center justify-center gap-2">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path stroke-linecap="round" d="M20 20l-3.5-3.5"/></svg>
+            Tìm trên ArXiv
+          </button>
+          <button onclick="switchIngestTab('pdf')" id="btn-ingest-pdf" class="flex-1 flex items-center justify-center gap-2">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5zM14 3v5h5"/></svg>
+            Tải PDF lên
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto px-7 py-6">
+        <div id="panel-ingest-arxiv" class="space-y-5">
+          <div>
+            <div class="field-label">Chủ đề gợi ý</div>
+            <div class="flex flex-wrap gap-2">
+              <button class="topic-chip" onclick="pickPreset(this)" data-q="Agentic Retrieval Augmented Generation GraphRAG">🕸️ Agentic RAG & GraphRAG</button>
+              <button class="topic-chip" onclick="pickPreset(this)" data-q="3D Gaussian Splatting real-time radiance field rendering">🎨 3D Gaussian Splatting</button>
+              <button class="topic-chip" onclick="pickPreset(this)" data-q="Diffusion Policy visuomotor robot manipulation">🦾 Diffusion Policy</button>
+              <button class="topic-chip" onclick="pickPreset(this)" data-q="Vision Language Models multimodal instruction tuning">👁️ Vision-Language</button>
+              <button class="topic-chip" onclick="pickPreset(this)" data-q="Chain of Thought reasoning test-time compute scaling LLMs">🧠 Reasoning LLMs</button>
+              <button class="topic-chip" onclick="pickPreset(this)" data-q="AlphaFold protein structure prediction diffusion">🧬 Protein Folding</button>
+            </div>
+          </div>
+
+          <div>
+            <label class="field-label" for="arxiv-query">Từ khóa hoặc ArXiv ID</label>
+            <div class="relative">
+              <svg class="w-4 h-4 absolute left-4 top-1/2 -translate-y-1/2 t-faint pointer-events-none" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path stroke-linecap="round" d="M20 20l-3.5-3.5"/></svg>
+              <input id="arxiv-query" type="text" autocomplete="off" placeholder="VD: GraphRAG, 3D Gaussian Splatting, 2305.14314"
+                     onkeydown="if(event.key==='Enter'){event.preventDefault();ingestFromArxiv();}"
+                     class="field-lg !pl-11" />
+            </div>
+          </div>
+
+          <div class="flex items-center justify-between surface px-4 py-3">
+            <div>
+              <div class="text-[13px] font-medium t-strong">Số bài báo cần tải</div>
+              <div class="text-[11px] t-faint mt-0.5">Tối đa 8 bài mỗi lần</div>
+            </div>
+            <div class="stepper">
+              <button type="button" onclick="stepPapers(-1)" aria-label="Giảm">−</button>
+              <input id="arxiv-max" type="number" min="1" max="8" value="2" class="font-mono" />
+              <button type="button" onclick="stepPapers(1)" aria-label="Tăng">+</button>
+            </div>
+          </div>
+
+          <button onclick="ingestFromArxiv()" id="btn-do-ingest" class="btn-fill w-full !py-3 !text-sm">Tải & lập chỉ mục</button>
+        </div>
+
+        <div id="panel-ingest-pdf" class="space-y-5 hidden">
+          <label id="drop-zone" for="pdf-file" class="drop-zone">
+            <div class="w-14 h-14 rounded-2xl flex items-center justify-center" style="background: var(--accent-bg); color: var(--accent)">
+              <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.9-7.9A5 5 0 0116 7a4.5 4.5 0 011 8.9M12 12v8m0-8l-3 3m3-3l3 3"/></svg>
+            </div>
+            <div class="text-sm font-medium t-strong">Kéo thả file PDF vào đây</div>
+            <div class="text-xs t-muted">hoặc <span class="t-accent underline">chọn từ máy tính</span></div>
+            <div id="pdf-file-name" class="hidden mt-1 chip !text-xs max-w-full"></div>
+            <input id="pdf-file" type="file" accept=".pdf" class="hidden" onchange="updateFileName()" />
+          </label>
+
+          <div>
+            <label class="field-label" for="pdf-title">Tiêu đề tùy chỉnh <span class="t-faint font-normal">(không bắt buộc)</span></label>
+            <input id="pdf-title" type="text" placeholder="Tự nhận diện từ PDF nếu để trống" class="field-lg" />
+          </div>
+
+          <button onclick="uploadLocalPdf()" id="btn-do-upload" class="btn-fill w-full !py-3 !text-sm">Phân tích bằng RapidOCR & lập chỉ mục</button>
+        </div>
+
+        <div id="ingest-msg" class="hidden mt-4 text-xs font-mono rounded-xl px-4 py-3 surface"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MODAL: SETTINGS ================= -->
+  <div id="modal-settings" class="hidden fixed inset-0 z-50 modal-backdrop flex items-center justify-center p-4" onclick="if(event.target===this)closeSettingsModal()">
+    <div class="overlay-card rounded-[28px] w-full max-w-[600px] max-h-[92vh] flex flex-col overflow-hidden">
+
+      <div class="px-7 pt-7 pb-4 flex items-start justify-between gap-4 shrink-0">
+        <div class="flex items-center gap-4">
+          <div class="w-12 h-12 rounded-2xl flex items-center justify-center shrink-0" style="background: var(--accent-bg); color: var(--accent)">
+            <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24"><path stroke-linecap="round" d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+          </div>
+          <div>
+            <h3 class="text-xl font-medium t-strong leading-tight">Cài đặt</h3>
+            <p class="text-[13px] t-muted mt-1">Truy xuất, mô hình ngôn ngữ và giao diện.</p>
+          </div>
+        </div>
+        <button onclick="closeSettingsModal()" class="icon-btn shrink-0" title="Đóng (Esc)">✕</button>
+      </div>
+
+      <div class="flex-1 overflow-y-auto px-7 pb-2 space-y-7">
+        <section>
+          <div class="section-title">Truy xuất</div>
+          <input type="hidden" id="cfg-search-mode" value="hybrid" />
+          <div class="space-y-2">
+            <button type="button" class="opt-card" data-retrieval="hybrid" onclick="setRetrieval('hybrid')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Hybrid <span class="chip !py-0 !px-2 !text-[10px] ml-1" style="color: var(--accent)">Khuyên dùng</span></span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Qdrant Dense + BM25 + CrossEncoder rerank</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-retrieval="dense" onclick="setRetrieval('dense')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Dense</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ vector ngữ nghĩa (BGE-Small ONNX)</span>
+              </span>
+            </button>
+            <button type="button" class="opt-card" data-retrieval="sparse" onclick="setRetrieval('sparse')">
+              <span class="opt-radio"></span>
+              <span class="min-w-0 text-left">
+                <span class="block text-[13px] font-medium t-strong">Sparse</span>
+                <span class="block text-[11.5px] t-muted mt-0.5">Chỉ từ khóa (BM25Okapi)</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        <section>
+          <div class="section-title">Mô hình ngôn ngữ</div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="field-label" for="cfg-provider">Nhà cung cấp</label>
+              <select id="cfg-provider" onchange="onProviderChange()" class="field-lg">
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="groq">Groq</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="ollama">Ollama / vLLM</option>
+                <option value="custom">Custom endpoint</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cfg-model">Tên model</label>
+              <input id="cfg-model" type="text" value="gemini-2.5-flash" class="field-lg font-mono" />
+            </div>
+          </div>
+          <div class="mt-3">
+            <label class="field-label" for="cfg-base-url">Base URL <span class="t-faint font-normal">(chỉ khi chọn Custom)</span></label>
+            <input id="cfg-base-url" type="text" placeholder="VD: http://localhost:11434/v1" class="field-lg font-mono" />
+          </div>
+          <div class="mt-3">
+            <label class="field-label" for="cfg-api-key">API Key <span class="t-faint font-normal">(ghi đè khóa trong .env)</span></label>
+            <div class="relative">
+              <input id="cfg-api-key" type="password" placeholder="Để trống để dùng khóa trong .env" autocomplete="off" class="field-lg !pr-12 font-mono" />
+              <button type="button" onclick="toggleApiKey()" class="icon-btn sm absolute right-2 top-1/2 -translate-y-1/2" title="Hiện/ẩn khóa">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.9" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section>
+          <div class="section-title">Suy luận</div>
+          <input type="hidden" id="cfg-reasoning" value="medium" />
+          <div class="seg w-full">
+            <button type="button" class="flex-1" data-reason="off" onclick="setReasoning('off')">Tắt</button>
+            <button type="button" class="flex-1" data-reason="low" onclick="setReasoning('low')">Thấp</button>
+            <button type="button" class="flex-1" data-reason="medium" onclick="setReasoning('medium')">Vừa</button>
+            <button type="button" class="flex-1" data-reason="high" onclick="setReasoning('high')">Cao</button>
+          </div>
+        </section>
+
+        <section class="pb-2">
+          <div class="section-title">Giao diện</div>
+          <input type="hidden" id="cfg-language" value="vi" />
+          <div>
+            <div class="field-label">Chủ đề màu</div>
+            <div class="seg w-full">
+              <button type="button" class="flex-1" data-themeopt="light" onclick="applyTheme('light')">Sáng</button>
+              <button type="button" class="flex-1" data-themeopt="dark" onclick="applyTheme('dark')">Tối</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="px-7 py-4 border-t hairline flex items-center justify-between shrink-0" style="background: var(--panel-2)">
+        <span class="text-[11px] t-faint">Cài đặt áp dụng cho các câu hỏi tiếp theo.</span>
+        <button onclick="closeSettingsModal()" class="btn-fill !px-7 !py-2.5">Xong</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/state.js"></script>
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/i18n.js"></script>
+  <script src="/static/js/theme.js"></script>
+  <script src="/static/js/ui.js"></script>
+  <script src="/static/js/sources.js"></script>
+  <script src="/static/js/chat.js"></script>
+  <script src="/static/js/markdown-editor.js"></script>
+  <script src="/static/js/main.js"></script>
+</body>
+</html>

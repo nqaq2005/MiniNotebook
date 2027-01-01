@@ -1,38 +1,51 @@
-FROM python:3.13-slim
+# =====================================================================
+# Dockerfile for MiniNotebook Application
+# =====================================================================
+FROM python:3.11-slim-bookworm
 
+# Python environment hardening
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    HOST=0.0.0.0 \
-    PORT=8000 \
-    DATA_DIR=/app/data
+    PYTHONPATH=/app
 
+# Install system runtime libraries needed by PyMuPDF, RapidOCR (OpenCV/ONNX), and curl
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create unprivileged application user
 RUN groupadd -g 1000 appgroup && \
-    useradd -u 1000 -g appgroup -s /bin/sh -m appuser
+    useradd -u 1000 -g appgroup -s /bin/bash -m appuser
 
 WORKDIR /app
 
-# Cài phụ thuộc trước để tận dụng Docker layer cache
-COPY requirements.txt ./
+# Cache dependencies layer
+COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy mã nguồn và Web UI (README.md & LICENSE cần cho metadata pyproject.toml)
-COPY pyproject.toml README.md LICENSE ./
-COPY src ./src
-COPY web ./web
-
-# Cài editable để __file__ nằm dưới /app/src (PROJECT_ROOT=/app, DEFAULT_WEB_DIR=/app/web)
-RUN pip install --no-cache-dir --no-deps -e .
-
-RUN mkdir -p /app/data && \
+# Pre-create data directories with correct permissions
+RUN mkdir -p /app/data/raw_pdfs \
+             /app/data/parsed_md \
+             /app/data/vector_db \
+             /app/data/models_cache \
+             /app/data/citation_graph \
+             /app/data/qdrant_server_storage && \
     chown -R appuser:appgroup /app
+
+# Copy application codebase
+COPY --chown=appuser:appgroup . /app
 
 USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)" || exit 1
+# Container liveness check
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -f http://localhost:8000/healthz || exit 1
 
-CMD ["uvicorn", "mininotebook.api.server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# Launch production ASGI server
+CMD ["uvicorn", "app.server:app", "--host", "0.0.0.0", "--port", "8000"]
